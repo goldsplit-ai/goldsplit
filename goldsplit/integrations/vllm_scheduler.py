@@ -1,4 +1,4 @@
-"""vLLM scheduler seam: the ``tree_cache`` and ``queue_order`` slots in ``VLLM::EngineCore``.
+"""vLLM cache, admission and batch decisions in ``VLLM::EngineCore``.
 
 ``vllm_plugin.register()`` installs the scheduler-class hook in every process; only the
 EngineCore builds a scheduler (``v1/engine/core.py:192``), so the wrapped ``Scheduler`` or
@@ -9,6 +9,7 @@ workers (``vllm_cache_audit``).
 
 from __future__ import annotations
 
+import copy
 import functools
 import importlib
 import inspect
@@ -235,6 +236,55 @@ def _reorder_waiting_queue(scheduler: object, registry=None) -> None:
     _receipts.completed(QUEUE_ORDER)
 
 
+def _plan_batch(scheduler, entry, stock, *args, **kwargs):
+    """Apply a miner's ordering and smaller budgets to exactly one stock scheduling step."""
+    from goldsplit import receipts
+    from goldsplit.seams import BATCH_POLICY
+
+    running = scheduler.running
+    config = scheduler.scheduler_config
+    active = scheduler.max_num_active_reqs
+    tokens = scheduler.max_num_scheduled_tokens
+    chunk = config.long_prefill_token_threshold
+    # Do not pass live requests, token IDs, sampling parameters or future work to a policy.
+    view = {
+        "running": tuple((r.num_prompt_tokens, r.num_computed_tokens) for r in running),
+        "waiting": tuple((r.num_prompt_tokens, r.num_computed_tokens) for r in scheduler.waiting),
+        "max_active": active, "tokens": tokens, "chunk": chunk,
+    }
+    plan = receipts.invoke(BATCH_POLICY, entry, view)
+    try:
+        if type(plan) is not dict or set(plan) - {"order", "max_active", "tokens", "chunk"}:
+            raise ValueError("expected a batch policy dictionary with known keys")
+        caps = {"tokens": tokens, "max_active": active, "chunk": min(chunk or tokens, tokens)}
+        for key, limit in caps.items():
+            if key in plan and (type(plan[key]) is not int or not 1 <= plan[key] <= limit):
+                raise ValueError(f"{key} must be an integer from 1 through {limit}")
+        if "order" in plan:
+            order = plan["order"]
+            if (type(order) not in (list, tuple) or any(type(i) is not int for i in order)
+                    or sorted(order) != list(range(len(running)))):
+                raise ValueError("order must be a permutation of the running batch")
+            # vLLM visits this list head first and preempts from the tail under FCFS.
+            running[:] = [running[i] for i in order]
+    except ValueError as exc:
+        receipts.failed(BATCH_POLICY, exc, phase="entry")
+        raise
+    try:
+        scheduler.max_num_scheduled_tokens = plan.get("tokens", tokens)
+        scheduler.max_num_active_reqs = plan.get("max_active", active)
+        if "chunk" in plan:
+            scheduler.scheduler_config = copy.copy(config)
+            scheduler.scheduler_config.long_prefill_token_threshold = plan["chunk"]
+        output = stock(*args, **kwargs)
+    finally:
+        scheduler.max_num_scheduled_tokens = tokens
+        scheduler.max_num_active_reqs = active
+        scheduler.scheduler_config = config
+    receipts.completed(BATCH_POLICY)
+    return output
+
+
 class _GoldsplitSchedulerMixin:
     """Mixin for vLLM ``Scheduler`` and ``AsyncScheduler`` serving ``tree_cache`` and ``queue_order``."""
 
@@ -261,12 +311,18 @@ class _GoldsplitSchedulerMixin:
             mgr, guarded_cls = self._goldsplit_guarded_kv
             if getattr(self, "kv_cache_manager", None) is not mgr or type(mgr) is not guarded_cls:
                 _refuse_cache("scheduler kv_cache_manager or its guarded class was replaced")
+        policy = None
         if self._goldsplit_registry is not None and self._goldsplit_registry.active:
-            from goldsplit.seams import QUEUE_ORDER
+            from goldsplit.capabilities import CallDescriptor
+            from goldsplit.seams import BATCH_POLICY, QUEUE_ORDER
 
             if QUEUE_ORDER in self._goldsplit_registry.slots():
                 _reorder_waiting_queue(self, registry=self._goldsplit_registry)
-        output = super().schedule(*args, **kwargs)
+            if BATCH_POLICY in self._goldsplit_registry.slots() and (self.running or self.waiting):
+                policy = self._goldsplit_registry.select(BATCH_POLICY, CallDescriptor()).impl
+        stock = super().schedule
+        output = (stock(*args, **kwargs) if policy is None else
+                  _plan_batch(self, policy.entry, stock, *args, **kwargs))
         scheduled = getattr(output, "total_num_scheduled_tokens", 0)
         if type(scheduled) is int and scheduled > 0:
             self._goldsplit_processed_tokens += scheduled

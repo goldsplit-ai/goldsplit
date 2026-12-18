@@ -46,6 +46,45 @@ def _serve(runner, rank, rid: str, served: int, blocks: list, tokens: list, comp
         rank.record(SimpleNamespace(finished_req_ids={rid}, preempted_req_ids=None))
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_mtp_does_not_hide_complete_prefill_page_from_live_sibling(monkeypatch, corrupt):
+    layer = SimpleNamespace(kv_cache=torch.zeros(4, 1, UNIT, 8, dtype=torch.bfloat16),
+                            num_kv_heads=1, head_size=4, head_size_v=4)
+    runner = _runner(monkeypatch, {"kv": layer})
+    runner.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    rank = vllm_cache_audit.CacheAudit(runner)
+    tokens = list(range(UNIT + 2))
+    _serve(runner, rank, "producer", 0, [1, 2], tokens)
+    runner.req_states.num_computed_tokens.gpu[0] = len(tokens)
+    runner.req_states.all_token_ids.gpu[0, :len(tokens)] = torch.tensor(tokens)
+    rank.record(SimpleNamespace(finished_req_ids=set(), preempted_req_ids=None))
+    if corrupt:
+        layer.kv_cache[1, 0, -1, 0] = 1
+    _serve(runner, rank, "sibling", UNIT, [1, 3], tokens)
+    assert runner.ratios[-1] == (0 if corrupt else 1)
+
+
+@pytest.mark.parametrize("table", ["kv", "keys"])
+def test_qsa_prefix_binds_both_heads_and_last_compressed_key(monkeypatch, table):
+    kv = type("Qwen4ExpQSAAttention", (SimpleNamespace,), {})(
+        kv_cache=torch.zeros(4, 2, UNIT, 8, dtype=torch.bfloat16), num_kv_heads=2, head_dim=4)
+    keys = type("QSACompressedKeyCache", (SimpleNamespace,), {})(
+        kv_cache=torch.zeros(4, 2, 1, 8, dtype=torch.bfloat16), head_size=8, dtype=torch.bfloat16, compress_ratio=2)
+    runner = _runner(monkeypatch, {"kv": kv, "keys": keys})
+    runner.kv_cache_config.kv_cache_groups[0].manager_cls = type("FullAttentionManager", (), {})
+    rank = vllm_cache_audit.CacheAudit(runner)
+    tokens = list(range(8))
+    _serve(runner, rank, "origin", 0, [1, 2], tokens, 8)
+    _serve(runner, rank, "hit", 8, [1, 2], tokens)
+    assert runner.ratios[-1] == 1
+    if table == "kv":
+        kv.kv_cache[2, 1, -1, -1] = 1
+    else:
+        keys.kv_cache[2, -1, 0, -1] = 1
+    _serve(runner, rank, "damaged", 8, [1, 2], tokens)
+    assert runner.ratios[-1] < 1
+
+
 def test_drafter_kv_and_mla_layouts_check_a_served_prefix_and_catch_changed_bytes(monkeypatch) -> None:
     layers = {f"model.layers.{i}.self_attn.attn": SimpleNamespace(num_kv_heads=2, head_size=8, head_size_v=8,
               kv_cache=torch.randn(10, 2, UNIT, 16, dtype=torch.bfloat16)) for i in (93, 94)}  # as 2026-12-11's

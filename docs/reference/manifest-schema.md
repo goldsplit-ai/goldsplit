@@ -191,7 +191,7 @@ A bundle cannot choose:
 
 ## Pre-submission checklist
 
-- Choose `forward_pass` (node addresses) or `prefix_cache` (`tree_cache`).
+- Choose a registered target for the arena. The `engine` target accepts model nodes, `tree_cache`, `queue_order` and backend-specific scheduling decisions such as vLLM's [`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy).
 - Declare `[competition]` explicitly.
 - Keep `bundle_id` descriptive but assume only the content hash is identity.
 - Declare every source, metadata, and CUDA input with a contained relative

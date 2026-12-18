@@ -22,13 +22,14 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
+import os
 import sys
 
 from goldsplit import receipts as _receipts
 from goldsplit.capabilities import CallDescriptor
 from goldsplit.integrations.sglang_cache import DECLINED
 from goldsplit.registry import REGISTRY, KernelRegistry
-from goldsplit.seams import ENGINE_OBJECT as ROOT
+from goldsplit.seams import BATCH_POLICY, ENGINE_OBJECT as ROOT
 
 _bound: set[str] = set()
 
@@ -136,6 +137,12 @@ def _bind(address: str, impl) -> None:
 def install(registry: KernelRegistry = REGISTRY) -> None:
     """Bind every engine address the loaded bundle names; a no-op until a bundle is live in this process."""
 
+    if BATCH_POLICY in registry.slots():
+        from goldsplit.eval.engine_worker import _engine_backend
+
+        # Both backends run the adapter loop immediately after loading a bundle.
+        if _engine_backend(os.environ) != "vllm":
+            _refuse(BATCH_POLICY, "this scheduler uses the registered SGLang engine objects")
     for address in sorted(s for s in registry.slots() if s.split(".")[0] == ROOT and s not in _bound):
         impl = registry.select(address, CallDescriptor()).impl
         if impl is not None:

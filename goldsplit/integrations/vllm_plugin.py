@@ -21,6 +21,7 @@ module call inside the hybrid step or makes the specialized plan decline
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import importlib
 import importlib.abc
@@ -34,6 +35,7 @@ from typing import Any, Callable
 logger = logging.getLogger("goldsplit.integrations.vllm_plugin")
 
 _STOCK_LOAD = "_goldsplit_vllm_stock_load_model"
+_LIVE_PROJECTION = contextvars.ContextVar("goldsplit_live_projection", default=False)
 _ENTROPY_WRAPPED = "_goldsplit_vllm_entropy_wrapped"
 _SD_WRAPPED = "_goldsplit_vllm_sd_wrapped"
 _ENTROPY_TARGETS = frozenset({
@@ -286,6 +288,7 @@ def _state_rows(module) -> list[tuple]:
     if not caches:
         return []
     from functools import partial
+    from goldsplit.integrations.vllm_cache_audit import _kv_heads, _qsa_index
 
     from vllm.forward_context import get_forward_context, is_forward_context_available
 
@@ -342,9 +345,7 @@ def _state_rows(module) -> list[tuple]:
                     raise RuntimeError(f"{m.layer_name}: a {kind} cache is not audited")
                 slots = live(slots)
                 rows.append((cache, (slots // cache.shape[1], slots % cache.shape[1]), held))
-            elif (cache.dim() == 4
-                    and cache.shape[1] == getattr(m, "num_kv_heads", -1)
-                    and cache.shape[3] == getattr(m, "head_size", -1) + getattr(m, "head_size_v", 0)):
+            elif _kv_heads(m, cache):
                 if kind in ("auto", "bfloat16"):
                     held = cache.dtype
                 elif (kind in ("fp8", "fp8_e4m3")
@@ -361,6 +362,11 @@ def _state_rows(module) -> list[tuple]:
             md = metadata.get(getattr(m, "prefix", None))
             if md is None:
                 continue
+            if _qsa_index(m, cache):
+                # Both QSA tables expose physical state rows, including wraparound and padding.
+                slots = live(md.slot_mapping)
+                rows.append((cache, (slots // cache.shape[1], slots % cache.shape[1]), cache.dtype))
+                continue
             # 132 B a token for FP8 keys, 68 B for MXFP4 (dsa_cache.py:64-69, head 128).
             if cache.dim() != 3 or cache.dtype != torch.uint8 or cache.shape[-1] not in (132, 68):
                 raise RuntimeError(f"{m.prefix}: unrecognized indexer cache layout")
@@ -376,6 +382,29 @@ def _row_pieces(buffer, index: tuple) -> list[tuple]:
     width = max(1, buffer[tuple(i[:1] for i in index)].numel())
     step = max(1, _PIECE // width)
     return [tuple(i[s : s + step] for i in index) for s in range(0, index[0].numel(), step)]
+
+
+def _track_projection():
+    """Exclude the dummy sampler and warmup steps from eager projection coverage."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from goldsplit.integrations.vllm_cache_audit import _WARMUP
+
+    original = GPUModelRunner.sample
+    if getattr(original, "_goldsplit_live", False):
+        return
+
+    @functools.wraps(original)
+    def sample(self, hidden_states, input_batch, *args, **kwargs):
+        live = any(not _WARMUP.fullmatch(rid) for rid in input_batch.req_ids)
+        token = _LIVE_PROJECTION.set(live)
+        try:
+            return original(self, hidden_states, input_batch, *args, **kwargs)
+        finally:
+            _LIVE_PROJECTION.reset(token)
+
+    sample._goldsplit_live = True
+    GPUModelRunner.sample = sample
 
 
 def make_vllm_node_dispatcher(
@@ -426,6 +455,8 @@ def make_vllm_node_dispatcher(
     def dispatched(*args, **kwargs):
         nonlocal reported
         if invoking_get() or is_compiling() or not reg.active:
+            return stock(*args, **kwargs)
+        if slot == "logits_processor" and not _LIVE_PROJECTION.get():
             return stock(*args, **kwargs)
         if "flashinfer.autotuner" in modules and _flashinfer_tuning():
             return stock(*args, **kwargs)
@@ -660,6 +691,11 @@ def bind_vllm_model(
 
     reg = REGISTRY if registry is None else registry
     named = dict(model.named_modules(remove_duplicate=False))
+    if not draft and "logits_processor" in reg.slots():
+        # A multimodal wrapper keeps the LM projection beside the decoder, outside model.layers.
+        if "logits_processor" not in named and "language_model.logits_processor" in named:
+            named["logits_processor"] = named["language_model.logits_processor"]
+        _track_projection()
     body = getattr(model, "model", None)
     if "model" not in named and isinstance(body, torch.nn.Module):
         named.update(body.named_modules(prefix="model", remove_duplicate=False))

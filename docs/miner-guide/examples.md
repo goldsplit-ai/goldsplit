@@ -43,7 +43,7 @@ kit=examples/arena_inputs/qwen435b
 python -m goldsplit.cli verify "$kit/controls/identity"
 python -m goldsplit.cli check "$kit/controls/identity" \
   --model "$MODEL" --engine-config "$kit/engine-config.json" \
-  --requests "$kit/development-requests.json" --output "$OUT"
+  --requests "$kit/development-requests.json" --audit-row-floor-ppm 150000 --output "$OUT"
 ```
 
 The identity control exercises `model.layers.*.mlp` on the `engine` target.
@@ -51,6 +51,14 @@ Check the eager audit for comparisons and the graph report for a completed,
 captured invocation. Repeat with `controls/wrong` and a fresh output path.
 Scaling the routed output should cause a numerical violation. An engine
 exception or a missing receipt leaves this check unresolved.
+
+For vLLM, `controls/combined` puts the decoder layers, output projection, `tree_cache`, `queue_order` and
+[`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy) in one
+submission. Use it in place of `controls/identity` with a fresh output path.
+The policy prioritizes decode and reduces prefill chunks, leaving vLLM to
+allocate KV pages and apply its own admission checks. The validator measures
+the combined engine on the same replay. Changing an engine configuration in
+the local kit does not change the validator's configuration.
 
 For SGLang use `sg-engine-config.json` on the trusted pinned checkpoint.
 The small development requests test dispatch and capture. Qualification uses

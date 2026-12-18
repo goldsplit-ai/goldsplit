@@ -425,6 +425,44 @@ admission then applies the order under its own budgets, so the address chooses w
 next, never how much is admitted. Every rank must receive the same answer, so the entry
 is a pure function of the view. Declare no `prepare`.
 
+On vLLM, `queue_order` runs when two or more requests are waiting. Each row
+reports remaining prompt tokens, computed tokens and the number of scheduled
+tokens since the request entered the policy's view.
+
+The vLLM `logits_processor` node is the language model's output projection.
+The worker calls it while sampling live requests after decoder graph replay.
+Dummy sampler calls and engine warmups do not earn coverage. Numerical checks
+still apply. The sampler, acceptance logic and token budgets stay under
+validator control.
+
+## vLLM batch policy
+
+The `engine` target accepts one `batch_policy` entry on vLLM. The EngineCore
+calls `entry(view)` before a nonempty scheduling step, after `queue_order`.
+The view contains `running` and `waiting`, each a tuple of pairs giving prompt
+length and tokens computed so far. The other entries are the current
+`max_active`, `tokens` and `chunk` limits. The view omits request IDs, token
+contents and the amount of generation remaining.
+
+Return a dictionary. Omitting a field keeps its stock behavior.
+
+| Key | Decision for this step |
+|---|---|
+| `order` | Permutation of the running positions. FCFS visits the head first and can preempt from the tail. |
+| `max_active` | Admission cap. Existing requests can finish above a reduced cap. |
+| `tokens` | Scheduling budget across prefill and decode. |
+| `chunk` | Long-prefill threshold for vLLM's chunked prefill. A stock value of zero means no fixed threshold. |
+
+Budgets must be positive integers within the operator's limits. The chunk
+threshold cannot exceed the stock token budget. vLLM retains its own
+checkpoint alignment, adaptive chunking and single-request rules. It owns
+allocation, preemption, sampling and the scheduler output. Goldsplit restores
+the budget limits after each call, including on error. Running order follows
+the resulting stock queue into the next step. A policy has no `prepare`,
+variant or eligibility filters. It must have a completion receipt, like
+`queue_order`. A mixed engine bundle must also meet the audit and graph
+requirements of every model node and the content checks of any cache entry.
+
 ## Engine objects
 
 An address under `sglang`, in the `engine` target, names one of the scheduler

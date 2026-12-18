@@ -22,6 +22,31 @@ from goldsplit.integrations.vllm_plugin import _fp32_neg_entropy, _state_rows, b
 from goldsplit.registry import Eligibility, KernelImpl, KernelRegistry
 
 
+def test_projection_requires_live_sample_and_restores_gate(tmp_path, monkeypatch):
+    class Runner:
+        def sample(self, hidden_states, input_batch):
+            return model.language_model.logits_processor(hidden_states)
+
+    runner = Runner()
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", SimpleNamespace(GPUModelRunner=Runner))
+    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path))
+    monkeypatch.setattr(receipts, "_CALLS", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    model = torch.nn.ModuleDict({"language_model": torch.nn.ModuleDict({"logits_processor": torch.nn.Identity()})})
+    reg = KernelRegistry()
+    reg.register(KernelImpl("logits_processor", "control", lambda module, x: module.forward(x) + 1,
+                            eligibility=Eligibility()))
+    reg.enable()
+    bind_vllm_model(model, registry=reg)
+    x = torch.zeros((1, 2))
+    assert runner.sample(x, SimpleNamespace(req_ids=["_context_warmup_0_"])).equal(x)
+    assert not receipts.collect(tmp_path, "completed")
+    assert runner.sample(x, SimpleNamespace(req_ids=["client-4a912cd4"])).equal(x + 1)
+    assert model.language_model.logits_processor(x).equal(x)
+    row, = receipts.collect(tmp_path, "completed")
+    assert row["calls"] == 1 and not row["captured"]
+
+
 def test_node_dispatcher_rereads_every_live_switch_per_call(tmp_path, monkeypatch) -> None:
     tuner = SimpleNamespace(is_tuning_mode=False)
     monkeypatch.setitem(sys.modules, "flashinfer.autotuner",
