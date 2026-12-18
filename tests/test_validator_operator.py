@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import signal
 from pathlib import Path
 
@@ -51,6 +52,16 @@ SUBMISSIONS = (("miner-raised", "miner-raised", 101), ("miner-pass", "miner-pass
                ("miner-twice", "miner-twice", 101), ("miner-twice-again", "miner-twice", 102),
                ("miner-forged", "miner-forged", 103))
 RAISED = "rank 0 RuntimeError at kernels/forward.py:3: rank 0 boom"
+
+
+def test_commission_registration_arguments_match_worker_cli():
+    from goldsplit.chain.remote_worker_service import build_parser
+
+    template = Path(__file__).parents[1] / "scripts/arena/templates/commission_pair.sh.tmpl"
+    command, = (line for line in template.read_text().splitlines() if line.startswith("register()"))
+    argv = shlex.split(command.split(" make-registration ", 1)[1].split(";")[0])
+    args = build_parser().parse_args(["make-registration", *["2222" if v == "$POD_PORT" else v for v in argv]])
+    assert args.pod_port == 2222 and args.bind_ready_receipt
 
 
 def _cli(*argv: str, code: int = 0, env: dict[str, str] | None = None) -> str:
