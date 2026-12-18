@@ -59,10 +59,12 @@ python -m goldsplit.cli check "$kit/controls/combined" \
 Use a whole layer or its children. Overlapping claims are rejected. For the
 exact policy input and output see the [slot contract](../../../docs/architecture/slot-contract.md#vllm-batch-policy).
 The `combined` example uses stock layer, projection and cache implementations.
-Stock schedules up to 4,096 tokens with 96 active requests. Miners can use
-the profiled limits of 16,384 tokens and 160 requests. The example raises
-the opening prefill budget. Draft slots and memory availability can reduce
-actual scheduled work. Inspect the audit and graph receipts for each
+Stock admits up to 64 of the 96 offered sessions at once. The engine
+allocates and schedules up to 4,096 tokens per step. Miners can raise the
+active limit to 160, adjust prefill chunks and lower the step budget.
+The example requests the full allocation on opening prefill. Draft slots
+and memory availability can reduce actual scheduled work.
+Inspect the audit and graph receipts for each
 claimed address. A startup exception does not establish a numerical failure.
 
 For an independent MoE check use `controls/identity` and `controls/wrong`.
