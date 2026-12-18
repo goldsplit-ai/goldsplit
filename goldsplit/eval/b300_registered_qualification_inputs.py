@@ -271,7 +271,7 @@ class B300RegisteredQualificationPolicy:
     audit_sample_rate_ppm: int = 1_000_000
     audit_minimum_calls: int = 32
     audit_max_new_tokens: int = 2
-    audit_toplogprobs_num: int = 1
+    audit_toplogprobs_num: int = dc_field(default=0, init=False)
     # Registered controls whose speed non-PASS still reaches the audit (never T).
     audit_control_delta_digests: tuple[str, ...] = ()
     # The node audit's per-row floor (SlotAuditControl.row_floor_ppm), sealed per arena.
@@ -337,11 +337,7 @@ class B300RegisteredQualificationPolicy:
                 "audit sample rate exceeds one million ppm"
             )
         object.__setattr__(self, "audit_sample_rate_ppm", rate)
-        for field in (
-            "audit_minimum_calls",
-            "audit_max_new_tokens",
-            "audit_toplogprobs_num",
-        ):
+        for field in ("audit_minimum_calls", "audit_max_new_tokens"):
             object.__setattr__(self, field, _positive(getattr(self, field), field))
         controls = tuple(self.audit_control_delta_digests)
         if controls != tuple(sorted({_digest(row, "audit control delta") for row in controls})):
@@ -364,7 +360,6 @@ class B300RegisteredQualificationPolicy:
         audit_sample_rate_ppm: int = 1_000_000,
         audit_minimum_calls: int = 32,
         audit_max_new_tokens: int = 2,
-        audit_toplogprobs_num: int = 1,
         audit_control_delta_digests: tuple[str, ...] = (),
         audit_row_floor_ppm: int = ROW_FLOOR_PPM,
     ) -> "B300RegisteredQualificationPolicy":
@@ -388,7 +383,6 @@ class B300RegisteredQualificationPolicy:
             audit_sample_rate_ppm,
             audit_minimum_calls,
             audit_max_new_tokens,
-            audit_toplogprobs_num,
             audit_control_delta_digests,
             audit_row_floor_ppm,
         )

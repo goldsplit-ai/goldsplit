@@ -1,0 +1,73 @@
+# Qwen4 35B on one H100
+
+This is a development kit for one dedicated 80 GB H100. The target is
+`engine`. All entries in one submission are measured together. The operator
+owns the checkpoint, workload, request timing, sampler, draft count and
+hardware configuration.
+
+Use the local `Qwen/Qwen4-35B-A3B-FP8` checkpoint at revision
+`96ea0a8503cae69ab63ba4710bce595e50d2998e`. The private worker uses vLLM
+`0.35.0rc1.dev267+g937ab3837`, Python 3.12 and the Goldsplit distribution
+installed beside the engine. The distribution registers the vLLM plugin.
+The worker also installs a `.pth` containing `import goldsplit.bootstrap`.
+The engine uses the checkpoint's own MTP head with three draft tokens, BF16
+recurrent state, prefix caching and CPU offload for Engram.
+
+The operator enables `GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY=1` for this profile.
+The untimed audit checks the content of reused KV blocks. Timed workers keep
+the cache handoff guards and completion receipts. A separate pristine engine
+checks the quality of the timed outputs. This keeps the GPU cost of hashing
+pages out of the speed comparison.
+
+Run the following in a disposable worker. Set `MODEL` to the read-only model
+directory and `OUT` to a writable parent. Each invocation needs a new output
+directory. The development batches exercise prefix reuse and graph coverage.
+The validator has its own sealed multi-turn workload.
+
+The RL rollout profile offers 96 concurrent sessions to one GPU. Optimize
+aggregate output tokens per second. The host counts deliveries during the
+busy interval, including output from unfinished replies. An MTP burst counts
+when the host receives it. Warmup uses separate prompts.
+
+Every reply must finish. Throughput measured through the last reply must
+reach at least 97% of stock. First-token delay, streaming gaps and individual
+decode speeds are diagnostic only. Long replies have the same rules as short
+ones. Pristine T compares the sampled distribution with stock in both
+directions, including changes from sharpening the output logits.
+
+```bash
+kit=examples/arena_inputs/qwen435b
+python -m goldsplit.cli verify "$kit/controls/combined"
+python -m goldsplit.cli check "$kit/controls/combined" \
+  --model "$MODEL" --engine-config "$kit/engine-config.json" \
+  --requests "$kit/development-requests.json" \
+  --audit-row-floor-ppm 150000 --output "$OUT/combined"
+```
+
+| Address | Miner implementation |
+|---|---|
+| `model.layers.*` | Replace the whole decoder layer, including residual mixing, attention and routed experts. |
+| `model.layers.*.linear_attn` | Replace recurrent attention. The audit restores and compares state as well as outputs. |
+| `model.layers.*.self_attn` | Replace sparse attention. The audit includes K/V and raw and compressed index keys. |
+| `model.layers.*.mlp` | Replace MoE blocks, respecting the routed output structure. |
+| `model.layers.40.mlp` | Target the built-in MTP draft head's MoE block alone. |
+| `logits_processor` | Project sampled hidden states into logits before the stock sampler. This runs after graph replay. |
+| `tree_cache` | Supply a subclass of the running vLLM KV cache manager. Reused blocks undergo a content check. |
+| `queue_order` | Return a permutation of waiting requests. |
+| `batch_policy` | Raise or lower the token, prefill and admission budgets, reserve KV blocks, order and retract requests. |
+
+Use a whole layer or its children. Overlapping claims are rejected. For the
+exact policy input and output see the [slot contract](../../../docs/architecture/slot-contract.md#vllm-batch-policy).
+The `combined` example uses stock layer, projection and cache implementations.
+Stock admits up to 64 of the 96 offered sessions at once. The engine
+allocates and schedules up to 4,096 tokens per step. Miners can raise the
+active limit to 160, adjust prefill chunks and lower the step budget.
+The example requests the full allocation on opening prefill. Draft slots
+and memory availability can reduce actual scheduled work.
+Inspect the audit and graph receipts for each
+claimed address. A startup exception does not establish a numerical failure.
+
+For an independent MoE check use `controls/identity` and `controls/wrong`.
+The latter deliberately corrupts routed outputs. Use `sg-engine-config.json`
+with those two controls in a separate SGLang environment. SGLang's named
+scheduler objects and the vLLM batch policy are backend-specific.

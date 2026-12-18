@@ -425,6 +425,48 @@ admission then applies the order under its own budgets, so the address chooses w
 next, never how much is admitted. Every rank must receive the same answer, so the entry
 is a pure function of the view. Declare no `prepare`.
 
+On vLLM, `queue_order` runs when two or more requests are waiting. Each row
+reports remaining prompt tokens, computed tokens and the number of scheduled
+tokens since the request entered the policy's view.
+
+The vLLM `logits_processor` node is the language model's output projection.
+The worker calls it while sampling live requests after decoder graph replay.
+Dummy sampler calls and engine warmups do not earn coverage. Numerical checks
+still apply. The sampler, acceptance logic and token budgets stay under
+validator control.
+
+## vLLM batch policy
+
+The `engine` target accepts one `batch_policy` entry on vLLM. The EngineCore
+calls `entry(view)` before a nonempty scheduling step, after `queue_order`.
+The view contains `running` and `waiting`, each a tuple of pairs giving prompt
+length and tokens computed so far. The other entries are the current
+`max_active`, `tokens` and `chunk` limits, the profiled `slot_capacity` and
+`token_capacity`, KV pool counts `free_blocks`, `block_capacity` and
+`reserve_blocks`, and `last_scheduled` (tokens scheduled last step).
+The view omits request IDs, token contents and the amount of generation remaining.
+
+Return a dictionary. Omitting a field keeps its stock behavior.
+
+| Key | Decision for this step |
+|---|---|
+| `order` | Permutation of the running positions. FCFS visits the head first and can preempt from the tail. |
+| `max_active` | Admission cap through `slot_capacity`. Existing requests can finish above a reduced cap. |
+| `tokens` | Total scheduling budget through `token_capacity`. vLLM also budgets input space for drafting. |
+| `chunk` | Long-prefill threshold for vLLM's chunked prefill. A stock value of zero means no fixed threshold. |
+| `reserve_blocks` | KV watermark from zero through `block_capacity` for waiting admissions while other work is running. |
+| `retract` | Number to preempt from the ordered tail using vLLM's native preemption path. Leave at least one running. Delivery-pending requests cannot be retracted. |
+
+Token and row budgets are positive integers within the profiled capacity.
+The chunk threshold can rise to `token_capacity`. vLLM retains its own
+checkpoint alignment, adaptive chunking and single-request rules. It owns
+allocation, preemption, sampling and the scheduler output. Goldsplit restores
+the budget limits after each call, including on error. Running order follows
+the resulting stock queue into the next step. A policy has no `prepare`,
+variant or eligibility filters. It must have a completion receipt, like
+`queue_order`. A mixed engine bundle must also meet the audit and graph
+requirements of every model node and the content checks of any cache entry.
+
 ## Engine objects
 
 An address under `sglang`, in the `engine` target, names one of the scheduler

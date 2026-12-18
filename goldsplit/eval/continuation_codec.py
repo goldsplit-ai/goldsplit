@@ -165,6 +165,8 @@ class ContinuationCodec:
         return {
             name: self._encode_value(getattr(value, name), hint, f"{key}.{name}")
             for name, hint in hints.items()
+            if not (type(value).__dataclass_fields__[name].metadata.get("omit_empty_tuple")
+                    and getattr(value, name) == ())
         }
 
     def _encode_value(self, value: object, hint: object, where: str) -> object:
@@ -251,6 +253,11 @@ class ContinuationCodec:
     def _decode_dataclass(self, value: object, cls: type) -> object:
         key = _type_key(cls)
         hints = self._hints[key]
+        # Keep pre-stream reference bytes canonical. Only explicitly optional empty tuples can be omitted.
+        if type(value) is dict and set(value) != set(hints):
+            for name in hints.keys() - value.keys():
+                if cls.__dataclass_fields__[name].metadata.get("omit_empty_tuple"):
+                    value = {**value, name: []}
         if type(value) is not dict or set(value) != set(hints):
             raise ContinuationCodecError(f"{key} payload fields are not closed")
         kwargs = {

@@ -19,6 +19,30 @@ LAYOUTS = {
 }
 
 
+@pytest.mark.parametrize("cores", [0, 1, 2])
+def test_single_gpu_vllm_pins_the_only_engine_core(tmp_path, monkeypatch, cores):
+    plan = {"schedulers": [2], "pool": [3], "engines": [[4, 5]]}
+    pids = [100, *range(110, 110 + cores)]
+    for pid in pids:
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "cmdline").write_text("python" if pid == 100 else "VLLM::EngineCore")
+    pinned = {}
+    monkeypatch.setattr(engine_worker, "Path", lambda path: tmp_path / path.removeprefix("/proc/"))
+    monkeypatch.setattr(engine_worker, "_process_tree", lambda root: pids)
+    monkeypatch.setattr(engine_worker, "_node_cpus", lambda cpu: {2, 3, 4, 5})
+    monkeypatch.setattr(engine_worker, "os", SimpleNamespace(
+        getpid=lambda: 100, listdir=lambda path: [path.split("/")[2], "120"],
+        sched_setaffinity=lambda pid, cpus: pinned.__setitem__(pid, cpus),
+    ))
+    args = dict(pinned=1, lane_engines=1, engines=((None, 0, 1, 1),))
+    if cores != 1:
+        with pytest.raises(RuntimeError, match="CPU pin plan found"):
+            engine_worker._pin_engine_processes(json.dumps(plan), **args)
+    else:
+        engine_worker._pin_engine_processes(json.dumps(plan), **args)
+        assert pinned == {100: {5}, 110: {2}, 120: {3}}
+
+
 @pytest.mark.parametrize("name", LAYOUTS)
 def test_engine_role_pins_follow_the_running_engines(tmp_path, monkeypatch, name):
     """Each running engine's ranks take its own GPUs' schedulers and its plan engine's vCPUs; an engine with

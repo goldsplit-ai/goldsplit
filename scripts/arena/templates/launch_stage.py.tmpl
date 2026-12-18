@@ -19,7 +19,6 @@ for name in ('base','state-root','host','user','known-hosts','image-proof','shar
              'lane','model-input','bootstrap-inputs','source','source-metadata','operator-archive'):
     parser.add_argument('--'+name,required=True)
 parser.add_argument('--model-token',type=Path,required=True)
-# The CPU VM's ssh config carries the same port for its own ssh/scp to the pod.
 parser.add_argument('--pod-port',default='22')
 parser.add_argument('--runtime-seed',required=True)
 args = parser.parse_args()
@@ -38,7 +37,7 @@ if not os.environ.get('SSH_AUTH_SOCK'):
         'pid':int(re.search(r'SSH_AGENT_PID=(\d+)',output).group(1)),
         'socket':socket,'key_path':str(base/'ssh_key')})+'\n')
 subprocess.run(['ssh-add','-T',str(base/'ssh_key.pub')],check=True)
-opts = ['-i',str(base/'ssh_key'),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
+opts = ['-o','Port='+args.pod_port,'-i',str(base/'ssh_key'),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
         '-o','UserKnownHostsFile='+args.known_hosts,'-o','ConnectTimeout=12',
         '-o','ServerAliveInterval=10','-o','ServerAliveCountMax=2']
 endpoint = args.user+'@'+args.host

@@ -52,7 +52,20 @@ and yields `NO_DECISION`. An optional `load_margin` fails a candidate from its
 second boot when one load's throughput ratio has its upper bound under
 `1 - load_margin` (`load_regression` names the load).
 
-Policies 24 and 25 enforce these revenue and streaming-tail gates:
+The Qwen4 RL profile offers 96 concurrent sessions on one GPU. Both input
+prices are zero. The score counts output delivered on the host through the
+busy interval, including partial replies. Each candidate must also retain
+at least 97% of stock throughput over the complete replay. Compare total
+decoded tokens divided by total elapsed time across each arm's two boots.
+Every turn must complete. Long replies have no separate latency requirement.
+
+This profile omits both per-load decode tables and disables both stall
+bounds. The required positive contract values are 0.000001 tokens/s and
+the 2,400-second replay deadline for first-token latency. Every completed
+multi-token reply fits these bounds. The raw timing measurements remain
+available. Pristine T uses two-sided `entropy_delta` and tail checks.
+
+Other profiles can apply the following revenue and streaming controls.
 
 - `api_prices` (`input_per_m`, `cached_input_per_m`, `output_per_m`) replaces raw
   elapsed seconds with `duration_s / list_usd` per load window, where each
@@ -73,7 +86,7 @@ Policies 24 and 25 enforce these revenue and streaming-tail gates:
 - `itl_bound_s` enforces a hard 99th-percentile host-observed inter-token gap
   bound (`service_itl_not_met`), timed strictly on the trusted host from
   token-verified streaming progress frames (`phase_latency.HostTokenClock`).
-- Temperature-1 sampled replay requires two-sided `mean_nll` and/or
+- Temperature-1 sampled replay requires two-sided `mean_nll`, `entropy_delta` or
   `entropy_residual` ($-\log p_t(y_t) - H^*_t$, where $H^*_t$ is the teacher's mean
   $-\log p_t$ over the served top-p nucleus renormalized, $H(p_t)$ at top_p 1) calibration
   (`MetricCalibration(..., two_sided=True)`) so Pristine `T` rejects both
@@ -85,6 +98,11 @@ Policies 24 and 25 enforce these revenue and streaming-tail gates:
   balanced: sharpened sampling offset by a few improbable tokens reads zero. An
   arena therefore also seals `tail_rate` and `tail_excess_nll` two-sided at a
   low tail threshold, where sharpening shows as the missing tail.
+- `entropy_delta` compares the same residual with stock on each graded turn,
+  weighting by the output token count. A two-sided limit bounds both
+  sharpening and degradation relative to stock even when both absolute
+  residuals fall inside the allowed range. Its stock envelope checks the
+  absolute difference between two stock observations per turn.
 - A seeded arena (`GOLDSPLIT_SEEDED_SAMPLING` in its sealed engine environment)
   also seals `pick_mismatch`. The metrics above grade a distribution, and
   tokens sampled fairly at another time meet them. A seeded engine instead

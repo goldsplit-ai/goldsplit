@@ -61,11 +61,12 @@ class GoodputPolicy:
     cold_span: float = 0.0
     itl_bound_s: float = 0.0
     decode_p10_floors: tuple[tuple[int, float], ...] = ()
+    drain_ratio: float = 0.0
 
     def __post_init__(self):
         values = (self.required, self.null_noise, self.attainment_tolerance, self.attainment_margin,
                   self.boot_noise, self.futility_margin, self.load_margin, self.steady_span,
-                  self.bar_futility, self.cold_span, self.itl_bound_s)
+                  self.bar_futility, self.cold_span, self.itl_bound_s, self.drain_ratio)
         floors, p10_floors = self.decode_floors, self.decode_p10_floors
         if (type(self.contract) is not ServiceContract
             or type(self.api_prices) is not ApiPriceTable
@@ -77,6 +78,7 @@ class GoodputPolicy:
             or not 0 <= self.attainment_tolerance <= 1 or not 0 <= self.attainment_margin < 1
             or self.bar_futility not in (0, 1) or (self.bar_futility and not self.futility_margin)
             or self.cold_span not in (0, 1) or (self.cold_span and not self.steady_span)
+            or not 0 <= self.drain_ratio <= 1 or (self.drain_ratio and (not self.cold_span or self.api_prices.input_per_m))
             or self.itl_bound_s < 0
             or type(floors) is not tuple
             or type(p10_floors) is not tuple
@@ -123,7 +125,7 @@ class GoodputPolicy:
                 **{key: format(getattr(self, key), ".17g") for key in self.__dataclass_fields__
                    if key not in ("contract", "decode_floors", "decode_p10_floors", "api_prices")
                    and (key not in ("futility_margin", "load_margin", "steady_span",
-                                    "bar_futility", "cold_span", "itl_bound_s") or getattr(self, key))},
+                                    "bar_futility", "cold_span", "itl_bound_s", "drain_ratio") or getattr(self, key))},
                 **({"decode_floors": {str(load): format(floor, ".17g") for load, floor in self.decode_floors}}
                    if self.decode_floors else {}),
                 **({"decode_p10_floors": {str(load): format(floor, ".17g") for load, floor in self.decode_p10_floors}}
@@ -135,7 +137,7 @@ class GoodputPolicy:
         fields = set(cls.__dataclass_fields__)
         for optional in ("futility_margin", "decode_floors", "load_margin",
                          "steady_span", "bar_futility", "cold_span", "itl_bound_s",
-                         "decode_p10_floors"):
+                         "decode_p10_floors", "drain_ratio"):
             if type(value) is dict and optional not in value:
                 fields -= {optional}
         if (type(value) is not dict or set(value) != fields or type(value["contract"]) is not dict
@@ -222,7 +224,7 @@ class GoodputReadSet:
             load_margin=policy.load_margin, steady_span=policy.steady_span, cold_span=bool(policy.cold_span),
             futility_bar=float(self.payment_bar) if policy.bar_futility and self.payment_bar else 1.0,
             prices=policy.api_prices, itl_bound_s=policy.itl_bound_s,
-            decode_p10_floors=policy.p10_floors(self.loads),
+            decode_p10_floors=policy.p10_floors(self.loads), drain_ratio=policy.drain_ratio,
         )
         if type(result) is not ServiceVerdict or not math.isfinite(result.ratio) or result.ratio <= 0:
             raise ValueError("service scorer returned another policy or result type")

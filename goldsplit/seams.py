@@ -109,8 +109,9 @@ ENGINE_OBJECTS = (
 # tensors (``goldsplit.entry_weights``) and is the one address without an entry function.
 ENGINE_OBJECT = "sglang"
 QUEUE_ORDER = "queue_order"
+BATCH_POLICY = "batch_policy"
 WEIGHTS = "weights"
-SCHEDULER_ADDRESSES = (QUEUE_ORDER, ENGINE_OBJECT, "tree_cache", WEIGHTS)
+SCHEDULER_ADDRESSES = (QUEUE_ORDER, BATCH_POLICY, ENGINE_OBJECT, "tree_cache", WEIGHTS)
 
 
 def scheduler_address(slot: str) -> bool:
@@ -121,7 +122,7 @@ def audited(slot: str) -> bool:
     """Whether the audit role counts for this address: a model node's calls against stock, the cache by content, the
     weights by the values put in place. An engine object and the queue order have no check per call."""
 
-    return slot.split(".")[0] not in (ENGINE_OBJECT, QUEUE_ORDER)
+    return slot.split(".")[0] not in (ENGINE_OBJECT, QUEUE_ORDER, BATCH_POLICY)
 
 
 def admit(tree, op, *, error: type[Exception]) -> None:

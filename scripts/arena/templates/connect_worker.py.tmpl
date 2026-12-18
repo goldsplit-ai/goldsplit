@@ -33,7 +33,7 @@ if not source.exists():
     source.mkdir(mode=0o700,parents=True)
     with tarfile.open(archive,mode='r:') as incoming:incoming.extractall(source,filter='data')
     for path in [source,*source.rglob('*')]:path.chmod(path.stat().st_mode & ~0o222)
-ssh=['ssh','-i',str(base/'ssh_key'),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
+ssh=['ssh','-p',args.pod_port,'-i',str(base/'ssh_key'),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
      '-o','UserKnownHostsFile='+args.known_hosts,'-o','ConnectTimeout=15',args.user+'@'+args.host]
 handoff=state/'handoffs'/args.tag
 handoff.mkdir(mode=0o700,parents=True,exist_ok=True)

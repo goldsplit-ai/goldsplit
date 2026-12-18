@@ -26,7 +26,7 @@ def _finite_nonneg(value: object) -> bool:
 
 @dataclass(frozen=True)
 class ApiPriceTable:
-    """List prices in USD per 1M tokens for uncached input, ideal cached input, and output."""
+    """Per-million list prices. Zero input prices count only completed output tokens."""
 
     input_per_m: float
     cached_input_per_m: float
@@ -35,11 +35,10 @@ class ApiPriceTable:
     def __post_init__(self) -> None:
         if (
             any(not _finite_nonneg(v) for v in (self.input_per_m, self.cached_input_per_m, self.output_per_m))
-            or self.input_per_m <= 0.0
             or self.output_per_m <= 0.0
             or self.cached_input_per_m > self.input_per_m
         ):
-            raise ValueError("API price table must have positive input/output and cached <= input")
+            raise ValueError("API price table requires positive output and 0 <= cached <= input")
         object.__setattr__(self, "input_per_m", float(self.input_per_m))
         object.__setattr__(self, "cached_input_per_m", float(self.cached_input_per_m))
         object.__setattr__(self, "output_per_m", float(self.output_per_m))

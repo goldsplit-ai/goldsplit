@@ -94,12 +94,14 @@ class _Group:
     state: bool  # one Mamba-family state page per block
     tensors: list = field(default_factory=list)  # (tensor, kind) drawn on this rank
     reads_from: object = None  # request length -> first token a hit's forward reads (the image's hit_start_block)
+    ring: bool = False
 
 
 @dataclass
 class _Req:
     row: int
     blocks: list  # block ids per group, as the worker's block table holds them
+    prefill: int = 0
     tokens: int = 0  # tokens digested so far
     sums: list = field(default_factory=lambda: [0] * len(_MODULI))
     ends: list = field(default_factory=list)  # digest at each unit end
@@ -107,6 +109,20 @@ class _Req:
     units: int = 0  # units recorded or served
     state_at: int = 0  # token count whose state is recorded or served
     step: tuple = (0, 0)  # (computed before, scheduled) of the request's last scheduled step
+    checkpoints: dict | None = None
+
+
+def _kv_heads(module, cache):
+    if cache.dim() != 4 or cache.shape[1] != getattr(module, "num_kv_heads", -1):
+        return False
+    if type(module).__name__ == "Qwen4ExpQSAAttention":
+        return cache.shape[3] == 2 * module.head_dim
+    return hasattr(module, "head_size") and cache.shape[3] == module.head_size + getattr(module, "head_size_v", 0)
+
+
+def _qsa_index(module, cache):
+    return (type(module).__name__ in ("QSARawKeyCache", "QSACompressedKeyCache")
+            and cache.dim() == 4 and cache.shape[2:] == (1, module.head_size) and cache.dtype == module.dtype)
 
 
 class CacheAudit:
@@ -143,8 +159,19 @@ class CacheAudit:
         for g in runner.kv_cache_config.kv_cache_groups:
             # A DSpark drafter's DFlash sliding window backs only the blocks a draft reads: a hit for an L-token
             # request leaves those wholly below L - reach null (single_type_kv_cache_manager.py:1572-1578, 1604).
-            group = _Group(g.block_size, g.dcp_sharded, is_mamba_group(g),
-                           reads_from=partial(g.manager_cls.hit_start_block, g.manager_config, block_size=1))
+            group = _Group(g.block_size, g.dcp_sharded, is_mamba_group(g))
+            if hasattr(g.manager_cls, "hit_start_block"):
+                group.reads_from = partial(g.manager_cls.hit_start_block, g.manager_config, block_size=1)
+            elif g.manager_cls.__name__ == "CircularBufferManager" and not g.manager_cls.prefix_cacheable(g.manager_config):
+                # The raw compressor ring owns a fresh block per request. Only complete groups can be reused.
+                if not all(type(context[n]).__name__ == "QSARawKeyCache"
+                           and self.unit % context[n].compress_ratio == 0 for n in g.layer_names):
+                    raise RuntimeError(f"{ADDRESS}: unknown circular cache")
+                group.ring = True
+                self.groups.append(group)
+                continue
+            elif not group.state and g.manager_cls.__name__ != "FullAttentionManager":
+                raise RuntimeError(f"{ADDRESS}: unknown prefix manager {g.manager_cls}")
             if not group.state and (group.block * (self.dcp if group.sharded else 1) % self.unit
                                     or self.unit % (self.interleave * (self.dcp if group.sharded else 1))):
                 raise RuntimeError(f"{ADDRESS}: a {g.block_size}-token group does not tile "
@@ -198,10 +225,13 @@ class CacheAudit:
                 return [(cache, "index")]
             if cache.shape[-1] == getattr(module, "kv_lora_rank", -1) + getattr(module, "qk_rope_head_dim", 0):
                 return [(cache.unsqueeze(1), "mla")]
-        if (torch.is_tensor(cache) and cache.dim() == 4 and not state
-                and cache.shape[1] == getattr(module, "num_kv_heads", -1)
-                and cache.shape[3] == getattr(module, "head_size", -1) + getattr(module, "head_size_v", 0)):
-            return [(cache, "kv")]
+        if torch.is_tensor(cache) and not state:
+            if _kv_heads(module, cache):
+                return [(cache, "kv")]
+            if _qsa_index(module, cache) and type(module).__name__ == "QSACompressedKeyCache":
+                if self.unit % module.compress_ratio or self.dcp != 1:
+                    raise RuntimeError(f"{ADDRESS}: unsupported compressed index alignment")
+                return [(cache.transpose(1, 2), ("compressed", module.compress_ratio))]
         return None
 
     # Digests: sum_j (t_j + 1) * b**(k-1-j) mod p over the first k tokens, kept as a running sum.
@@ -248,6 +278,13 @@ class CacheAudit:
         for n, (tensor, kind, stride) in enumerate(group.tensors):
             if kind == "state":
                 words = self._words(tensor[index])
+            elif isinstance(kind, tuple):
+                # A complete group of logical tokens owns one compressed key.
+                ratio, page = kind[1], tensor.shape[2]
+                col = slots[:, ::ratio] % group.block // ratio
+                block = slots[:, ::ratio] // group.block
+                at = block * (stride or group.block // ratio // page) + col // page
+                words = self._words(tensor[at, :, col % page])
             else:  # the kernel page of each slot: block b's page j is b * stride + j (stride 0: pages contiguous)
                 page = tensor.shape[1 if kind == "index" else 2]
                 at_page = slots // group.block * (stride or group.block // page) + slots % group.block // page
@@ -287,6 +324,8 @@ class CacheAudit:
         pairs = []
         units = list(range(req.units, upto // self.unit))
         for gi, group in enumerate(self.groups):
+            if group.ring:
+                continue
             if group.state:
                 if state > req.state_at:
                     # A multi-token speculative decode step (DSpark + ReplaySSM) that overshoots a
@@ -311,9 +350,12 @@ class CacheAudit:
     def _checkpoint_pairs(self, req: _Req, count: int):
         """The prefill checkpoint state the last step exported mid-chunk, located by the image's own rule
         (``mamba/checkpoint.py:18-55``), which the scheduler and the KDA metadata builder share."""
+        start, scheduled = req.step
+        if req.checkpoints is not None:
+            return [(gi, self._digest(req, start + offset), [page], 0)
+                    for gi, (offset, page) in req.checkpoints.items() if offset and start + offset <= count]
         from vllm.model_executor.layers.mamba.checkpoint import compute_mamba_prefill_checkpoints
 
-        start, scheduled = req.step
         pairs = []
         for gi, group in enumerate(self.groups):
             if not group.state or not scheduled or self.checkpoint["checkpoint_alignment"] is None:
@@ -349,11 +391,15 @@ class CacheAudit:
             for (rid, req), count in zip(live, done):
                 if count > req.tokens:
                     self._extend(req, states.all_token_ids.gpu[req.row, req.tokens:count].tolist())
-                # Draft KV for the last accepted tokens may land next step; a leaving request writes no more.
-                upto = count if rid in leaving else max(0, count - self.lag)
+                # Live siblings can already read complete prompt pages. Only the generated tail lags behind
+                # speculation. The last prompt token is recomputed for logits on a full prefix hit.
+                prompt = min(count, max(0, req.prefill - 1))
+                upto = count if rid in leaving else max(prompt, count - self.lag)
                 pairs += [p for p in self._pairs(req, upto, count, record=True) + self._checkpoint_pairs(req, count)
                           if p[2] is not None]
                 req.step = (0, 0)
+                if req.checkpoints is not None:
+                    req.checkpoints = {}
                 req.units, req.state_at = max(req.units, upto // self.unit), max(req.state_at, count)
             for cells in self._hash(pairs):
                 for c in cells:
@@ -389,10 +435,16 @@ class CacheAudit:
             if served % self.unit:
                 _refuse(f"it served {served} tokens, off the {self.unit}-token hit grid")
             req = self.reqs[new.req_id] = _Req(states.req_id_to_index[new.req_id], [list(b) for b in new.block_ids],
-                                               step=(served, scheduled.get(new.req_id, 0)))
+                                               prefill=len(new.prefill_token_ids), step=(served, scheduled.get(new.req_id, 0)))
             self._extend(req, new.prefill_token_ids[:served])
             # A unit no forward of this request reads (below a drafter window) holds nothing to check, null or not.
-            reads = [g.reads_from(len(new.prefill_token_ids)) for g in self.groups]
+            for gi, group in enumerate(self.groups):
+                if group.ring:
+                    blocks = req.blocks[gi]
+                    if len(blocks) != 1 or not blocks[0] or any(
+                            other is not req and blocks == other.blocks[gi] for other in self.reqs.values()):
+                        _refuse("missing or shared circular state")
+            reads = [g.reads_from(len(new.prefill_token_ids)) if g.reads_from else 0 for g in self.groups]
             pairs = [p for p in self._pairs(req, served, served)
                      if self.groups[p[0]].state or (p[3] + 1) * self.unit > reads[p[0]]]
             req.units, req.state_at = served // self.unit, served
@@ -411,6 +463,13 @@ class CacheAudit:
                 _refuse("it served a prefix whose recurrent state block is missing")
             else:
                 self.bad.bitwise_or_((~ok).any().to(self.torch.int32))
+        if hasattr(scheduler_output, "mamba_prefill_checkpoints"):
+            # New schedulers allocate the state destination, which need not be the request's live page.
+            checkpoints = scheduler_output.mamba_prefill_checkpoints or {}
+            for rid in scheduled:
+                if rid in self.reqs:
+                    self.reqs[rid].checkpoints = {gi: values[rid] for gi, values in checkpoints.items()
+                                                  if rid in values}
         if not self.audited and self.event is not None:
             self.flag.copy_(self.bad, non_blocking=True)
             self.event.record()

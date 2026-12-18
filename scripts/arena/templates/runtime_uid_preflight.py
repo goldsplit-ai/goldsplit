@@ -26,7 +26,7 @@ env = {'HOME': cache+'/home', 'TMPDIR': '/tmp', 'CUDA_CACHE_PATH': cache+'/cuda'
        'SGLANG_CACHE_DIR': cache+'/sglang', 'TORCH_EXTENSIONS_DIR': cache+'/torch-extensions',
        'TORCHINDUCTOR_CACHE_DIR': cache+'/torchinductor', 'TRITON_CACHE_DIR': cache+'/triton',
        'TRITON_HOME': cache+'/triton-home', 'XDG_CACHE_HOME': cache+'/xdg'}
-command = ['/usr/bin/docker','run','--rm','--name=goldsplit-spot-fs-preflight-'+args.tag,
+command = [profile['docker_binary'],'run','--rm','--name=goldsplit-spot-fs-preflight-'+args.tag,
            '--runtime=runc','--network=none','--cap-drop=ALL',
            '--security-opt=no-new-privileges=true',f'--user={uid}:{gid}',
            '--env=NVIDIA_VISIBLE_DEVICES=void','--env=CUDA_VISIBLE_DEVICES=',

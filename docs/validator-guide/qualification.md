@@ -860,8 +860,10 @@ controls.
 The dashboard groups mean same-work seconds, decode rate, first-token time and attainment by stock reference
 boot, candidate boot and, on older evidence, stock bracket after PASS. Its `score_basis` is `retained_reference_boots`.
 The detail gives the load, windows per boot, workload identity, required gain, unsuccessful requests and speed-stage
-duration. At each load, service goodput counts successful turns meeting both sealed latency and decode limits and
-their output tokens over the full replay, including openings and drain. The retained workload and policy identify
+duration. The Qwen4 rollout profile scores streamed output with 96 offered sessions. It requires
+at least 97% of stock throughput through the last reply. Per-user delay and decode
+rates are diagnostic. See [Scoring](scoring.md) for the contract and quality checks.
+The retained workload and policy identify
 the regime. Evaluations under retired policies show their verdict only.
 
 The economic interpretation assumes identical billable work, fixed GPU

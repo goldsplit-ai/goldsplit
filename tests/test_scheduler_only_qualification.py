@@ -8,7 +8,9 @@ import pytest
 
 from goldsplit.engine_tree import EngineTreeError, inspect_contribution
 from goldsplit.eval.b300_registered_qualification import B300RegisteredQualificationError, _audit_members
+from goldsplit.eval.b300_registered_qualification_inputs import B300RegisteredQualificationPolicy
 from goldsplit.eval.engine_worker import _eager_audit_engine
+from goldsplit.eval.oci_session_protocol import BatchRequest, expected_evidence_payload_bytes
 from goldsplit.integrations import sglang_engine, sglang_order
 from goldsplit.manifest import load_manifest
 from goldsplit.registry import KernelImpl, KernelRegistry, eligibility_from_metadata
@@ -33,7 +35,7 @@ def _bundle(root: Path, *slots: str, extra: str = "") -> Path:
 
 def test_engine_admits_the_queue_order_and_listed_decisions_and_nothing_else_of_sglang(tmp_path):
     catalog = default_target_catalog()
-    admitted = ("queue_order", f"{ADDER}.add_one_req", "sglang.srt.mem_cache.prefill_budget.SWAPrefillBudget",
+    admitted = ("queue_order", "batch_policy", f"{ADDER}.add_one_req", "sglang.srt.mem_cache.prefill_budget.SWAPrefillBudget",
                 *ENGINE_OBJECTS)
     for index, slot in enumerate(admitted):
         assert catalog.resolve_manifest(load_manifest(_bundle(tmp_path / f"ok{index}", slot))).target_id == "engine"
@@ -63,7 +65,7 @@ def test_intake_refuses_a_declared_domain_on_an_engine_entry(tmp_path):
                                 catalog=catalog).target_id == "engine"
     for index, extra in enumerate(('dtypes = ["bfloat16"]\n', 'architectures = ["sm_90"]\n', 'variant = "fast"\n',
                                    'prepare = "order"\n')):
-        for slot in ("queue_order", f"{ADDER}.add_one_req"):
+        for slot in ("queue_order", "batch_policy", f"{ADDER}.add_one_req"):
             with pytest.raises(EngineTreeError, match="declares no dtypes, architectures, metadata, prepare"):
                 inspect_contribution(_bundle(tmp_path / f"no{index}{slot[:3]}", slot, extra=extra), catalog=catalog)
     with pytest.raises(EngineTreeError, match="'queue_order' takes no sub-addresses"):
@@ -155,6 +157,16 @@ def test_engine_binder_refuses_a_name_sglang_lacks_and_an_entry_nothing_selects(
     dtyped = registry(f"{ADDER}.should_defer", eligibility=eligibility_from_metadata(None, ("bfloat16",)))
     with pytest.raises(TypeError, match="no entry is selected"):
         sglang_engine.install(dtyped)
+
+
+def test_registered_eager_audit_requests_fit_the_binary_evidence_protocol():
+    policy = B300RegisteredQualificationPolicy.seal(
+        default_target_catalog(), registered_target_ids=("forward_pass",), model_profile_key="qwen435b",
+        verification_policy_digest=_h("verification"), nll_tail_threshold="0.1", tokens_per_prompt=2, select_count=2,
+    )
+    request = BatchRequest("a" * 32, _h("launch"), "b" * 32, "c" * 32, 0, ("audit",),
+                           policy.audit_max_new_tokens, policy.audit_toplogprobs_num, 1.0)
+    assert expected_evidence_payload_bytes(request) > 0
 
 
 def test_eager_audit_seals_prefill_graphs_off_wherever_the_engine_defines_the_key(monkeypatch):

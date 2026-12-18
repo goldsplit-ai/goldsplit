@@ -1,0 +1,31 @@
+{
+  "tp_size": 1,
+  "log_level": "error",
+  "dtype": "bfloat16",
+  "language_model_only": true,
+  "mem_fraction_static": 0.95,
+  "context_length": 32768,
+  "max_running_requests": 160,
+  "max_num_active_seqs": 64,
+  "max_num_batched_tokens": 4096,
+  "max_num_scheduled_tokens": 4096,
+  "enable_prefix_caching": true,
+  "mamba_ssm_cache_dtype": "bfloat16",
+  "speculative_config": {
+    "method": "mtp",
+    "num_speculative_tokens": 3
+  },
+  "override_generation_config": {
+    "temperature": "1.0",
+    "top_p": "0.95",
+    "top_k": "20"
+  },
+  "engine_env": {
+    "GOLDSPLIT_ENGINE_BACKEND": "vllm",
+    "GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY": "1",
+    "VLLM_ENGINE_READY_TIMEOUT_S": "1200"
+  },
+  "engram_config": {
+    "cpu_offload": true
+  }
+}

@@ -673,7 +673,7 @@ def execution_lines(ranks: tuple[RankExecution, ...] | list[RankExecution]) -> l
         if row.load_error:
             lines.append(
                 f"  {'FAILED TO LOAD':<26s} GPU {row.rank}: {row.load_error} — that GPU "
-                "ran SGLang's own kernel instead of yours"
+                "could not load the bundle"
             )
     eager = eager_slots(slot.slot for row in ranks for slot in row.slots)
     by_slot: dict[str, list[tuple[int, object]]] = {}
@@ -691,12 +691,12 @@ def execution_lines(ranks: tuple[RankExecution, ...] | list[RankExecution]) -> l
         # ``all``, not ``any``: one GPU serving SGLang's kernel out of a captured
         # graph makes the whole measurement SGLang's, so a partial yes is a no.
         graph = (
-            "outside the CUDA graph, where SGLang runs this slot eagerly"
+            "outside the CUDA graph, where the engine runs this slot eagerly"
             if name in eager
             else "inside the CUDA graph on every GPU"
             if captured and all(c is True for c in captured)
-            else "NOT inside the CUDA graph on every GPU — the timed runs would "
-            "replay SGLang's kernel, not yours"
+            else "outside the decoder graph on vLLM" if name == "logits_processor" and all(c is False for c in captured)
+            else "missing CUDA graph capture on at least one GPU"
             if any(c is False for c in captured)
             else "we did not record whether it was inside the CUDA graph"
         )

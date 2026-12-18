@@ -26,6 +26,7 @@ def _read(path, threshold):
             if any(not math.isfinite(x) or x < 0 for x in ent):
                 raise ValueError(f"{path}: malformed teacher entropy")
             entry["entropy_residual"] = statistics.mean(x - h for x, h in zip(nll, ent))
+            entry["entropy_delta"] = entry["entropy_residual"]
         if len(toks[0]) >= 4:  # served token, then the teacher's seeded pick
             misses = sum(token[1] != token[3] for token in toks)
             entry["pick_mismatch"] = misses / len(toks)
@@ -60,7 +61,7 @@ def _stock_speed_noise(path):
         for r in reads.incumbent[i * count:(i + 1) * count]:
             work = reads.work(r.load)
             cost = _read_cost(r, work, steady_span=policy.steady_span, cold_span=bool(policy.cold_span),
-                              prices=policy.api_prices)
+                              prices=policy.api_prices, streamed=bool(policy.drain_ratio))
             costs.setdefault(r.load, []).append(cost)
         boots.append(statistics.mean(math.log(statistics.mean(v)) for v in costs.values()))
     from goldsplit.eval.continuation_codec import ContinuationCodec
@@ -123,6 +124,8 @@ def measure(files, policy, speed_witness, slice_digest, slice_keys):
                           if name == "entropy_residual" else
                           [values[key][name] - (0 if arm == "stock" and name.startswith("pick_") else reference[key][name])
                            for key in panel])
+                if name == "entropy_delta" and arm != "stock":
+                    deltas = [d * values[key]["tokens"] / tokens for d, key in zip(deltas, panel, strict=True)]
                 scored = list(map(abs, deltas)) if arm == "stock" else deltas
                 low, high = _interval(scored, z)
                 limit = float(policy["limits"][name]["stock_envelope" if arm == "stock" else "candidate_delta"])

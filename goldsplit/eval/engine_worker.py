@@ -401,6 +401,9 @@ def _require_execution_completion(
     # graph, such as the scheduler's prefix cache, runs in every timed step without one,
     # and so does every slot on a prefill server, which captures no decode graph.
     eager = eager_slots(row.get("slot") for row in completed)
+    if "logits_processor" in expected_slots and _engine_backend(os.environ) == "vllm":
+        # This node emits a completion only inside GPUModelRunner.sample, after graph replay.
+        eager = eager | {"logits_processor"}
     captured = [
         row for row in completed
         if row.get("captured") is True or row.get("slot") in eager or row.get("pid") in eager_members
@@ -420,7 +423,7 @@ def _require_execution_completion(
     done = {(row.get("slot"), row.get("pid")) for row in completed}
     known = {row.get("pid"): row for row in completed}
     bound = [{**known.get(member.get("pid"), member), "slot": slot}
-             for slot in expected_slots if not seams.audited(slot)
+             for slot in expected_slots if not seams.audited(slot) and slot != seams.BATCH_POLICY
              for member in active_receipts if (slot, member.get("pid")) not in done]
     completed, captured = completed + declined + bound, captured + declined + bound
     passed, detail = receipts.completed_gate(
@@ -601,8 +604,13 @@ def _pin_engine_processes(plan: str | None, *, pinned: int, lane_engines: int, f
                 ranks.setdefault(side, []).append(int(rank[1]))
                 cpus = {scheduler_cpus[engines[side][1] + int(rank[1])]}
             elif title.startswith("VLLM::EngineCore"):
+                vllm = True
                 cores[side] += 1
                 cpus = {roles[first + side][0]} if roles is not None else pool
+                # With TP1 the uniprocess executor runs GPU rank zero inside EngineCore.
+                if engines[side][2:] == (1, 1):
+                    ranks.setdefault(side, []).append(0)
+                    cpus = {scheduler_cpus[engines[side][1]]}
             elif roles is not None and title.startswith("sglang::data_parallel_controller"):
                 controllers[side] += 1
                 cpus = {roles[first + side][0]}
@@ -764,10 +772,10 @@ def isolated_engine_session(
             if backend == "vllm" and active and bundle_path:
                 from goldsplit.integrations.vllm_plugin import _bundle_slot_roles
 
-                # Node slots load in every TP worker, scheduler slots in the one EngineCore.
+                # The single-GPU executor hosts both roles in one process, with one active receipt.
                 has_node, has_sched = _bundle_slot_roles(bundle_path)
                 if has_sched:
-                    expected_members = tp + 1 if has_node else 1
+                    expected_members = tp + 1 if has_node and tp > 1 else 1
             eager_members: frozenset[int] = frozenset()
             try:
                 if backend == "sglang" and not routing_policy:
@@ -807,7 +815,7 @@ def isolated_engine_session(
                         )
 
                 rosters = [(active_receipts, expected_slots, expected_members)]
-                if has_node and has_sched:
+                if has_node and has_sched and tp > 1:
                     from goldsplit.seams import scheduler_address
 
                     # Every member registers the whole bundle, but a composed bundle runs its nodes in the TP workers

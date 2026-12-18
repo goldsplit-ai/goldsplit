@@ -36,12 +36,14 @@ publication = publish_worker_bundle(BUNDLE, WORK / "publications", content_hash(
 SCOPE, POLICY, DB = IntakeScope("0x" + "0" * 64, 0), IntakePolicy(), WORK / "intake/intake.sqlite3"
 BLOCK, HASH = 1, "0x" + "0" * 63 + "1"
 with FinalizedIntakeStore(DB, POLICY, scope=SCOPE) as store:
+    store.select_arena(manifest.runtime.arena_id)
     (row,) = store.reserve_finalized((FinalizedArrival("offchain-operator", publication.content_hash,
                                                        "offchain://" + publication.content_hash, BLOCK, HASH, 0),),
                                      finalized_block=BLOCK, finalized_block_hash=HASH)
     store.mark_fetching(row.reservation_id)
     store.mark_published(row.reservation_id, delta_fingerprint=fingerprint_submitted_delta(publication.root),
-                         publication_digest=publication.digest, publication_root=publication.root)
+                         publication_digest=publication.digest, publication_root=publication.root,
+                         competition_arena=manifest.runtime.arena_id)
     store.prepare_qualification_queue(service_digest=service.identity, closed_targets=manifest.closed_targets)
 coordinator = EvaluationCoordinator(intake_db=DB, policy=POLICY, scope=SCOPE, service=service, readiness=readiness,
                                     owner="offchain-qualification", advance_finalized_cursor=lambda: (BLOCK, HASH),
@@ -50,6 +52,8 @@ store, point = coordinator._open_at_durable_cursor()
 try:
     lease = store.claim_evaluation_lease(stage="qualification", owner=coordinator.owner, current_block=point[0],
                                          lease_blocks=coordinator.lease_blocks, max_members=1)
+    if lease is None:
+        raise RuntimeError(f"no claimable twin reservation for {manifest.runtime.arena_id}")
     rows = tuple(store.get(rid) for rid in lease.reservation_ids)
     attempts = tuple(store.qualification_attempts(r.reservation_id) + 1 for r in rows)
 finally:

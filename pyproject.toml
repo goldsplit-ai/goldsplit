@@ -23,7 +23,7 @@ dependencies = [
 # documented no-GPU quickstart. Note: on Linux the default torch wheel bundles
 # CUDA libs (heavier download); for a lean CPU-only install do
 # `pip install torch --index-url https://download.pytorch.org/whl/cpu` first.
-cpu = ["torch"]
+cpu = ["torch", "numpy"]
 dev = ["pytest>=7", "ruff==0.12.7", "httpx>=0.24"]
 dashboard = ["fastapi>=0.100", "uvicorn>=0.23", "Pillow>=10.0"]
 # Multi-turn replay and tokenizer dependencies.

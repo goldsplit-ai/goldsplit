@@ -15,8 +15,9 @@ model_download = json.load(open("__MODEL_DOWNLOAD_JSON__"))
 if receipt["content_digest"] != ready["model"]["content_digest"]:
     raise SystemExit("ABORT=model_receipt_differs_from_ready")
 image = ready["worker_image"]
+docker = str(Path(ready["source"]["path"]).resolve().parent / "bin" / "docker")
 probe = subprocess.run(
-    ["/usr/bin/docker", "run", "--rm", "--pull=never", "--network=none", "--read-only", "--user=65534:65534",
+    [docker, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--user=65534:65534",
      "--tmpfs=/tmp:rw,size=64m", "--workdir=/tmp", "--env=NVIDIA_VISIBLE_DEVICES=void", "--env=CUDA_VISIBLE_DEVICES=",
      "--entrypoint=/usr/bin/python3.12", image, "-I", "-S", "-c", _CONTAINER_SCRIPT],
     check=True, capture_output=True, text=True, timeout=300)
@@ -44,7 +45,7 @@ base_profile = json.load(open("__DEPLOYMENT_TEMPLATE_JSON__"))
 profile = {
     "architecture": "@ARCHITECTURE@",
     "arena_id": "@ARENA_ID@",
-    "docker_binary": str(Path(ready["source"]["path"]).resolve().parent / "bin" / "docker"),
+    "docker_binary": docker,
     "gid": 65534,
     "image": image,
     "incumbent": "stock",

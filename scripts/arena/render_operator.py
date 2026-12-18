@@ -52,7 +52,7 @@ OPTIONAL_KEYS = {"decode_floors", "decode_p10_floors", "replay_windows", "audit_
                  "replay_warm_windows", "steady_span", "quality", "speed_policy_version", "bar_futility",
                  "pause_order", "audit_sample_rate_ppm", "cold_span", "quality_every_load", "flush_each_load",
                  "load_sessions", "feedback_turns", "itl_bound_s", "api_prices", "service_contract", "temperature",
-                 "pause_load", "replay_max_work_seconds", "target"}
+                 "pause_load", "replay_max_work_seconds", "target", "drain_ratio"}
 # architecture and topology_class: the GPU's sm target and NVLink class the deployment profile seals (sm103 and
 # nvlink-sxm6 on the B300 pods, sm90 and nvlink-sxm5 on H200).
 NODE_KEYS = {"name", "scheduler_starts", "helper_starts", "client_cpus", "architecture", "topology_class"}
@@ -139,6 +139,13 @@ def load_operator(path: Path) -> dict:
         raise SystemExit(f"{path}: bar_futility is true, sealed with decode_floors")
     if "cold_span" in operator and ("steady_span" not in operator or operator["cold_span"] is not True):
         raise SystemExit(f"{path}: cold_span is true, sealed with steady_span")
+    if "drain_ratio" in operator and (
+        not operator.get("cold_span") or operator.get("replay_warm_windows") != 0
+        or operator.get("replay_windows") != 1 or type(operator["drain_ratio"]) is not str
+        or not re.fullmatch(r"1|0\.[0-9]*[1-9]", operator["drain_ratio"])
+        or operator.get("api_prices", {}).get("input_per_m") != "0"
+    ):
+        raise SystemExit(f"{path}: drain_ratio requires one cold output-only pass and a floor in (0, 1]")
     for flag in ("quality_every_load", "flush_each_load", "feedback_turns", "pause_load"):
         if flag in operator and operator[flag] is not True:
             raise SystemExit(f"{path}: {flag} is true when present")
@@ -389,6 +396,7 @@ def main() -> None:
         margin += f', steady_span={operator["steady_span"]}' if "steady_span" in operator else ""
         margin += ", bar_futility=1.0" if "bar_futility" in operator else ""
         margin += ", cold_span=1.0" if "cold_span" in operator else ""
+        margin += f', drain_ratio={operator["drain_ratio"]}' if "drain_ratio" in operator else ""
         if "itl_bound_s" in operator:
             margin += f', itl_bound_s={operator["itl_bound_s"]}'
         if "decode_p10_floors" in operator:

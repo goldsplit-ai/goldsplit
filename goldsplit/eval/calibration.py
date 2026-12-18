@@ -46,6 +46,7 @@ _CALIBRATION_ALGORITHMS = frozenset({"teacher-familywise-v1", "teacher-familywis
 _METRIC_DIRECTIONS = {
     "mean_nll": "lower",
     "tail_excess_nll": "lower",
+    "entropy_delta": "lower",
     "entropy_residual": "lower", "pick_mismatch": "lower", "pick_excess": "lower",
     "tail_rate": "lower",
     "worst_nll": "lower",

@@ -19,7 +19,7 @@ SERVICE=$STAGE/worker-bootstrap/bin/remote_worker_service.py; A=$QA/goldsplit_b3
 CRED=$OPS/@SLUG@-b300-pair-$TAG-credential.secret; CRED_ID=@SLUG@-b300-pair-$TAG
 step() { echo "STEP $1 $(date -u +%H:%M:%SZ)"; }
 sid() { $PY -c 'import json,sys;from goldsplit.chain.mainnet_screen_dispatcher import _manifest_from_dict;print(_manifest_from_dict(json.load(open(sys.argv[1]))).service_id)' "$STAGE/commissioned/arena-service-manifest.json"; }
-register() { $PY -B -m goldsplit.chain.remote_worker_service make-registration --ready-receipt "$STAGE/ready-receipt.json" --worker-readiness "$STAGE/commissioned/worker-readiness.json" --known-hosts "$KNOWN" --pod-host $HOSTADDR --pod-port $POD_PORT --pod-user $POD_USER --service-identity "$1" --remote-service "$SERVICE" --adapter "$A" --credential "$CRED" --credential-id "$CRED_ID" --python-executable "$PY" --lane-devices "$LANE" --max-response-bytes 67108864 --bind-ready-receipt --output "$STAGE/registration.json"; }
+register() { $PY -B -m goldsplit.chain.remote_worker_service make-registration --ready-receipt "$STAGE/ready-receipt.json" --worker-readiness "$STAGE/commissioned/worker-readiness.json" --known-hosts "$KNOWN" --pod-host $HOSTADDR --pod-port $POD_PORT --pod-user $POD_USER --service-identity "$1" --remote-service "$SERVICE" --adapter "$A" --credential "$CRED" --credential-id "$CRED_ID" --max-response-bytes 67108864 --bind-ready-receipt --output "$STAGE/registration.json"; }
 materialize() { $PY -B -m goldsplit.eval.b300_deployment materialize --ready-receipt "$STAGE/ready-receipt.json" --authority-config "$1/authority-config.json" --measurement-config "$1/measurement-config.json" --calibration-package "$2" --calibration-projection-receipt "$3" --prompt-authority "$QA/prompt-authority.current.json" --output-root "$STAGE/commissioned"; }
 test "$(id -u)" = 0
 test ! -e "$STAGE"
@@ -33,7 +33,7 @@ cp "$PACKET/goldsplit_b300_qualification_adapter.py" "$A"; chmod 500 "$A"
 mkdir -p -m 700 "$OPS"; test ! -e "$CRED"; head -c 48 /dev/urandom > "$CRED"; chmod 400 "$CRED"; test "$(stat -c %s "$CRED")" = 48
 cp "$CRED" "$STAGE/remote-worker/credential.secret"; chmod 400 "$STAGE/remote-worker/credential.secret"
 # The sshd answering on the public address does not use /etc/ssh/ssh_host_ed25519_key (observed 2026-10-09): pin the key the CPU VM really sees.
-if [ ! -f "$KNOWN" ]; then ssh-keyscan -T 10 -t ed25519 "$HOSTADDR" 2>/dev/null | grep -v '^#' > "$KNOWN"; chmod 600 "$KNOWN"; fi
+if [ ! -f "$KNOWN" ]; then ssh-keyscan -p "$POD_PORT" -T 10 -t ed25519 "$HOSTADDR" 2>/dev/null | grep -v '^#' > "$KNOWN"; chmod 600 "$KNOWN"; fi
 test "$(wc -l < "$KNOWN")" = 1
 ACTIVE=$(sshd -T 2>/dev/null | awk '/^hostkey /{print $2}' | while read k; do [ -f "$k.pub" ] && ssh-keygen -lf "$k.pub" | awk '{print $2}'; done | tr '\n' ' ')
 PINNED=$(ssh-keygen -lf "$KNOWN" | awk '{print $2}')

@@ -208,7 +208,7 @@ _SEALED_ENGINE_ATTRS = (
     *((module, cls, name) for module, cls, names in (
         ("vllm.model_executor.model_loader.base_loader", "BaseModelLoader", ("load_model",)),
         ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner",
-         ("load_model", "execute_model", "sample_tokens", "capture_model", "finish_requests", "update_requests")),
+         ("load_model", "execute_model", "sample", "sample_tokens", "capture_model", "finish_requests", "update_requests")),
         ("vllm.v1.worker.gpu.cudagraph_utils", "CudaGraphManager", ("capture", "dispatch", "run_fullgraph")),
         ("vllm.v1.worker.gpu.cudagraph_utils", "ModelCudaGraphManager", ("capture", "run_fullgraph")),
         ("vllm.v1.worker.gpu.sample.sampler", "Sampler",

@@ -22,7 +22,7 @@ from typing import Iterable, Mapping
 
 from goldsplit._strict import NODE_ADDRESS, require_node_members
 from goldsplit.manifest import CompetitionEntry, DEFAULT_VARIANT, Manifest
-from goldsplit.seams import ENGINE_OBJECTS, QUEUE_ORDER, WEIGHTS
+from goldsplit.seams import BATCH_POLICY, ENGINE_OBJECTS, QUEUE_ORDER, WEIGHTS
 from goldsplit.stack_identity import canonical_digest
 
 # Catalog identities are consensus-bearing and survive the product/package
@@ -609,7 +609,7 @@ PREFIX_CACHE_TARGET = "prefix_cache"
 # a cache or scheduler change sets (43 GLM-5.3-Flash rows over three loads, 2026-11-16), so gains never multiply.
 # Its scheduler roots are the queue's order and the validator-listed decisions; any other SGLang object stays stock.
 ENGINE_TARGET = "engine"
-ENGINE_ROOTS = tuple(sorted(("logits_processor", "model", QUEUE_ORDER, "tree_cache", *ENGINE_OBJECTS)))
+ENGINE_ROOTS = tuple(sorted(("logits_processor", "model", QUEUE_ORDER, BATCH_POLICY, "tree_cache", *ENGINE_OBJECTS)))
 # The same bundle with the model's own weights beside it, for an arena whose entries may also change how the model is
 # stored. A target of its own, so an arena that registers only ``engine`` keeps its identity and refuses weights.
 ENGINE_WEIGHTS_TARGET = "engine_weights"

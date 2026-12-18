@@ -21,6 +21,7 @@ that every model contains or admits each address:
 | `model` | Whole decoder stack, only where the arena can grade it |
 | `tree_cache` | The scheduler's runtime cache object (see below) |
 | `queue_order` | The order in which waiting requests are admitted ([contract](../architecture/slot-contract.md#the-queue-order)); `entry(view)` returns a permutation, target `engine` |
+| `batch_policy` | [vLLM running order, admission and prefill budgets](../architecture/slot-contract.md#vllm-batch-policy) on the `engine` target |
 | `sglang.<dotted path>` | One listed scheduler decision or a method of a listed class ([contract](../architecture/slot-contract.md#engine-objects)); `entry(stock)` returns its replacement, target `engine` |
 | `weights` | A `.safetensors` file of tensors that replace the checkpoint's ([contract](../architecture/slot-contract.md#a-bundles-own-weights)); no entry, target `engine_weights` |
 

@@ -36,6 +36,7 @@ call the stock children it does not replace.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -127,6 +128,10 @@ def _tensors(value: object, found: list[torch.Tensor], *, fields: bool = False) 
                 found.append(item)
             else:
                 _tensors(item, found, fields=fields)
+    elif fields and dataclasses.is_dataclass(value) and not isinstance(value, (type, torch.nn.Module)):
+        # Qwen4's gated MoE returns a slotted dataclass without a __dict__.
+        for field in dataclasses.fields(value):
+            _tensors(getattr(value, field.name), found, fields=True)
     elif fields and hasattr(value, "__dict__") and not isinstance(value, torch.nn.Module):
         for item in vars(value).values():
             _tensors(item, found, fields=fields)
@@ -216,7 +221,15 @@ def _state_rows(
     rows = _recurrent_rows(runner, batch, layer if conv_layer is None else conv_layer)
     if batch.out_cache_loc is None:
         return rows
-    rows += _cache_rows(runner.token_to_kv_pool, batch, layer)
+    full = getattr(runner.token_to_kv_pool, "full_attention_layer_id_mapping", None)
+    if type(layer) is int and isinstance(full, dict):
+        # HybridLinearKVPool stores only full-attention layers, in compact order.
+        if layer in full:
+            rows += _kv_rows(runner.token_to_kv_pool.full_kv_pool, batch.out_cache_loc.long(), full[layer])
+        elif layer not in getattr(runner.req_to_token_pool, "mamba_map", {}) or not rows:
+            raise RuntimeError(f"layer {layer} has no audited hybrid cache entry")
+    else:
+        rows += _cache_rows(runner.token_to_kv_pool, batch, layer)
     model = getattr(runner, "model", None)
     hasher = getattr(getattr(model, "model", model), "engram_hasher", None)
     history = getattr(hasher, "history", None)

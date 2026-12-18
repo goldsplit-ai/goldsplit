@@ -22,7 +22,8 @@ ENGINE_KWARG_KINDS: Mapping[str, str] = {
         disaggregation_decode_extra_slots disaggregation_decode_polling_interval
         dcp_size max_mamba_cache_size mamba_max_states_per_path mamba_track_interval
         speculative_dflash_block_size decode_context_parallel_size cp_kv_cache_interleave_size
-        max_num_seqs max_num_batched_tokens max_model_len block_size prefill_schedule_interval
+        max_num_seqs max_num_active_seqs max_num_batched_tokens max_num_scheduled_tokens
+        max_model_len block_size prefill_schedule_interval
         ep_num_redundant_experts eplb_rebalance_num_iterations expert_distribution_recorder_buffer_size
     """.split(), "positive_int"),
     **dict.fromkeys("""

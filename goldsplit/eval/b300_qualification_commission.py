@@ -102,7 +102,7 @@ _TEACHER_STRIPPED_KWARGS = frozenset({
 })
 
 
-def _light_teacher_config(config):
+def _light_teacher_config(config, *, peak_context_tokens=0):
     """Strip decode graphs, speculation, and host HiCache from the prefill-only teacher T.
 
     Pristine T runs only ``max_new_tokens=0`` teacher-forced prefill logprobs on a handful of
@@ -125,6 +125,11 @@ def _light_teacher_config(config):
     # vLLM budgets weights, non-torch memory, the activation peak and KV inside its fraction: Kimi K3.1 Pro on
     # B300 needs 236.9 of 267.7 GiB a rank (0.885; stock boot log, 2026-12-10), so 0.80 leaves it no KV at all.
     cap = 0.90 if config.engine_env.get("GOLDSPLIT_ENGINE_BACKEND") == "vllm" else 0.80
+    # vLLM scores the whole reply as prompt logprobs, then requests one discarded decode token.
+    if peak_context_tokens and config.engine_env.get("GOLDSPLIT_ENGINE_BACKEND") == "vllm":
+        key = "max_model_len" if "max_model_len" in stripped else "context_length"
+        if stripped.get(key) == peak_context_tokens:
+            stripped[key] += 1
     mem = min(config.mem_fraction_static, cap) if config.mem_fraction_static is not None else None
     if "gpu_memory_utilization" in stripped and isinstance(stripped["gpu_memory_utilization"], (int, float)):
         stripped["gpu_memory_utilization"] = min(float(stripped["gpu_memory_utilization"]), cap)
@@ -148,7 +153,9 @@ def _pristine_reference_authority(
     tree is what keeps T stock.
     """
 
-    pristine_config = _light_teacher_config(baseline_session_plan.engine_config)
+    replay = baseline_session_plan.replay
+    peak = max(s.peak_context_tokens for s in replay.slice.sessions) if replay else 0
+    pristine_config = _light_teacher_config(baseline_session_plan.engine_config, peak_context_tokens=peak)
     pristine_launch = replace(
         incumbent_launch,
         stack_digest=pristine_tree.stack_digest,
@@ -494,15 +501,15 @@ def _compose_locked(
         inputs, calibration_context, screen_lane
     )
     if float(session_block["temperature"]) == 1.0 and not any(
-        m.name in {"mean_nll", "entropy_residual"} and m.two_sided for m in calibration_manifest.quality_metrics
+        m.name in {"mean_nll", "entropy_residual", "entropy_delta"} and m.two_sided for m in calibration_manifest.quality_metrics
     ):
         raise B300QualificationCommissionError(
-            "temperature-1 replay requires two-sided mean_nll or entropy_residual calibration"
+            "temperature-1 replay requires two-sided mean_nll or entropy_residual or entropy_delta calibration"
         )
     # Teacher entropy travels only in the per-role frames that feedback turns select; without them the grader
     # met a metric its worker never encoded, after the GPU time was spent (two-week audit, 2026-11-28).
-    if not replay.feedback_turns and any(m.name == "entropy_residual" for m in calibration_manifest.quality_metrics):
-        raise B300QualificationCommissionError("entropy_residual calibration requires feedback_turns replay")
+    if not replay.feedback_turns and any(m.name in ("entropy_residual", "entropy_delta") for m in calibration_manifest.quality_metrics):
+        raise B300QualificationCommissionError("entropy_residual or entropy_delta calibration requires feedback_turns replay")
     # A seeded engine refuses a sampled request at any other temperature, and only the token replay hands the
     # teacher each request's seed: a switch without its metric grades nothing, and a metric without its switch
     # met unseeded tokens after the GPU time was spent.

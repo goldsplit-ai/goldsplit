@@ -155,7 +155,7 @@ def _per_load(reads, policy) -> list[dict[str, Any]]:
 
     A boot's per-window cost under a sealed steady span is seconds per warm turn, not the whole fixed-work span the
     window table shows; on a GLM-5.3-Flash PD twin the two disagreed by up to 1.6 points at one load (2026-11-12)."""
-    from goldsplit.eval.service_capacity import decode_p50, fixed_work_rate, steady_span_cost
+    from goldsplit.eval.service_capacity import _read_cost, decode_p50, fixed_work_rate, steady_span_cost
 
     if not reads.reference_boots or not reads.candidate:
         return []
@@ -164,6 +164,9 @@ def _per_load(reads, policy) -> list[dict[str, Any]]:
 
     def cost(read):
         work = reads.work(read.load)
+        if policy.drain_ratio:
+            return _read_cost(read, work, steady_span=policy.steady_span, cold_span=True,
+                              prices=policy.api_prices, streamed=True)
         return (steady_span_cost(read, work, policy.steady_span, bool(policy.cold_span)) if policy.steady_span
                 else fixed_work_rate(read, work).elapsed_s)
 
