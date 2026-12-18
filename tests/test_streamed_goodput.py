@@ -63,3 +63,14 @@ def test_old_reference_encoding_is_stable_and_new_policy_needs_an_output_only_sp
     with pytest.raises(ValueError):
         GoodputPolicy(ServiceContract(10, 5, .9), 1, .01, .02, 0, ApiPriceTable(1, 0, 1),
                       steady_span=.5, cold_span=1, drain_ratio=.97)
+
+
+@pytest.mark.parametrize("key", ["context_length", "max_model_len"])
+def test_teacher_scores_a_reply_that_fills_the_serving_context(key):
+    from goldsplit.eval.b300_qualification_commission import _light_teacher_config
+    from goldsplit.eval.oci_session_protocol import EngineSessionConfig
+
+    cfg = EngineSessionConfig("/goldsplit/input/model", "bfloat16", False, None, False, .95, "error", 160, 1,
+                              None, False, engine_kwargs={key: 32768}, engine_env={"GOLDSPLIT_ENGINE_BACKEND": "vllm"})
+    assert _light_teacher_config(cfg, peak_context_tokens=32768).engine_kwargs[key] == 32769
+    assert _light_teacher_config(cfg, peak_context_tokens=32767).engine_kwargs[key] == cfg.engine_kwargs[key] == 32768
