@@ -29,6 +29,12 @@ workload.
 ## Qwen4 on a single H100
 
 The private development kit lives in `examples/arena_inputs/qwen435b`.
+For the Qwen4 RL profile, optimize aggregate decoded tokens per GPU-second
+with 96 sessions offered. The engine can admit fewer at once. The validator
+counts streamed output during the busy interval and requires at least 97%
+of stock throughput through the final reply. Per-stream latency is diagnostic.
+Pristine T checks sampling quality against stock in both directions.
+
 The operator selects vLLM with `GOLDSPLIT_ENGINE_BACKEND`. The same
 `goldsplit check` command also accepts the SGLang development configuration
 in its own environment. Each environment needs the installed Goldsplit

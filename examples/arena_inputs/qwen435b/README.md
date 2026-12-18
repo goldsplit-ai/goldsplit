@@ -24,11 +24,16 @@ directory and `OUT` to a writable parent. Each invocation needs a new output
 directory. The development batches exercise prefix reuse and graph coverage.
 The validator has its own sealed multi-turn workload.
 
-For streamed scoring the host credits output through the busy interval,
-including tokens from replies still in flight. An MTP burst counts when the
-host sees it. The validator also compares throughput through the last reply
-and checks the service promise separately on replies over 2,000 tokens.
-Warmup uses separate prompts. Replaying a scored window for warmup is refused.
+The RL rollout profile offers 96 concurrent sessions to one GPU. Optimize
+aggregate output tokens per second. The host counts deliveries during the
+busy interval, including output from unfinished replies. An MTP burst counts
+when the host receives it. Warmup uses separate prompts.
+
+Every reply must finish. Throughput measured through the last reply must
+reach at least 97% of stock. First-token delay, streaming gaps and individual
+decode speeds are diagnostic only. Long replies have the same rules as short
+ones. Pristine T compares the sampled distribution with stock in both
+directions, including changes from sharpening the output logits.
 
 ```bash
 kit=examples/arena_inputs/qwen435b
