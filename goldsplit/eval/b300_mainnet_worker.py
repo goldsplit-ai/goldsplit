@@ -1,0 +1,440 @@
+"""Closed pod-side execution for one leased B300 evaluation job.
+
+The worker accepts only the exact in-process lease products constructed by the
+CPU coordinator.  It does not decode candidate metadata into modules, commands,
+arguments, or executables.  Deployment code must supply the already sealed arena
+manifest, B300 authorities, and READY receipt before a job can run.
+
+Transport and durable lease mutation remain outside this module.  A fixed,
+deployment-owned adapter may deserialize a sealed request into these exact types
+and serialize the returned typed envelope, but no field in a candidate bundle or
+arena manifest selects that adapter.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+
+from goldsplit.arena_service import (
+    ArenaCandidateBinding,
+    ArenaQualificationWork,
+    ArenaService,
+    ArenaServiceManifest,
+)
+from goldsplit.chain.evaluation_leases import EvaluationLease
+from goldsplit.chain.evaluation_coordinator import (
+    SYSTEMIC_QUALIFICATION_REASONS,
+    EvaluationCoordinatorError,
+    EvaluationResultEnvelope,
+    EvaluationRun,
+    WorkerReadiness,
+)
+from goldsplit.chain.remote_qualification_hold import (
+    RemoteQualificationHoldReason,
+    RemoteQualificationWorkerHold,
+)
+from goldsplit.eval.b300_arena_provider import (
+    B300ArenaServiceProvider,
+    B300DeploymentAuthorities,
+)
+from goldsplit.eval.evidence_store import EvidenceArtifactRef
+from goldsplit.eval.oci_backend import OCIEngineExecutor
+from goldsplit.eval.oci_outer_session import OuterSessionInfrastructureError
+from goldsplit.eval.qualification import QualificationDecision
+from goldsplit.eval.qualification_continuation import (
+    QualificationContinuationError,
+    QualificationContinuationStore,
+)
+from goldsplit.eval.qualification_intake import (
+    QualificationAuthorityManifest,
+    QualificationIntakeBatch,
+    QualificationIntakeError,
+    QualificationPlanFactory,
+    run_qualification_intake,
+)
+from goldsplit.eval.qualification_runner import (
+    ATTEMPT_SCHEMA_V3,
+    reopen_causal_qualification,
+)
+from goldsplit.stack_identity import canonical_digest, require_sha256_hex
+
+
+WORKER_SCHEMA = "goldsplit.eval.b300-mainnet-worker.v1"
+_LOG = logging.getLogger(__name__)
+
+
+class B300MainnetWorkerError(RuntimeError):
+    """A leased job or sealed worker authority is inconsistent."""
+
+
+def _resident_evidence_hold(
+    request_digest: str,
+    authority_digest: str,
+    source_digest: str,
+    failure: BaseException | None = None,
+    reason: RemoteQualificationHoldReason = RemoteQualificationHoldReason.RESIDENT_EVIDENCE_UNAVAILABLE,
+) -> RemoteQualificationWorkerHold:
+    failure_type = ""
+    failure_message = ""
+    diagnostic_digest = ""
+    if failure is not None:
+        chain = []
+        current: BaseException | None = failure
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            chain.append(f"{type(current).__name__}: {current}")
+            diagnostic = getattr(current, "diagnostic", None)
+            stream_sha256 = getattr(diagnostic, "stream_sha256", None)
+            if isinstance(stream_sha256, str) and stream_sha256:
+                diagnostic_digest = stream_sha256
+            current = current.__cause__ or current.__context__
+        failure_type = type(failure).__name__
+        failure_message = " <- ".join(chain)
+        if len(failure_message) > 2_000:
+            failure_message = failure_message[:500] + " ... " + failure_message[-1_495:]
+    return RemoteQualificationWorkerHold(
+        reason,
+        diagnostic_digest or canonical_digest(
+            "goldsplit.eval.b300-resident-qualification-hold.v1",
+            {"authority": authority_digest, "request": request_digest,
+             "source": source_digest},
+        ),
+        failure_type,
+        failure_message,
+    )
+
+
+@dataclass(frozen=True)
+class B300RemoteQualificationRun:
+    """Pod result plus the public authority that produced its evidence.
+
+    ``EvaluationRun`` deliberately carries only the qualification batch.  The
+    CPU cannot safely infer the private plan's public authority from that batch,
+    so the remote boundary returns the exact manifest alongside it.  Evidence
+    bytes and incumbent identities remain deployment-owned product fields; they
+    are not filesystem paths on this object.
+    """
+
+    run: EvaluationRun
+    authority_manifest: QualificationAuthorityManifest
+    screen_lane: str
+    supporting_evidence_refs: tuple[EvidenceArtifactRef, ...] = ()
+
+    def __post_init__(self) -> None:
+        references = (
+            tuple(self.supporting_evidence_refs)
+            if type(self.supporting_evidence_refs) is tuple
+            else ()
+        )
+        if (
+            type(self.run) is not EvaluationRun
+            or type(self.authority_manifest) is not QualificationAuthorityManifest
+            or type(self.run.payload) is not QualificationIntakeBatch
+            or self.run.lease.stage != "qualification"
+            or self.run.payload.authority_manifest_digest
+            != self.authority_manifest.digest
+            or self.screen_lane != "primary"
+            or type(self.supporting_evidence_refs) is not tuple
+            or any(type(row) is not EvidenceArtifactRef for row in references)
+            or references
+            != tuple(
+                sorted(
+                    references,
+                    key=lambda row: (
+                        row.domain,
+                        row.sha256,
+                        row.media_type,
+                        row.schema,
+                        row.size,
+                    ),
+                )
+            )
+            or len(set(references)) != len(references)
+            or len({row.sha256 for row in references}) != len(references)
+        ):
+            raise B300MainnetWorkerError(
+                "remote qualification result changed its sealed authority"
+            )
+        object.__setattr__(self, "supporting_evidence_refs", references)
+
+
+class B300MainnetWorker:
+    """Long-lived, single-flight worker over one sealed B300 service epoch."""
+
+    def __init__(
+        self,
+        manifest: ArenaServiceManifest,
+        authorities: B300DeploymentAuthorities,
+        readiness: WorkerReadiness,
+    ) -> None:
+        if type(manifest) is not ArenaServiceManifest:
+            raise B300MainnetWorkerError("worker manifest is not exactly typed")
+        if type(authorities) is not B300DeploymentAuthorities:
+            raise B300MainnetWorkerError("worker deployment authorities are not exact")
+        if type(readiness) is not WorkerReadiness:
+            raise B300MainnetWorkerError("worker readiness is not exactly typed")
+        provider = B300ArenaServiceProvider(manifest, authorities)
+        service = ArenaService(manifest, provider)
+        self._validate_readiness(readiness, service)
+        self.service = service
+        self.readiness = readiness
+        self._provider = provider
+        self._closed = False
+        self._lock = threading.RLock()
+        self.worker_digest = canonical_digest(
+            WORKER_SCHEMA,
+            {
+                "provider_digest": provider.provider_digest,
+                "ready_epoch": readiness.ready_epoch,
+                "ready_receipt_digest": readiness.ready_receipt_digest,
+                "remote_qualification_lane": "primary",
+                "service_digest": service.identity,
+                "worker_readiness_digest": readiness.digest,
+            },
+        )
+
+    def run_remote_qualification(
+        self,
+        lease: EvaluationLease,
+        candidates: tuple[ArenaCandidateBinding, ...],
+        *,
+        screen_lane: str,
+        continuation_store: QualificationContinuationStore,
+        request_digest: str,
+        payment_bar: str = "",
+    ) -> B300RemoteQualificationRun | RemoteQualificationWorkerHold:
+        """Run one path-free, lane-bound remote qualification cohort.
+
+        The CPU transport sends immutable publications, reservations, and the
+        retained screen lane.  One engine owns the whole physical lane, so only
+        the primary lane is commissioned; a reproduction lane is refused before
+        constructing private qualification work.
+        """
+
+        if type(continuation_store) is not QualificationContinuationStore:
+            raise B300MainnetWorkerError(
+                "remote qualification continuation store is not exact"
+            )
+        try:
+            request_digest = require_sha256_hex(
+                request_digest, field="authenticated request digest"
+            )
+        except ValueError as exc:
+            raise B300MainnetWorkerError(str(exc)) from None
+        candidate_rows = tuple(candidates) if type(candidates) is tuple else ()
+        if (
+            type(lease) is not EvaluationLease
+            or lease.stage != "qualification"
+            or not candidate_rows
+            or any(type(row) is not ArenaCandidateBinding for row in candidate_rows)
+            or lease.reservation_ids
+            != tuple(row.reservation.reservation_digest for row in candidate_rows)
+            or screen_lane != "primary"
+        ):
+            raise B300MainnetWorkerError(
+                "remote qualification lease differs from the exact leased cohort"
+            )
+        with self._lock:
+            if self._closed:
+                raise B300MainnetWorkerError("B300 mainnet worker is closed")
+            self._validate_readiness(self.readiness, self.service)
+            execution = self._execute_qualification(
+                candidate_rows,
+                continuation_store=continuation_store,
+                request_digest=request_digest,
+                payment_bar=payment_bar,
+            )
+            if type(execution) is RemoteQualificationWorkerHold:
+                return execution
+            payload, authority_manifest, supporting_evidence_refs = execution
+            disposition = "released" if self._systemic(payload) else "completed"
+            envelope = EvaluationResultEnvelope.seal(
+                lease,
+                self.readiness,
+                self.service,
+                payload,
+            )
+            run = EvaluationRun(lease, envelope, payload, disposition)
+            return B300RemoteQualificationRun(
+                run,
+                authority_manifest,
+                screen_lane,
+                supporting_evidence_refs,
+            )
+
+    def close(self) -> None:
+        """Permanently release the qualification provider."""
+
+        with self._lock:
+            if self._closed:
+                return
+            self._provider.close()
+            self._closed = True
+
+    def __enter__(self) -> "B300MainnetWorker":
+        with self._lock:
+            if self._closed:
+                raise B300MainnetWorkerError("B300 mainnet worker is closed")
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback) -> None:
+        self.close()
+
+    def _execute_qualification(
+        self,
+        candidates: tuple[ArenaCandidateBinding, ...],
+        *,
+        continuation_store: QualificationContinuationStore,
+        request_digest: str,
+        payment_bar: str = "",
+    ) -> (
+        tuple[
+            QualificationIntakeBatch,
+            QualificationAuthorityManifest,
+            tuple[EvidenceArtifactRef, ...],
+        ]
+        | RemoteQualificationWorkerHold
+    ):
+        work = self.service.plan_qualification(candidates, state=None)
+        self._validate_work(work, candidates)
+        from goldsplit.eval.qualification_worker_checkpoint import CheckpointComputationChanged, prepare_work
+
+        try:
+            work = prepare_work(work, continuation_store, request_digest)
+        except Exception as exc:
+            # Nothing has executed. Changed computation lets the CPU retire the
+            # checkpoint and evaluate the cohort fresh; any other restore failure
+            # holds this request instead of failing the worker epoch.
+            _LOG.exception("request %s refused its checkpoint before execution", request_digest)
+            return _resident_evidence_hold(
+                request_digest, work.factory.manifest.authority_digest,
+                work.factory.manifest.source_digest, exc,
+                RemoteQualificationHoldReason.CHECKPOINT_COMPUTATION_CHANGED
+                if isinstance(exc, CheckpointComputationChanged)
+                else RemoteQualificationHoldReason.RESIDENT_EVIDENCE_UNAVAILABLE)
+        supporting_evidence_refs: tuple[EvidenceArtifactRef, ...] = ()
+        try:
+            plan = work.factory.build()
+        except QualificationIntakeError as exc:
+            raise B300MainnetWorkerError(
+                "remote qualification could not reopen the prebuilt qualification plan"
+            ) from exc
+        try:
+            batch = run_qualification_intake(
+                work.factory,
+                executor=work.executor,
+                entropy_provider=work.entropy_provider,
+                deadline=float(work.deadline),
+                continuation_store=continuation_store,
+                request_digest=request_digest,
+                prebuilt_plan=plan,
+                payment_bar=payment_bar,
+            )
+        except (QualificationContinuationError, OuterSessionInfrastructureError) as exc:
+            _LOG.exception(
+                "resident continuation failed for request %s; the qualification "
+                "is held without a candidate decision",
+                request_digest,
+            )
+            return _resident_evidence_hold(
+                request_digest,
+                work.factory.manifest.authority_digest,
+                plan.prepared.source.digest,
+                failure=exc,
+            )
+        if (
+            batch.attempt_ref is not None
+            and batch.attempt_ref.schema == ATTEMPT_SCHEMA_V3
+        ):
+            attempt = reopen_causal_qualification(
+                plan.evidence_root,
+                batch.attempt_ref,
+                expected=plan,
+            )
+            supporting_evidence_refs += tuple(
+                report.raw_quality_artifact for report in attempt.reports
+            )
+            if attempt.worker_recovery is not None:
+                supporting_evidence_refs += (attempt.worker_recovery, plan.calibration_artifact_ref)
+        elif batch.attempt_ref is not None:
+            from goldsplit.eval.qualification_runner import STAGE_EXIT_SCHEMA, reopen_qualification_stage_exit
+
+            if batch.attempt_ref.schema == STAGE_EXIT_SCHEMA:
+                terminal = reopen_qualification_stage_exit(plan.evidence_root, batch.attempt_ref, expected=plan)
+                if terminal.worker_recovery is not None:
+                    supporting_evidence_refs += (terminal.worker_recovery, plan.calibration_artifact_ref)
+        supporting_evidence_refs = tuple(sorted(
+            set(supporting_evidence_refs),
+            key=lambda row: (
+                row.domain, row.sha256, row.media_type, row.schema, row.size
+            ),
+        ))
+        self._validate_batch(batch, work, candidates)
+        return batch, work.factory.manifest, supporting_evidence_refs
+
+    @staticmethod
+    def _validate_work(
+        work: ArenaQualificationWork,
+        candidates: tuple[ArenaCandidateBinding, ...],
+    ) -> None:
+        expected = tuple(candidate.reservation for candidate in candidates)
+        if (
+            type(work) is not ArenaQualificationWork
+            or type(work.factory) is not QualificationPlanFactory
+            or work.factory.manifest.reservations != expected
+            or type(work.executor) is not OCIEngineExecutor
+            or not callable(work.entropy_provider)
+        ):
+            raise B300MainnetWorkerError(
+                "qualification work changed the exact leased authority"
+            )
+
+    @staticmethod
+    def _validate_batch(
+        batch: QualificationIntakeBatch,
+        work: ArenaQualificationWork,
+        candidates: tuple[ArenaCandidateBinding, ...],
+    ) -> None:
+        expected = tuple(candidate.reservation for candidate in candidates)
+        if (
+            type(batch) is not QualificationIntakeBatch
+            or batch.authority_manifest_digest != work.factory.manifest.digest
+            or tuple(row.reservation_digest for row in batch.outcomes)
+            != tuple(row.reservation_digest for row in expected)
+            or tuple(row.selected_delta_digest for row in batch.outcomes)
+            != tuple(row.selected_delta_digest for row in expected)
+        ):
+            raise B300MainnetWorkerError(
+                "qualification result changed the exact leased cohort"
+            )
+
+    @staticmethod
+    def _systemic(batch: QualificationIntakeBatch) -> bool:
+        return bool(batch.outcomes) and all(
+            outcome.decision is QualificationDecision.NO_DECISION
+            and outcome.reason in SYSTEMIC_QUALIFICATION_REASONS
+            for outcome in batch.outcomes
+        )
+
+    @staticmethod
+    def _validate_readiness(
+        readiness: WorkerReadiness,
+        service: ArenaService,
+    ) -> None:
+        try:
+            readiness.validate(service)
+        except EvaluationCoordinatorError as exc:
+            raise B300MainnetWorkerError(
+                "worker readiness differs from the sealed B300 service"
+            ) from exc
+
+
+__all__ = [
+    "B300MainnetWorker",
+    "B300MainnetWorkerError",
+    "B300RemoteQualificationRun",
+    "WORKER_SCHEMA",
+]

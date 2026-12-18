@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#0f0e0b"/>
+<meta name="description" content="Goldsplit — live submissions, evaluations, and crowned kernels for the inference optimization arena."/>
+<title>Goldsplit · submissions</title>
+<link rel="icon" href="/favicon.ico" sizes="48x48"/>
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192"/>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"/>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0f0e0b; --panel: #17150f; --panel2: #201d15; --line: #2c2920;
+  --fg: #f1ece1; --muted: #9a9282; --accent: #e0b24c;
+  --ok: #4ade80; --warn: #facc15; --bad: #f87171; --info: #a78bfa;
+  --crown: #e0b24c;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 13px/1.5 Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+header { position: sticky; top: 0; z-index: 10; background: rgba(15,14,11,.92);
+  backdrop-filter: blur(6px); border-bottom: 1px solid var(--line); }
+header::before { content: ""; display: block; height: 2px;
+  background: linear-gradient(90deg, var(--accent), rgba(224,178,76,.25) 45%, transparent 75%); }
+.hwrap { max-width: 1280px; margin: 0 auto; padding: 10px 20px;
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.header-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr);
+  gap: 10px 24px; padding-top: 16px; padding-bottom: 16px; }
+.brand-area { grid-row: 1 / 3; display: grid; gap: 12px; }
+.arena-picker { display: flex; align-items: center; gap: 10px;
+  color: var(--muted); font-size: 12px; }
+.arena-picker select { flex: 1; min-width: 0; min-height: 36px; cursor: pointer;
+  appearance: none; padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m2 4 4 4 4-4' fill='none' stroke='%23fff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 12px center; background-size: 12px; }
+.arena-picker select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.header-layout nav { align-self: end; }
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand img { display: block; width: 26px; height: 26px; border-radius: 7px; }
+h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: -.2px; color: var(--fg); }
+.brand small { display: block; color: var(--muted); font-size: 9.5px; font-weight: 500;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: uppercase; letter-spacing: .8px; margin-top: 0; }
+nav { display: flex; gap: 2px; flex-wrap: wrap; }
+nav button { background: none; border: 0; color: var(--muted); padding: 7px 10px;
+  font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11px;
+  text-transform: uppercase; letter-spacing: .7px;
+  cursor: pointer; border-radius: 7px; }
+nav button:hover { color: var(--fg); background: var(--panel2); }
+nav button.on { color: var(--accent); background: rgba(224,178,76,.1); font-weight: 500; }
+#meta { margin-left: auto; color: var(--muted); font-size: 11.5px;
+  display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.header-layout #meta { align-self: start; justify-self: end; }
+#arena-status { gap: 8px 16px; padding-top: 12px; padding-bottom: 12px; }
+@media (max-width: 1000px) {
+  .header-layout { grid-template-columns: minmax(220px, 1fr) auto; gap: 16px 24px; }
+  .brand-area { grid-row: 1; width: 220px; }
+  .header-layout #meta { grid-column: 2; grid-row: 1; align-self: center; }
+  .header-layout nav { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (max-width: 600px) {
+  .header-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .header-layout #meta { grid-column: 1; grid-row: 2; justify-self: start; margin-left: 0; }
+  .header-layout nav { grid-row: 3; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
+  .header-layout nav button { flex-shrink: 0; }
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+main { max-width: 1280px; margin: 0 auto; padding: 20px; }
+h2 { font-size: 13px; font-weight: 650; margin: 26px 0 10px; color: var(--fg);
+  text-transform: uppercase; letter-spacing: .6px; }
+h2:first-child { margin-top: 4px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.card b { display: block; font-size: 22px; font-weight: 650; margin-bottom: 2px; }
+.card span { color: var(--muted); font-size: 11px; }
+.card.ok b { color: var(--ok); } .card.warn b { color: var(--warn); }
+.card.bad b { color: var(--bad); } .card.info b { color: var(--info); }
+.card.crown b { color: var(--crown); }
+table { width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px;
+  padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  text-transform: uppercase; letter-spacing: .4px; }
+td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--panel2); }
+tr.clickable { cursor: pointer; }
+tr.waiting-winner { opacity: .65; filter: grayscale(1); }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; }
+.pill.ok { color: var(--ok); background: rgba(74,222,128,.1); border-color: rgba(74,222,128,.3); }
+.pill.warn { color: var(--warn); background: rgba(250,204,21,.1); border-color: rgba(250,204,21,.3); }
+.pill.bad { color: var(--bad); background: rgba(248,113,113,.1); border-color: rgba(248,113,113,.3); }
+.pill.info { color: var(--info); background: rgba(167,139,250,.1); border-color: rgba(167,139,250,.3); }
+.pill.mute { color: var(--muted); background: rgba(143,153,168,.1); border-color: rgba(143,153,168,.3); }
+.pill.crown { color: var(--crown); background: rgba(224,178,76,.14); border-color: rgba(224,178,76,.38); }
+.muted { color: var(--muted); }
+.small { font-size: 11.5px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.queue-details { margin-top: 22px; }
+@media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+.toolbar { display: flex; gap: 8px; margin: 0 0 12px; flex-wrap: wrap; align-items: center; }
+input[type=text], select { background: var(--panel); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: inherit; }
+input[type=text] { min-width: 260px; }
+.btn { display: inline-block; background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
+.btn:hover { border-color: var(--muted); text-decoration: none; }
+.copy { cursor: pointer; color: var(--muted); }
+.copy:hover { color: var(--fg); }
+#drawer { position: fixed; top: 0; right: -850px; width: 820px; max-width: 94vw;
+  height: 100vh; background: var(--panel); border-left: 1px solid var(--line);
+  transition: right .18s ease; z-index: 30; overflow-y: auto; padding: 20px; }
+#drawer.open { right: 0; box-shadow: -18px 0 50px rgba(0,0,0,.5); }
+#drawer h3 { margin: 0 0 4px; font-size: 14px; }
+.heading-anchor { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; margin-left:4px; padding:3px; border:0; border-radius:5px; background:transparent; color:var(--muted); cursor:pointer; vertical-align:middle; }
+.heading-anchor:hover, .heading-anchor:focus-visible { color:var(--accent); background:var(--panel2); }
+#drawer .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px;
+  margin: 14px 0; font-size: 12.5px; }
+#drawer .kv dt { color: var(--muted); } #drawer .kv dd { margin: 0; word-break: break-all; }
+.metrics-table { overflow-x: auto; margin: 10px 0; }
+.performance { margin: 20px 0; padding: 16px; border: 1px solid var(--line); border-radius: 10px; }
+.performance h4 { margin: 22px 0 8px; font-size: 13px; }
+.performance .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.performance .card b { font-size: 20px; }
+.performance .metric-note { color: var(--muted); font-size: 12px; margin: 8px 0; }
+.performance td:first-child { white-space: nowrap; }
+.workload-label { margin: 18px 0 6px; font-weight: 600; font-size: 12px; }
+.forensics-run { border: 1px solid var(--line); border-radius: 9px; padding: 12px;
+  margin: 10px 0; background: var(--bg); }
+.forensics-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.forensics-head .btn { margin-left: auto; }
+.forensics-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px;
+  overflow-y: auto; padding: 10px; border-radius: 7px; background: var(--panel2);
+  color: var(--fg); font: 11px/1.55 "JetBrains Mono", ui-monospace, monospace; }
+.spark { display: flex; gap: 2px; padding: 8px 0 0; }
+/* Cap column width so a short history stays thin; a full 45-day window fills the row. */
+.spark .col { flex: 1 1 0; max-width: 26px; position: relative; }
+.spark .barbox { height: 60px; display: flex; align-items: flex-end; }
+.spark .b { width: 100%; background: var(--accent); opacity: .7;
+  border-radius: 2px 2px 0 0; min-height: 2px; }
+.spark .col:hover .b { opacity: 1; }
+.spark .d { color: var(--muted); font-size: 9px; text-align: center; margin-top: 3px;
+  font-family: "JetBrains Mono", ui-monospace, monospace; white-space: nowrap;
+  min-height: 12px; }
+.spark .col:hover::after { content: attr(data-tip); position: absolute;
+  bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  background: var(--panel2); border: 1px solid var(--line); color: var(--fg);
+  padding: 3px 9px; border-radius: 6px; font-size: 11px; white-space: nowrap;
+  z-index: 5; pointer-events: none; }
+.callout { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--warn);
+  border-radius: 8px; padding: 10px 14px; margin: 10px 0; color: var(--muted); }
+.reward-notice { background: rgba(248,113,113,.10); border-color: rgba(248,113,113,.4); border-left-color: var(--bad); color: var(--fg); }
+.reward-notice strong { color: var(--bad); }
+.reward-notice p, .hold-note p { margin: 6px 0; }
+.hold-note { margin: 8px 0 14px; padding-left: 12px; border-left: 2px solid var(--line); color: var(--muted); font-size: 12px; }
+.bar { height: 6px; border-radius: 4px; background: var(--panel2); overflow: hidden; margin-top: 4px; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.empty { color: var(--muted); padding: 18px; text-align: center; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; }
+footer { max-width: 1280px; margin: 0 auto; padding: 10px 20px 30px; color: var(--muted); font-size: 11px; }
+.est { border-bottom: 1px dotted var(--muted); cursor: help; }
+</style>
+</head>
+<body>
+<header><div class="hwrap header-layout">
+  <div class="brand-area">
+    <div class="brand">
+      <img src="/icon-192.png" alt="Goldsplit"/>
+      <div>
+        <h1>Goldsplit</h1>
+        <small>submissions</small>
+      </div>
+    </div>
+    <label class="arena-picker" for="arena-select">Arena
+      <select id="arena-select" aria-label="Arena"></select>
+    </label>
+  </div>
+  <nav id="tabs"></nav>
+  <div id="meta"></div>
+</div></header>
+<aside id="arena-status" class="hwrap small"></aside>
+<div id="view-status" class="hwrap small muted" role="status"></div>
+<main id="view"></main>
+<div id="drawer"></div>
+<footer>
+  <b>Goldsplit</b> — the inference optimization arena on Bittensor.
+  <a href="https://goldsplit.ai" target="_blank" rel="noopener">goldsplit.ai</a>
+  · <a href="https://github.com/goldsplit-ai/goldsplit" target="_blank" rel="noopener">goldsplit-ai/goldsplit</a>
+  · API docs at <a href="/docs">/docs</a>.<br/>
+  Read-only intake view. Times shown in your locale
+  (<span id="tz"></span>); dotted times are block-estimates pending exact chain lookup.
+</footer>
+<script src="/static/performance.js"></script>
+<script>
+"use strict";
+const TABS = [
+  ["overview", "Overview"], ["queue", "Queue"], ["submissions", "Submissions"],
+  ["winners", "Winners"], ["miners", "Miners"],
+  ["timeline", "Timeline"], ["system", "System"],
+];
+let tab = location.hash.replace("#", "") || "overview";
+if (!TABS.some(([id]) => id === tab)) tab = "overview";
+let arena = decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ""))
+  || new URL(location.href).searchParams.get("arena") || "";
+let arenas = [];
+let arenasCheckedAt = "";
+let allArenaEvents = false;
+let detailRequest = 0;
+let subFilters = { q: "", status: "", offset: 0 };
+let timer = null;
+let refreshRequest = 0, currentViewKey = "";
+const viewCache = new Map();
+
+document.getElementById("tz").textContent =
+  Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const short = (s, n = 10) => { s = String(s ?? ""); return s.length > n ? s.slice(0, n) + "…" : s || "—"; };
+
+function fmtTime(t) {
+  if (!t || !t.time_unix) return '<span class="muted">—</span>';
+  const d = new Date(t.time_unix * 1000);
+  const str = d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const cls = t.time_estimated ? ' class="est" title="estimated from block number"' : "";
+  return `<span${cls}>${esc(str)}</span>`;
+}
+function ago(unix) {
+  if (!unix) return "—";
+  let s = Math.max(0, Math.floor(Date.now() / 1000 - unix));
+  return dur(s) + " ago";
+}
+function dur(s) {
+  if (s == null) return "—";
+  s = Math.round(s);
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+  if (s < 86400) return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+  return Math.floor(s / 86400) + "d " + Math.floor((s % 86400) / 3600) + "h";
+}
+function key(addr, links, n = 8) {
+  if (!addr) return '<span class="muted">—</span>';
+  const url = links && links.tao_app;
+  const inner = `<code title="${esc(addr)}">${esc(short(addr, n))}</code>`;
+  const cp = `<span class="copy" title="copy" onclick="navigator.clipboard.writeText('${esc(addr)}');this.textContent='✓';setTimeout(()=>this.textContent='⧉',900)">⧉</span>`;
+  return (url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${inner}</a>` : inner) + " " + cp;
+}
+function blockLink(t, links) {
+  if (!t || !t.block) return '<span class="muted">—</span>';
+  const url = links && links.tao_app;
+  const b = Number(t.block).toLocaleString();
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${b}</a>` : b;
+}
+const STATUS_TONE = {
+  qualified: "ok", crowned: "crown", published: "info",
+  qualifying: "info",
+  reserved: "mute", deferred: "mute", fetching: "info", transport_retry: "warn",
+  held: "warn", no_decision: "warn", failed: "bad", expired: "mute",
+  active: "ok", idle: "ok", completed: "ok", released: "mute", inactive: "warn",
+  confirmed: "ok", pending: "info", earning: "ok", excluded: "bad", passed: "ok",
+  awaiting_settlement: "info", stale: "warn",
+};
+const pill = (s) => `<span class="pill ${STATUS_TONE[s] || "mute"}">${esc(s || "—")}</span>`;
+function workerActive(hb) {
+  return Boolean(hb.fresh && hb.adapter_alive && hb.active_request_id
+    && ["evaluating", "running"].includes(hb.state));
+}
+function arenaState(source = {}) {
+  const h = source.health || {}, hb = h.gpu_heartbeat || {}, relay = h.relay_heartbeat || {};
+  const state = (label, tone, detail) => ({label, tone, detail});
+  if (h.db?.ok === false) return state("database unavailable", "bad", "Submission data is unavailable.");
+  if (source.submissions_open === false) return state("submissions closed", "mute", "This arena is closed to new submissions.");
+  const processes = h.processes || [], down = processes.filter(p => !p.up);
+  if (down.some(p => p.name !== "intake (chain-validate)"))
+    return state("offline", "bad", down.map(p => p.name + " stopped").join("; "));
+  if (down.length) return state("intake stopped", "warn", "New submissions are not being received.");
+  if (hb.state === "epoch_mismatch") return state("worker mismatch", "bad", "Worker heartbeat does not match its registration.");
+  if (!hb.fresh) return state(hb.state === "stale" ? "disconnected" : "unknown", "warn", "No current worker heartbeat.");
+  if (!relay.fresh) return state("relay stale", "warn", "No current CPU relay heartbeat.");
+  if (!processes.length) return state("unknown", "warn", "Evaluator process state is unavailable.");
+  if (workerActive(hb)) return state("evaluating", "ok", "The worker is executing a request.");
+  if (hb.state === "idle" && !hb.active_request_id)
+    return state("idle", "ok", "The evaluator is online and waiting for work.");
+  return state("not ready", "warn", "Worker state: " + (hb.state || "unknown"));
+}
+function baselineSummary(b) {
+  if (!b || (!b.evaluated && !b.assigned))
+    return '<span class="pill mute">not assigned</span>';
+  const artifact = b.artifact_digest
+    ? `<code title="${esc(b.artifact_digest)}">${esc(short(b.artifact_digest, 10))}</code>`
+    : '<code>base engine</code>';
+  const queued = b.assigned && !b.evaluated
+    ? '<span class="pill info">assigned baseline</span> '
+    : "";
+  return `${queued}<div class="small">${artifact}</div><div class="muted small">${b.reward_bar
+    ? "best result so far " + metricGain(b.reward_bar.speedup) : "no PASS on it yet"}</div>`;
+}
+
+async function api(path) {
+  const url = new URL(path, location.origin);
+  if (arena && !["/api/weights", "/api/arenas", "/api/arena-events", "/api/bundle-encryption-key"].includes(url.pathname))
+    url.searchParams.set("arena", arena);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(path + " → " + res.status);
+  return res.json();
+}
+function table(headers, rowsHtml, empty) {
+  if (!rowsHtml.length) return `<div class="empty">${esc(empty || "Nothing here.")}</div>`;
+  return `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>
+    <tbody>${rowsHtml.join("")}</tbody></table>`;
+}
+const card = (v, label, tone = "") =>
+  `<div class="card ${tone}"><b>${v}</b><span>${esc(label)}</span></div>`;
+
+/* ---------------- tabs ---------------- */
+function renderTabs() {
+  $("#tabs").innerHTML = TABS.map(([id, label]) =>
+    `<button class="${id === tab ? "on" : ""}" onclick="go('${id}')">${label}</button>`).join("");
+}
+window.go = (id) => { tab = id; location.hash = id; renderTabs(); refresh(); };
+
+async function updateMeta() {
+  const requestedArena = arena;
+  try {
+    const h = await api("/api/health");
+    if (requestedArena !== arena) return;
+    const chainDot = `<span class="dot" style="background:var(--${h.chain.ok ? "ok" : "bad"})"></span>`;
+    const dbDot = `<span class="dot" style="background:var(--${h.db.ok ? "ok" : "bad"})"></span>`;
+    const tip = h.chain.tip && h.chain.tip.block
+      ? "tip " + Number(h.chain.tip.block).toLocaleString() : "tip —";
+    const lag = h.intake_lag_blocks == null ? "" :
+      ` · intake lag ${h.intake_lag_blocks} blk`;
+    $("#meta").innerHTML = `${dbDot}db ${chainDot}chain · ${tip}${lag}`;
+  } catch { if (requestedArena === arena) $("#meta").innerHTML = '<span class="pill bad">api unreachable</span>'; }
+}
+
+/* ---------------- views ---------------- */
+async function viewOverview() {
+  const [o, q] = await Promise.all([api("/api/overview"), api("/api/queue")]);
+  const t = o.totals;
+  const days = o.submissions_per_day || [];
+  const max = Math.max(1, ...days.map((d) => d.count));
+  const shown = days.slice(-45);
+  const labelStep = Math.ceil(shown.length / 15); // avoid crowding on long histories
+  const spark = shown.map((d, i) => `
+    <div class="col" data-tip="${d.day} · ${d.count} submission${d.count === 1 ? "" : "s"}">
+      <div class="barbox"><div class="b" style="height:${Math.max(3, (d.count / max) * 100)}%"></div></div>
+      <div class="d">${i % labelStep === 0 ? d.day.slice(5) : ""}</div>
+    </div>`).join("");
+  const reasons = (o.failure_reasons || []).map((r) => `<tr>
+      <td class="mono small">${esc(short(r.reason || "(no reason)", 70))}</td>
+      <td>${r.n}<div class="bar"><i style="width:${(r.n / (o.failure_reasons[0].n || 1)) * 100}%"></i></div></td>
+    </tr>`);
+  const lease = (q.active_leases || [])[0];
+  return `
+    <div class="cards">
+      ${card(t.submissions, "total submissions")}
+      ${card(t.active, "in pipeline", t.active ? "info" : "")}
+      ${card(t.held, "held", t.held ? "warn" : "")}
+      ${card(t.qualified, "qualified", "ok")}
+      ${card(t.crowned, "crowned (winners)", "crown")}
+      ${card(t.failed, "failed", t.failed ? "bad" : "")}
+      ${card(t.expired, "expired")}
+      ${card(t.unique_hotkeys, "unique hotkeys")}
+      ${card(t.active_leases, "active eval leases", t.active_leases ? "info" : "")}
+    </div>
+    ${lease ? `<div class="callout" style="border-left-color:var(--ok)">
+      <b style="color:var(--fg)">Evaluation lease active:</b>
+      ${pill(lease.stage)} <code>${esc(short(lease.reservation_id, 12))}</code>
+      on <b>${esc(lease.target_id || "—")}</b> (${esc(lease.target_summary)}) ·
+      lease age ${dur(lease.running_seconds)} · ${lease.remaining_seconds < 0 ? "lease expired, awaiting recovery" : "lease renewal active"}
+    </div>` : `<div class="callout">No evaluation lease active right now.</div>`}
+    <h2>Submissions per day (UTC)</h2>
+    <div class="spark">${spark || '<span class="muted">no data yet</span>'}</div>
+    <div class="grid2">
+      <div><h2>Status breakdown</h2>
+        ${table(["Status", "Count"], Object.entries(o.counts)
+          .filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])
+          .map(([s, n]) => `<tr><td>${pill(s)}</td><td>${n}</td></tr>`))}
+      </div>
+      <div><h2>Top failure reasons</h2>${table(["Reason", "Count"], reasons)}</div>
+    </div>`;
+}
+
+async function viewQueue() {
+  const q = await api("/api/queue");
+  const active = (q.active_leases || []).map((l) => `<tr>
+    <td>${pill(l.stage)}</td>
+    <td><code>${esc(short(l.reservation_id, 12))}</code></td>
+    <td>${esc(l.target_id || "—")}<div class="muted small">${esc(l.target_summary)}</div></td>
+    <td>${key(l.hotkey, { tao_app: "https://www.tao.app/portfolio/" + l.hotkey })}</td>
+    <td>${fmtTime(l.claimed)}<div class="muted small">lease age ${dur(l.running_seconds)}</div></td>
+    <td>${l.remaining_blocks < 0 ? '<span class="pill warn">expired</span>' : `${l.remaining_blocks ?? "—"} blk`}<div class="muted small">${l.remaining_blocks < 0 ? "awaiting recovery" : "renews while it runs"}</div></td>
+    <td>gen ${l.generation} ${pill(l.reservation_status)}</td></tr>`);
+  const pending = (q.pending || []).map((s) => `<tr class="clickable" onclick="openDetail('${s.reservation_id}')">
+    <td>${s.queue_position}</td>
+    <td><code>${esc(short(s.reservation_id, 12))}</code></td>
+    <td>${pill(s.status)}</td>
+    <td>${esc(s.target_id || "—")}<div class="small"><span class="pill info">${esc(s.competition)}</span></div></td>
+    <td>${key(s.hotkey, s.hotkey_links)}</td>
+    <td>${fmtTime(s.submitted)}<div class="muted small">waiting ${dur(s.waiting_seconds)}</div></td>
+    <td class="small muted">${esc(short(s.reason, 46))}</td></tr>`);
+  const gpu = (q.gpu_requests || []).map((r) => `<tr>
+    <td><code>${esc(r.request_id)}</code></td>
+    <td>${r.queued_unix ? ago(r.queued_unix) : "—"}</td>
+    <td>${r.deadline_unix ? fmtTime({ time_unix: r.deadline_unix }) : "—"}</td>
+    <td>${esc(r.kind || "—")}</td></tr>`);
+  const recent = (q.recent_leases || []).map((l) => `<tr>
+    <td>${pill(l.stage)}</td><td>${pill(l.state)}</td>
+    <td>${fmtTime(l.claimed)}</td>
+    <td class="small muted">${esc(short(l.reason, 60))}</td></tr>`);
+  const sup = q.supervisor || {}, hb = q.gpu_heartbeat || {}, relay = q.relay_heartbeat || {};
+  const status = arenaState(arenas.find(s => s.key === arena));
+  return `
+    <div class="cards">
+      ${card(q.pending.length, "pending in queue", q.pending.length ? "info" : "")}
+      ${card(q.active_leases.length, "active eval leases", q.active_leases.length ? "info" : "")}
+      ${card(q.gpu_requests.length, "GPU requests in spool")}
+      ${card(status.label, "Evaluator", status.tone)}
+      ${card(hb.age_s != null ? dur(hb.age_s) : "unknown", "Last worker heartbeat", hb.fresh ? "ok" : "warn")}
+      ${card(relay.age_s != null ? dur(relay.age_s) : "unknown", "CPU relay heartbeat", relay.fresh ? "ok" : "warn")}
+    </div>
+    <h2>Claimed evaluations</h2>
+    <p class="muted small">A lease can remain active while the worker is disconnected.</p>
+    ${table(["Stage","Reservation","Target","Hotkey","Started","Lease left","State"], active,
+      "No active evaluation lease.")}
+    <h2>Pending submissions (queue order)</h2>
+    ${table(["#","Reservation","Status","Target","Hotkey","Submitted","Reason"], pending,
+      "Queue is empty — no active-pipeline submissions.")}
+    <div class="grid2 queue-details">
+      <div><h2>GPU spool requests</h2>${table(["Request","Queued","Deadline","Kind"], gpu, "Spool outbox empty.")}</div>
+      <div><h2>Recently finished leases</h2>${table(["Stage","State","Claimed","Reason"], recent, "None.")}</div>
+    </div>
+    <p class="muted small">Supervisor: ${esc(sup.phase || "—")} / ${esc(sup.last_stage || "—")}
+      ${sup.time_unix ? "· " + ago(sup.time_unix) : ""}
+      ${sup.hold_reason ? "· hold: " + esc(sup.hold_reason) : ""} ·
+      CPU relay ${esc(relay.state || "unknown")} · worker ${esc(hb.state || "unknown")} ·
+      worker-reported request ${esc(short(hb.active_request_id, 14))}</p>`;
+}
+
+async function viewSubmissions() {
+  const params = new URLSearchParams({ limit: 50, offset: subFilters.offset });
+  if (subFilters.q) params.set("q", subFilters.q);
+  if (subFilters.status) params.set("status", subFilters.status);
+  const d = await api("/api/submissions?" + params);
+  const rows = d.items.map((s) => `<tr class="clickable" onclick="openDetail('${s.reservation_id}')">
+    <td><code>${esc(short(s.reservation_id, 12))}</code></td>
+    <td>${pill(s.status)}</td>
+    <td>${key(s.hotkey, s.hotkey_links)}</td>
+    <td style="white-space:nowrap">${fmtTime(s.submitted)}<div class="muted small">block ${blockLink(s.submitted, s.block_links)}</div></td>
+    <td>${esc(s.target_id || "—")}<div class="small"><span class="pill info">${esc(s.competition)}</span></div></td>
+    <td style="overflow-wrap:anywhere;min-width:215px">${s.result ? resultLine(s.decision, s.result) : plainResult(s)}</td>
+    <td style="white-space:nowrap">${rewardCell(s.reward, s.decision)}</td>
+    <td>${baselineSummary(s.baseline)}</td>
+  </tr>`);
+  const statuses = ["", "published", "qualifying", "held",
+    "qualified", "failed", "expired", "reserved", "deferred"];
+  const page = Math.floor(subFilters.offset / 50) + 1;
+  const pages = Math.max(1, Math.ceil(d.total / 50));
+  return `
+    <div class="toolbar">
+      <input type="text" id="subq" placeholder="Search id / hotkey / hash / target / reason…"
+        value="${esc(subFilters.q)}" onkeydown="if(event.key==='Enter'){subFilters.q=this.value;subFilters.offset=0;refresh();}"/>
+      <select onchange="subFilters.status=this.value;subFilters.offset=0;refresh();">
+        ${statuses.map((s) => `<option value="${s}" ${s === subFilters.status ? "selected" : ""}>${s || "all statuses"}</option>`).join("")}
+      </select>
+      <span class="muted small">${d.total} match${d.total === 1 ? "" : "es"}</span>
+      <span style="margin-left:auto"></span>
+      <button class="btn" ${subFilters.offset ? "" : "disabled"}
+        onclick="subFilters.offset=Math.max(0,subFilters.offset-50);refresh();">‹ Prev</button>
+      <span class="muted small">page ${page}/${pages}</span>
+      <button class="btn" ${subFilters.offset + 50 < d.total ? "" : "disabled"}
+        onclick="subFilters.offset+=50;refresh();">Next ›</button>
+    </div>
+    ${table(["Reservation","Status","Hotkey","Submitted","Target","Result","Reward","Baseline"],
+      rows, "No submissions match.")}`;
+}
+
+async function viewWinners() {
+  const d = await api("/api/winners");
+  const winnerRow = (w) => {
+    const hc = w.hotkey_chain || {};
+    return `<tr class="clickable${w.waiting_for_queue ? " waiting-winner" : ""}" onclick="openDetail('${w.reservation_id}')">
+    <td><code title="${esc(w.reservation_id)}">${esc(short(w.reservation_id, 12))}</code>${w.waiting_for_queue ? '<div><span class="pill mute">Potential winner</span></div>' : ""}</td>
+    <td style="overflow-wrap:anywhere;min-width:110px"><b>${esc(w.target_id)}</b><div class="muted small">${esc(w.target_summary)}</div><span class="pill info">${esc(w.competition)}</span></td>
+    <td>${w.improvement_pct != null ? `<b>+${w.improvement_pct.toFixed(2)}%</b>${estimateMark(w)}` : "—"}
+        <div class="muted small">${w.result ? neededLine(w.result) : ""}</div></td>
+    <td>${rewardComparison(w)}</td>
+    <td>${replayLine(w.result)}
+        <div class="muted small">${esc(w.baseline_kind)} baseline</div></td>
+    <td>${key(w.hotkey, w.hotkey_links)}</td>
+    <td>${fmtTime(w.passed)}<div class="muted small">block ${blockLink(w.passed, w.passed_links)}</div></td>
+    <td>${w.waiting_for_queue ? "—" : `${w.weight_share != null ? `<b>${(w.weight_share * 100).toFixed(2)}%</b>` : "—"}
+        <div class="small">${pill(w.reward_claim_status)}</div>
+        <div class="muted small">${pill(w.settlement_status)}</div>`}</td>
+    <td>${w.waiting_for_queue ? '<span class="muted">Awaiting queue resolution</span>' : hc.registered
+        ? `<span class="pill ok">uid ${hc.uid}</span>
+           <div class="small">${hc.emission_alpha_per_day != null ? hc.emission_alpha_per_day.toFixed(4) + " " + esc(d.emission_symbol) + "/day" : "—"}</div>
+           <div class="muted small">incentive ${hc.incentive != null ? (hc.incentive * 100).toFixed(2) + "%" : "—"}</div>`
+        : '<span class="pill bad">deregistered</span>'}</td>
+  </tr>`;};
+  const headers = ["Reservation","Target","Gain vs baseline","Gain vs previous best","Baseline → candidate","Miner hotkey","PASS confirmed","Share of served offer","On-chain now (emission)"];
+  const waiting = d.waiting_items || [];
+  return `
+    ${d.note ? `<div class="callout">${esc(d.note)}</div>` : ""}
+    ${offerLine(d.offer)}
+    ${waiting.length ? `<h2>Potential winners (${waiting.length})</h2>
+    <p class="muted small">Evaluation complete. Gains vs baseline are retained; winner selection and payouts wait until earlier submissions in the queue are resolved.</p>
+    <div class="metrics-table">${table(headers, waiting.map(winnerRow))}</div>` : ""}
+    <h2>Retained PASS rewards</h2>
+    <p class="muted small">Scoring uses the gain over the best earlier PASS in queue order on the same baseline. The first PASS uses the baseline; grandfathered rewards keep their original scoring.</p>
+    <div class="metrics-table">${table(headers, d.items.map(winnerRow), "No retained PASS rewards yet.")}</div>`;
+}
+
+// A row with no retained replay result: the verdict, the credited gain when the reward order has one, and why.
+function plainResult(s) {
+  const why = s.admission_notice?.cause || (s.reason !== s.status && s.reason) || s.invalid_reason || (s.is_active ? "not evaluated yet" : s.decision ? "" : "—");
+  const gain = s.reward ? " " + metricGain(s.reward.previous_best_speedup * (1 + s.reward.relative_improvement_pct / 100)) : "";
+  return `<b>${esc(s.decision)}${gain}</b> ${why ? `<span class="small muted" title="${esc(s.reason)}">${esc(short(why.replace(/_/g, " "), 70))}</span>` : ""}`;
+}
+
+// What a PASS earns: its share of the served offer, then the comparison that decided it.
+function rewardCell(w, decision) {
+  if (!w || w.relative_improvement_pct == null)
+    return decision === "PASS" ? '<span class="muted small">Awaiting queue comparison</span>' : '<span class="muted">—</span>';
+  return `${w.weight_share ? `<b>${(w.weight_share * 100).toFixed(2)}%</b> weight share` : pill(w.reward_claim_status)}
+    <div class="small">${rewardComparison(w)}</div>`;
+}
+
+function rewardComparison(w) {
+  if (w.waiting_for_queue) return '<span class="muted">Pending queue resolution</span>';
+  if (w.relative_improvement_pct == null) return '<span class="muted">Awaiting queue comparison</span>';
+  const pct = w.relative_improvement_pct;
+  const reference = w.previous_best_reservation_id
+    ? `Previous best: ${submissionLink(w.previous_best_reservation_id)}`
+    : "First PASS — baseline reference";
+  return `<b>${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</b><div class="muted small">${reference}</div>
+    <div class="muted small">${w.reward_claim_status === "excluded" ? "Priced at zero — operator decision" : w.reward_eligible ? `Scoring gain: ${w.score_improvement_pct.toFixed(4)}%${w.grandfathered ? " (grandfathered baseline gain)" : ""}` : "No reward — below winning threshold"}</div>`;
+}
+
+function offerLine(o) {
+  if (!o) return `<div class="muted small">Served weight offer unavailable.</div>`;
+  return `<div class="muted small">Served offer: projection <code>${esc(short(o.projection_digest, 12))}</code>
+    · effective block ${Number(o.effective_block).toLocaleString()} (${fmtTime(o.effective)})
+    · ${o.crown_count} standing claim${o.crown_count === 1 ? "" : "s"}</div>`;
+}
+
+async function viewMiners() {
+  const d = await api("/api/miners");
+  const rows = d.items.map((m) => `<tr>
+    <td>${key(m.hotkey, m.hotkey_links)}</td>
+    <td>${m.registered ? `<span class="pill ok">uid ${m.uid}</span>` : '<span class="pill mute">not registered</span>'}</td>
+    <td>${m.weight_share != null ? `<b>${(m.weight_share * 100).toFixed(2)}%</b>` : "—"}</td>
+    <td><b>${m.submissions}</b></td>
+    <td>${m.crowned ? `<span class="pill crown">${m.crowned}</span>` : "—"}</td>
+    <td>${m.qualified || 0}</td>
+    <td>${m.active || 0}</td>
+    <td>${m.held || 0}</td>
+    <td>${m.failed || 0} <span class="muted">/ ${m.expired || 0}</span></td>
+    <td>${fmtTime(m.first_seen)}</td>
+    <td>${fmtTime(m.last_seen)}</td>
+    <td>${m.emission_alpha_per_day != null ? m.emission_alpha_per_day.toFixed(4) + " " + esc(d.emission_symbol) + "/d" : "—"}</td>
+  </tr>`);
+  return `<h2>Miners (by hotkey)</h2>
+    ${offerLine(d.offer)}
+    ${table(["Hotkey","Registered","Weight share","Subs","Crowns","Qualified","Active","Held","Failed / expired","First seen","Last seen","Emission"],
+      rows, "No submissions yet.")}`;
+}
+
+async function viewTimeline() {
+  const [ev, w] = await Promise.all([api(allArenaEvents && arenas.length ? "/api/arena-events" : "/api/events?limit=200"), api("/api/weights?limit=20")]);
+  const tone = { CROWN: "crown", ADOPTION: "ok", HOLD: "warn", STACK_TRANSITION: "info" };
+  const rows = ev.items.map((e) => `<tr>
+    <td>${esc(e.source || arena || "current")}</td><td class="muted">#${e.sequence}</td>
+    <td><span class="pill ${tone[e.event_type] || "mute"}">${esc(e.event_type)}</span></td>
+    <td>${e.when ? fmtTime(e.when) : '<span class="muted">—</span>'}</td>
+    <td>${esc(e.target_id)}<div class="muted small">${esc(e.target_summary)}</div></td>
+    <td class="small muted">${esc(e.reason || "—")}</td>
+    <td class="clickable" onclick="openArenaDetail('${e.source || arena}','${e.reservation_id}')"><code>${esc(short(e.reservation_id, 12))}</code></td>
+  </tr>`);
+  const vRows = (w.vector || []).map((v) => `<tr>
+    <td>${key(v.hotkey, v.hotkey_links)}</td>
+    <td>${v.registered ? `<span class="pill ok">uid ${v.uid}</span>` : '<span class="pill bad">deregistered</span>'}</td>
+    <td><b>${(v.weight_share * 100).toFixed(2)}%</b></td>
+    <td class="muted">${v.incentive != null ? (v.incentive * 100).toFixed(2) + "%" : "—"}</td></tr>`);
+  const wRows = w.items.map((x) => `<tr>
+    <td class="muted">#${x.sequence}</td><td>${pill(x.status)}</td>
+    <td><code>${esc(short(x.projection_digest, 12))}</code></td>
+    <td>${x.submit_block ? Number(x.submit_block).toLocaleString() : "—"}</td>
+    <td>${x.confirmed_block ? Number(x.confirmed_block).toLocaleString() : "—"}</td>
+    <td class="small muted">${esc(short(x.reason, 60))}</td></tr>`);
+  return `
+    <h2>Settlement events</h2>
+    <label><input type="checkbox" ${allArenaEvents ? "checked" : ""} onchange="allArenaEvents=this.checked;refresh()"> Show all arenas</label>
+    ${(ev.unavailable_sources || []).length ? `<p class="pill warn">Unavailable: ${esc(ev.unavailable_sources.join(", "))}</p>` : ""}
+    ${table(["Arena","Seq","Event","Result retained","Target","Reason","Reservation"], rows, "No settlement events yet.")}
+    <h2>Served weight offer</h2>
+    ${offerLine(w.offer)}
+    ${table(["Hotkey","Registered","Weight share","On-chain incentive"], vRows, "No served offer.")}
+    <h2>This validator's weight submissions (follower journal)</h2>
+    ${w.follower_note ? `<div class="muted small">${esc(w.follower_note)}</div>` : ""}
+    ${table(["Seq","Status","Projection","Submit block","Confirmed","Reason"], wRows, "No follower journal rows.")}`;
+}
+
+async function viewSystem() {
+  const h = await api("/api/health");
+  const hb = h.gpu_heartbeat || {}, relay = h.relay_heartbeat || {};
+  const procs = h.processes.map((p) => `<tr>
+    <td>${esc(p.name)}</td>
+    <td>${p.name === "standing supervisor" ? pill(workerActive(hb) ? "active" : "idle")
+      : p.up ? '<span class="pill ok">up</span>' : '<span class="pill bad">down</span>'}</td></tr>`);
+  return `
+    <div class="cards">
+      ${card(h.db.ok ? "ok" : "down", "intake DB", h.db.ok ? "ok" : "bad")}
+      ${card(h.chain.ok ? "ok" : "down", "chain RPC", h.chain.ok ? "ok" : "bad")}
+      ${card(h.chain.tip.block ? Number(h.chain.tip.block).toLocaleString() : "—", "finalized tip")}
+      ${card(h.intake_lag_blocks ?? "—", "intake lag (blocks)",
+        h.intake_lag_blocks > 40 ? "warn" : "ok")}
+      ${card(hb.age_s != null ? dur(hb.age_s) : "unknown", "Last worker heartbeat", hb.fresh ? "ok" : "warn")}
+      ${card(relay.age_s != null ? dur(relay.age_s) : "unknown", "CPU relay heartbeat", relay.fresh ? "ok" : "warn")}
+      ${card(h.chain.metagraph_age_s != null ? dur(h.chain.metagraph_age_s) : "—", "metagraph age")}
+    </div>
+    <div class="grid2">
+      <div><h2>Processes (CPU VM)</h2>${table(["Component","State"], procs)}</div>
+      <div><h2>Detail</h2>
+        <dl class="kv" style="display:grid;grid-template-columns:170px 1fr;gap:4px 12px">
+          <dt class="muted">Network</dt><dd class="mono small">netuid ${h.chain.netuid}</dd>
+          <dt class="muted">Worker epoch</dt><dd class="mono small">${esc(h.worker_epoch || "—")}</dd>
+          <dt class="muted">Worker observation</dt><dd class="mono small">${esc(hb.state || "unknown")} · ${hb.age_s == null ? "no heartbeat observed" : dur(hb.age_s) + " ago"} · request ${esc(short(hb.active_request_id, 16))}</dd>
+          <dt class="muted">Audit updated</dt><dd class="mono small">${h.intake_finalized.audit_mtime_unix ? ago(h.intake_finalized.audit_mtime_unix) : "—"}</dd>
+        </dl>
+      </div>
+    </div>`;
+}
+
+/* ---------------- detail drawer ---------------- */
+
+function submissionURL(rid) {
+  const url = new URL(location.href);
+  const slug = arenas.find(s => s.key === arena)?.slug || arena;
+  url.pathname = slug ? "/" + encodeURIComponent(slug) : "/";
+  url.searchParams.delete("arena");
+  if (rid) url.searchParams.set("submission", rid);
+  else url.searchParams.delete("submission");
+  return url;
+}
+function submissionLink(rid) {
+  return `<a href="${esc(submissionURL(rid))}" onclick="event.stopPropagation()" title="${esc(rid)}"><code>${esc(short(rid, 12))}</code> ↗</a>`;
+}
+window.closeDetail = () => {
+  detailRequest++;
+  $("#drawer").classList.remove("open");
+  history.replaceState(null, "", submissionURL(null));
+};
+window.copySubmissionId = async (button) => {
+  const feedback = button.querySelector("span");
+  try {
+    await navigator.clipboard.writeText(button.dataset.reservationId);
+    feedback.textContent = "✓ Copied";
+    setTimeout(() => { feedback.textContent = "⧉"; }, 1800);
+  } catch {
+    feedback.textContent = "Copy failed";
+  }
+};
+window.copySubmissionLink = async (button) => {
+  const icon = button.innerHTML;
+  button.disabled = true;
+  try {
+    await navigator.clipboard.writeText(location.href);
+    button.textContent = "✓";
+    button.title = "Link copied";
+  } catch {
+    button.title = "Copy the link from your address bar";
+  }
+  setTimeout(() => {
+    button.innerHTML = icon;
+    button.title = "Copy link to this submission";
+    button.disabled = false;
+  }, 1800);
+};
+
+window.openArenaDetail = async (key, rid) => {
+  if (key && key !== arena) {
+    arena = key;
+    closeDetail();
+    renderArenas();
+    updateMeta();
+    refresh();
+  }
+  openDetail(rid);
+};
+window.openDetail = async (rid) => {
+  const request = ++detailRequest;
+  const el = $("#drawer");
+  el.innerHTML = '<p class="muted">Loading…</p>';
+  el.classList.add("open");
+  let d;
+  try { d = await api("/api/submissions/" + rid); }
+  catch {
+    if (request === detailRequest) el.innerHTML = '<button class="btn" onclick="closeDetail()">✕ close</button><p class="muted">Unable to load this submission.</p>';
+    return;
+  }
+  if (request !== detailRequest) return;
+  history.replaceState(null, "", submissionURL(d.reservation_id));
+  const kv = (k, v) => `<dt>${esc(k)}</dt><dd>${v}</dd>`;
+  const sourceHidden = d.bundle_visibility && !d.bundle_visibility.available;
+  const sourceNotice = d.bundle_visibility?.release_at
+    ? `Source and raw logs available ${new Date(d.bundle_visibility.release_at * 1000).toLocaleString()}`
+    : "Source and raw logs become available eight hours after the final evaluation result.";
+  let sourceLink = sourceHidden ? esc(sourceNotice) : esc(d.url || "Not recorded");
+  try {
+    const source = new URL(d.url, location.origin);
+    if (!sourceHidden && ["https:", "http:"].includes(source.protocol))
+      sourceLink = `<a href="${esc(source.href)}" target="_blank" rel="noopener noreferrer" style="overflow-wrap:anywhere">${esc(source.hostname)} ↗</a><div class="muted small" style="overflow-wrap:anywhere">${esc(d.url)}</div>`;
+  } catch {}
+  // On 2026-10-01 this block read "Speedup (repro) —", "Crowned —" and "Reason held" on a PASS that was earning.
+  // The crown carries no time: the candidate record holds only its arrival block.
+  const settle = d.settlement ? `
+    <h2>Reward and crown</h2>
+    <dl class="kv">
+      ${kv("Reward", rewardCell(d.settlement, d.decision))}
+      ${kv("Crown", d.settlement.status === "crowned" ? "Took the crown" : "Not taken")}
+    </dl>
+    ${d.hold_notice ? `<div class="hold-note">
+      <strong>${esc(d.hold_notice.title)}</strong>
+      <p>${esc(d.hold_notice.message)}</p>
+      <div class="small muted">Recorded reason: <code>${esc(d.hold_notice.reason)}</code>${d.hold_notice.event_sequence != null ? " · settlement event #" + Number(d.hold_notice.event_sequence) : ""}</div>
+    </div>` : ""}` : "";
+  const baseline = d.baseline || {};
+  const checkpoint = baseline.checkpoint;
+  const baselineCard = `
+    <h2>Evaluation baseline</h2>
+    <div class="card">
+      <dl class="kv" style="margin:0">
+        ${kv("Model checkpoint", checkpoint
+          ? `<a href="${esc(checkpoint.url)}" target="_blank" rel="noopener noreferrer">${esc(checkpoint.repo)} ↗</a>`
+          : '<span class="muted">No retained checkpoint mapping</span>')}
+        ${checkpoint ? kv("Checkpoint revision", `<code class="small">${esc(checkpoint.revision)}</code>`) : ""}
+        ${kv("Baseline submission", baseline.reservation_id ? submissionLink(baseline.reservation_id)
+          : baseline.evaluated || baseline.assigned
+            ? (baseline.artifact_digest ? "Sealed by the validator — no submission link retained" : "Base engine — no submission")
+            : "Not assigned yet")}
+        ${kv("To earn on this baseline", baseline.reward_bar
+          ? baseline.reward_bar.reservation_id === d.reservation_id ? `This is the best retained PASS on this baseline, ${metricGain(baseline.reward_bar.speedup)}.`
+          : `Beat the best retained PASS, ${metricGain(baseline.reward_bar.speedup)} by ${submissionLink(baseline.reward_bar.reservation_id)}, by the reward margin (1.5% for replay evaluations).`
+          : baseline.evaluated || baseline.assigned ? "No PASS is retained on this baseline yet: the first complete PASS earns." : "—")}
+        ${kv(baseline.evaluated ? "Evaluated artifact" : "Assigned artifact",
+          baseline.evaluated || baseline.assigned
+          ? (baseline.artifact_digest
+              ? `<code>${esc(baseline.artifact_digest)}</code>`
+              : "<code>base engine</code>")
+          : '<span class="muted">Not assigned yet</span>')}
+        ${kv("Stack", baseline.stack_digest ? `<code>${esc(baseline.stack_digest)}</code>` : "—")}
+        ${kv("Tree", baseline.tree_digest ? `<code>${esc(baseline.tree_digest)}</code>` : "—")}
+        ${kv("Arena", baseline.arena_digest ? `<code>${esc(baseline.arena_digest)}</code>` : "—")}
+      </dl>
+    </div>`;
+  const performance = (d.qualification_attempts || []).map(performanceMetrics).join("");
+  const stopCause = (d.qualification_attempts || []).at(-1)?.speed?.grading?.detail;
+  const leases = (d.leases || []).map((l) =>
+    `<tr><td>${pill(l.stage)}</td><td>${pill(l.state)}</td><td>${fmtTime(l.claimed)}</td>
+     <td class="small muted">${esc(short(l.reason, 40))}</td></tr>`);
+  const forensicRuns = (d.forensics || []).map((r) => {
+    const log = r.worker_log;
+    const hold = r.qualification_hold;
+    const holdDetail = hold ? `<p>${pill("HOLD")} ${esc(hold.reason)}</p>
+      <pre class="forensics-log">${esc(sourceHidden ? sourceNotice : hold.failure_message || "No underlying exception was retained for this attempt.")}</pre>` : "";
+    const qualificationError = r.qualification_error
+      ? `<p class="callout">Qualification evidence unreadable: ${esc(r.qualification_error)}</p>` : "";
+    if (!log) return `<div class="forensics-run">
+      <div class="forensics-head"><code>${esc(short(r.request_id, 16))}</code>
+        ${pill(r.result_state || "no result")}</div>
+      ${holdDetail}${qualificationError}<p class="muted small">${esc(r.worker_log_state || "No request log was retained.")}</p>
+    </div>`;
+    const complete = log.retention === "complete";
+    return `<div class="forensics-run">
+      <div class="forensics-head"><code>${esc(short(r.request_id, 16))}</code>
+        ${pill(r.result_state || "no result")}
+        <span class="pill ${complete ? "ok" : "warn"}">${esc(log.retention)} logs</span>
+        ${log.download_url ? `<a class="btn" href="${esc(log.download_url)}">Download ${complete ? "full" : "retained"} raw output (.log)</a>` : `<span class="muted small">${esc(sourceNotice)}</span>`}
+      </div>
+      ${holdDetail}${qualificationError}
+      <p class="muted small">Worker log ${Number(log.size).toLocaleString()} bytes · sha256 <code>${esc(short(log.sha256, 18))}</code></p>
+      <pre class="forensics-log">${esc((log.explanation || []).join("\n"))}</pre>
+    </div>`;
+  }).join("");
+  const forensics = `<h2>What happened in evaluation</h2>
+    ${d.forensics_error ? `<div class="callout">Forensics unreadable: ${esc(d.forensics_error)}</div>` :
+      forensicRuns || '<div class="empty">No request-scoped log was retained for this submission. Older evaluations predate worker-log retention.</div>'}
+    ${forensicRuns ? '<p class="muted small">The download contains the exact request-scoped adapter diagnostics and engine stdout/stderr. Engine stdout is redirected into this retained diagnostic stream after the framed protocol channel is reserved. A partial badge means a stream was truncated or removed before sealing.</p>' : ""}`;
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:start">
+      <div style="min-width:0"><h3>Submission<button class="heading-anchor" title="Copy link to this submission" aria-label="Copy link to this submission" onclick="copySubmissionLink(this)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button></h3>
+        <button class="btn" style="padding:2px 0;background:none;border:0" title="${esc(d.reservation_id)}" aria-label="Copy full submission ID" data-reservation-id="${esc(d.reservation_id)}" onclick="copySubmissionId(this)"><code class="small">${esc(short(d.reservation_id, 20))}</code> <span>⧉</span></button>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0">
+        <button class="btn" onclick="closeDetail()">✕ close</button>
+      </div>
+    </div>
+    ${d.reward_notice ? `<div class="callout reward-notice" role="alert">
+      <strong>${esc(d.reward_notice.title)}</strong>
+      <p>${esc(d.reward_notice.message)}</p>
+      ${d.reward_notice.evidence ? `<p class="small">Operator's recorded finding: ${esc(d.reward_notice.evidence)}</p>` : ""}
+      ${d.reward_notice.source_reservation ? `<div class="small">Referenced submission: <code>${esc(d.reward_notice.source_reservation)}</code></div>` : ""}
+      <div class="small muted">${esc(d.reward_notice.reason)} · offer block ${Number(d.reward_notice.offer_block).toLocaleString()}</div>
+    </div>` : ""}
+    <dl class="kv">
+      ${kv("Status", pill(d.status) + (d.decision ? " " + pill(d.decision) : ""))}
+      ${d.result ? kv("Result", resultLine(d.decision, d.result)) : ""}
+      ${kv("Reason", esc(d.reason || d.invalid_reason || "—") + (d.decision === "FAIL" && stopCause ? `<div class="muted small">${esc(stopCause)}</div>` : ""))}
+      ${d.admission_notice ? kv("Admission", esc(d.admission_notice.cause + " " + d.admission_notice.next_step)) : ""}
+      ${kv("Hotkey", key(d.hotkey, d.hotkey_links, 20))}
+      ${kv("Submitted", fmtTime(d.submitted) + " · block " + blockLink(d.submitted, d.block_links))}
+      ${kv("Target", esc(d.target_id || "—") + `<div class="muted small">${esc(d.target_summary)}</div>`)}
+      ${kv("Submission source", sourceLink)}
+      ${kv("Content hash", `<code class="small">${esc(short(d.content_hash, 26))}</code>`)}
+      ${kv("Transport attempts", d.transport_attempts)}
+      ${kv("Competition", d.competition)}
+      ${kv("Admission epoch", d.admission_epoch)}
+    </dl>
+    ${performance}
+    ${baselineCard}
+    ${settle}
+    ${leases.length ? "<h2>Evaluation leases</h2>" + table(["Stage","State","Claimed","Reason"], leases) : ""}
+    ${forensics}`;
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDetail();
+});
+
+/* ---------------- refresh loop ---------------- */
+const VIEWS = { overview: viewOverview, queue: viewQueue, submissions: viewSubmissions,
+  winners: viewWinners, miners: viewMiners,
+  timeline: viewTimeline, system: viewSystem };
+
+async function refresh() {
+  const request = ++refreshRequest;
+  const cacheSlot = JSON.stringify([arena, tab]);
+  const key = JSON.stringify([arena, tab, tab === "submissions" ? subFilters : null,
+    tab === "timeline" ? allArenaEvents : null]);
+  clearTimeout(timer);
+  const view = $("#view"), status = $("#view-status");
+  const cached = viewCache.get(cacheSlot);
+  const content = cached?.key === key ? cached.content : null;
+  if (currentViewKey !== key) view.innerHTML = content ?? '<p class="muted">Loading…</p>';
+  currentViewKey = key;
+  status.textContent = content === null ? "" : "Refreshing… Showing previous data.";
+  try {
+    const content = await VIEWS[tab]();
+    if (request !== refreshRequest) return;
+    viewCache.set(cacheSlot, { key, content });
+    view.innerHTML = content;
+    status.textContent = "";
+  } catch (err) {
+    if (request !== refreshRequest) return;
+    if (content === null) view.innerHTML = `<div class="empty">Failed to load: ${esc(err.message)}</div>`;
+    else status.textContent = `Refresh failed: ${err.message}. Showing previous data.`;
+  }
+  if (request === refreshRequest) timer = setTimeout(refresh, 15000);
+}
+async function refreshMetadata() {
+  try { await Promise.all([updateMeta(), loadArenas()]); }
+  catch (err) { $("#arena-status").textContent = `Arena status refresh failed: ${err.message}`; }
+  setTimeout(refreshMetadata, 15000);
+}
+async function loadArenas() {
+  const data = await api("/api/arenas");
+  arenasCheckedAt = new Date().toLocaleTimeString();
+  arenas = data.items;
+  arena = arenas.find(s => s.slug === arena)?.key || arena;
+  if (!arena) arena = data.default || "";
+  renderArenas();
+}
+function renderArenas() {
+  const choices = [...arenas.filter(s => s.submissions_open !== false),
+    ...arenas.filter(s => s.submissions_open === false)];
+  $("#arena-select").innerHTML = choices.map(s =>
+    `<option value="${esc(s.key)}" ${s.key === arena ? "selected" : ""}>${esc(s.label)}${s.submissions_open === false ? " (closed)" : ""}</option>`).join("");
+  $("#arena-status").innerHTML = arenas.filter(s => s.submissions_open !== false).map(s => {
+    const status = arenaState(s);
+    const weight = Number.isInteger(s.target_weight_ppm) ? `${(s.target_weight_ppm / 10000).toLocaleString(undefined, {maximumFractionDigits: 4})}% target` : "target unavailable";
+    const basis = "Current configured arena target, not the actual reward split.";
+    return `<span class="pill ${status.tone}" title="${esc(status.detail)}">${esc(s.label)}: ${esc(status.label)} <span title="${esc(basis)}">· ${esc(weight)}</span></span>`;
+  }).join(" ") + (arenas.length ? '<span> Reward offer is global. Sponsorship revenue and miner alpha rewards are separate.</span>' : "");
+  const current = arenas.find(s => s.key === arena);
+  if (current) $("#arena-status").innerHTML += `<strong> ${esc(current.label)}: ${esc(current.weights_status)}</strong>${current.scale_note ? ` <span>${esc(current.scale_note)}</span>` : ""}`;
+  if (arenas.length) $("#arena-status").innerHTML += `<span class="muted" title="Target settings refresh with the dashboard every 15 seconds.">Targets checked ${esc(arenasCheckedAt)} · refreshes every 15s</span>`;
+}
+$("#arena-select").onchange = async e => {
+  arena = e.target.value;
+  closeDetail();
+  subFilters.offset = 0;
+  renderArenas();
+  updateMeta();
+  refresh();
+};
+async function start() {
+  await loadArenas();
+  const linkedSubmission = new URL(location.href).searchParams.get("submission");
+  history.replaceState(null, "", submissionURL(linkedSubmission));
+  renderTabs();
+  updateMeta();
+  refresh();
+  setTimeout(refreshMetadata, 15000);
+  if (linkedSubmission) openDetail(linkedSubmission);
+}
+start().catch(err => { $("#view").textContent = "Failed to load arenas: " + err.message; });
+</script>
+</body>
+</html>

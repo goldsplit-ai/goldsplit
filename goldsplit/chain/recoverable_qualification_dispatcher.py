@@ -1,0 +1,795 @@
+"""Restart-safe CPU dispatch for one exact remote qualification request.
+
+A retained plan keeps its original carrier and authenticated request.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+from threading import Event
+from typing import Protocol
+
+from goldsplit.arena_service import ArenaCandidateBinding
+from goldsplit.chain.evaluation_coordinator import (
+    ClaimedQualificationEvaluation,
+    EvaluationCoordinator,
+    EvaluationResultEnvelope,
+    EvaluationRun,
+    _HeartbeatCancelled,
+    _qualification_reservations,
+)
+from goldsplit.chain.evaluation_leases import EvaluationLease
+from goldsplit.chain.evaluation_recovery import (
+    EvaluationRecovery,
+    EvaluationRecoveryHoldError,
+    RecoveryPhase,
+)
+from goldsplit.chain.execution_disposition import (
+    AuthenticatedPreResidentRefusal,
+    ExecutionDisposition,
+    ExecutionOutcome,
+)
+from goldsplit.chain.baseline_segments import commission_boundary
+from goldsplit.chain.intake import FinalizedIntakeStore, IntakeError
+from goldsplit.chain.remote_evaluation_dispatcher import (
+    AuthenticatedRemoteEvaluationResponse,
+    RemoteEvaluationDispatcherError,
+    RemoteEvaluationRequest,
+    RemoteWorkerCredential,
+    RemoteWorkerTransportIdentity,
+    reopen_remote_response,
+    seal_remote_request,
+)
+from goldsplit.chain.remote_qualification_evidence import (
+    RemoteQualificationProduct,
+    import_remote_qualification_evidence,
+)
+from goldsplit.chain.remote_qualification_hold import (
+    RemoteQualificationHoldProduct,
+    durable_remote_qualification_hold_reason,
+)
+from goldsplit.chain.remote_worker_request_plan import (
+    PlannedQualificationObservation,
+    QualificationRecoveryHold,
+    QualificationRequestPlan,
+)
+from goldsplit.chain.publication import reopen_worker_bundle
+from goldsplit.chain.pruning_review import admit
+from goldsplit.chain import remote_worker_checkpoints as checkpoints
+from goldsplit.chain.qualification_wait import await_response, _PreResidentRefusalObserved
+from goldsplit.stack_identity import require_sha256_hex
+from goldsplit.stack_manifest import EvaluationStackManifest
+
+
+class RecoverableQualificationDispatcherError(RuntimeError):
+    """Qualification orchestration cannot safely advance its retained state."""
+
+
+class RecoverableQualificationTransport(Protocol):
+    identity: RemoteWorkerTransportIdentity
+
+    def plan_qualification_request(
+        self, request: RemoteEvaluationRequest
+    ) -> QualificationRequestPlan: ...
+
+    def materialize_planned_qualification(
+        self, plan: QualificationRequestPlan, request: RemoteEvaluationRequest
+    ) -> PlannedQualificationObservation: ...
+
+    def inspect_planned_qualification(
+        self, plan: QualificationRequestPlan
+    ) -> PlannedQualificationObservation: ...
+
+    def prove_planned_qualification_prepublication(
+        self, plan: QualificationRequestPlan
+    ) -> PlannedQualificationObservation: ...
+
+    def publish_planned_qualification(
+        self, plan: QualificationRequestPlan
+    ) -> PlannedQualificationObservation: ...
+
+    def resume_planned_qualification(
+        self, plan: QualificationRequestPlan
+    ) -> AuthenticatedRemoteEvaluationResponse: ...
+
+
+@dataclass(frozen=True)
+class RecoverableQualificationHold:
+    """One durable HOLD; no new lease, carrier, or experiment is permitted."""
+
+    recovery_id: str
+    phase: RecoveryPhase
+    request_id: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        require_sha256_hex(self.recovery_id, field="held recovery id")
+        if type(self.phase) is not RecoveryPhase or self.phase is not RecoveryPhase.HELD:
+            raise RecoverableQualificationDispatcherError(
+                "qualification hold phase is malformed"
+            )
+        if self.request_id:
+            require_sha256_hex(self.request_id, field="held request id")
+        if (
+            not isinstance(self.reason, str)
+            or not self.reason
+            or self.reason.strip() != self.reason
+            or len(self.reason) > 2_048
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "qualification hold reason is malformed"
+            )
+
+
+@dataclass(frozen=True)
+class CompletedQualificationHold:
+    """Authenticated terminal HOLD that released the qualification lane."""
+
+    recovery_id: str
+    request_id: str
+    lease: EvaluationLease
+    reason: str
+    result_digest: str
+
+    def __post_init__(self) -> None:
+        require_sha256_hex(self.recovery_id, field="completed HOLD recovery id")
+        require_sha256_hex(self.request_id, field="completed HOLD request id")
+        require_sha256_hex(self.result_digest, field="completed HOLD result digest")
+        if (
+            type(self.lease) is not EvaluationLease
+            or self.lease.stage != "qualification"
+            or not self.reason.startswith("remote_qualification_hold:")
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "completed qualification HOLD is malformed"
+            )
+
+
+@dataclass(frozen=True)
+class QualificationCommissionRequired:
+    """The FIFO cursor reached work bound to a different baseline segment."""
+
+    commissioned_stack_digest: str
+    required_stack_digest: str
+    required_tree_digest: str
+
+    def __post_init__(self) -> None:
+        require_sha256_hex(
+            self.commissioned_stack_digest,
+            field="commissioned qualification stack digest",
+        )
+        require_sha256_hex(
+            self.required_stack_digest,
+            field="required qualification stack digest",
+        )
+        require_sha256_hex(
+            self.required_tree_digest,
+            field="required qualification tree digest",
+        )
+
+
+@dataclass(frozen=True)
+class RecoverableQualificationRequeue:
+    """One typed NO_DECISION + REQUEUE from an authenticated pre-resident
+    refusal, an unproven worker result, or a stale-incumbent product."""
+
+    recovery_id: str
+    request_id: str
+    outcome: ExecutionOutcome
+
+    def __post_init__(self) -> None:
+        require_sha256_hex(self.recovery_id, field="requeued recovery id")
+        require_sha256_hex(self.request_id, field="requeued request id")
+        if (
+            type(self.outcome) is not ExecutionOutcome
+            or self.outcome.disposition is not ExecutionDisposition.REQUEUE
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "qualification requeue outcome is malformed"
+            )
+
+
+class _RecoveryLeaseRenewalDenied(Exception):
+    """Internal control flow: the retained recovery can no longer renew."""
+
+    def __init__(self, recovery: EvaluationRecovery, reason: str) -> None:
+        super().__init__(reason)
+        self.recovery = recovery
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _RecoveryClaim:
+    recovery: EvaluationRecovery
+    claim: ClaimedQualificationEvaluation | None
+
+
+class RecoverableQualificationDispatcher:
+    """Advance one FIFO qualification through an exact durable request."""
+
+    _TRANSPORT_METHODS = (
+        "plan_qualification_request",
+        "materialize_planned_qualification",
+        "inspect_planned_qualification",
+        "prove_planned_qualification_prepublication",
+        "publish_planned_qualification",
+        "resume_planned_qualification",
+    )
+
+    def __init__(
+        self,
+        *,
+        coordinator: EvaluationCoordinator,
+        transport: RecoverableQualificationTransport,
+        credential: RemoteWorkerCredential,
+        qualification_evidence_root: str | Path,
+        qualification_incumbent_stack: EvaluationStackManifest,
+        qualification_incumbent_tree_digest: str,
+        pruning_review_root: Path | None = None,
+    ) -> None:
+        if (
+            type(coordinator) is not EvaluationCoordinator
+            or coordinator._store_factory is not FinalizedIntakeStore
+            or type(credential) is not RemoteWorkerCredential
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "recoverable dispatcher authority is not exact"
+            )
+        identity = getattr(transport, "identity", None)
+        if type(identity) is not RemoteWorkerTransportIdentity or any(
+            not callable(getattr(transport, method, None))
+            for method in self._TRANSPORT_METHODS
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "recoverable transport is not closed and typed"
+            )
+        if (
+            identity.service_digest != coordinator.service.identity
+            or identity.worker_readiness_digest != coordinator.readiness.digest
+            or identity.credential_digest != credential.digest
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "recoverable transport differs from CPU authority"
+            )
+        root = Path(qualification_evidence_root)
+        if not root.is_absolute() or root != Path(os.path.normpath(root)):
+            raise RecoverableQualificationDispatcherError(
+                "qualification evidence root is not canonical and absolute"
+            )
+        if type(qualification_incumbent_stack) is not EvaluationStackManifest:
+            raise RecoverableQualificationDispatcherError(
+                "qualification incumbent is not exactly typed"
+            )
+        try:
+            tree_digest = require_sha256_hex(
+                qualification_incumbent_tree_digest,
+                field="qualification incumbent tree digest",
+            )
+        except (TypeError, ValueError) as exc:
+            raise RecoverableQualificationDispatcherError(str(exc)) from None
+        runtime = coordinator.service.manifest.runtime
+        if (
+            qualification_incumbent_stack.runtime_digest != runtime.runtime_digest
+            or qualification_incumbent_stack.base_engine_digest
+            != runtime.base_engine_digest
+            or qualification_incumbent_stack.arena_digest
+            != coordinator.service.identity
+        ):
+            raise RecoverableQualificationDispatcherError(
+                "qualification incumbent differs from the sealed service"
+            )
+        coordinator.readiness.validate(coordinator.service)
+        self.coordinator = coordinator
+        self.transport = transport
+        self.credential = credential
+        self.transport_identity = identity
+        self.qualification_evidence_root = root
+        self.qualification_incumbent_stack = qualification_incumbent_stack
+        self.qualification_incumbent_tree_digest = tree_digest
+        self.pruning_review_root = pruning_review_root
+
+    def _validate_live_authority(self) -> None:
+        self.coordinator.readiness.validate(self.coordinator.service)
+        if getattr(self.transport, "identity", None) != self.transport_identity:
+            raise RecoverableQualificationDispatcherError(
+                "recoverable transport identity drifted"
+            )
+
+    def _open_store(self, cancel: Event | None = None) -> tuple[FinalizedIntakeStore, tuple[int, str]]:
+        store, point = self.coordinator._open_at_durable_cursor(cancel)
+        if type(store) is not FinalizedIntakeStore:
+            store.close()
+            raise RecoverableQualificationDispatcherError(
+                "coordinator opened a non-standard intake store"
+            )
+        return store, point
+
+    def _current_recovery(
+        self, recovery_id: str, cancel: Event | None = None,
+    ) -> tuple[FinalizedIntakeStore, tuple[int, str], EvaluationRecovery]:
+        store, point = self._open_store(cancel)
+        try:
+            current = store.pending_qualification_recovery(owner=self.coordinator.owner)
+            if current is None or current.recovery_id != recovery_id:
+                raise RecoverableQualificationDispatcherError(
+                    "active recovery identity changed"
+                )
+            return store, point, current
+        except BaseException:
+            store.close()
+            raise
+
+    def _bind_commissioned_incumbent(
+        self, store: FinalizedIntakeStore,
+    ) -> QualificationCommissionRequired | None:
+        """Type the segment boundary from ``goldsplit.chain.baseline_segments``.
+
+        Once FIFO reaches a segment with a different stack of the live arena,
+        the typed commission boundary halts the evaluator before a lease,
+        request, publication, or GPU action. No completed evidence is erased.
+        """
+
+        try:
+            boundary = commission_boundary(
+                store,
+                self.qualification_incumbent_stack,
+                tree_digest=self.qualification_incumbent_tree_digest,
+            )
+        except IntakeError as exc:
+            raise RecoverableQualificationDispatcherError(
+                f"qualification baseline queue authority is invalid: {exc}"
+            ) from exc
+        return None if boundary is None else QualificationCommissionRequired(*boundary)
+
+    def _claim_or_reopen(self) -> _RecoveryClaim | QualificationCommissionRequired | None:
+        store, point = self._open_store()
+        try:
+            recovery = store.pending_qualification_recovery(owner=self.coordinator.owner)
+            if recovery is None or recovery.phase is RecoveryPhase.CLAIMED:
+                boundary = self._bind_commissioned_incumbent(store)
+                if boundary is not None:
+                    return boundary
+            # Admission (pruning_review.admit: an unreviewed head holds the claim) follows the binding, since an
+            # unbound queue previews no claim: a recommission's first claim passed reviewed pruner 747f8d71 (10-17).
+            if recovery is None and not admit(store, self.coordinator, self.pruning_review_root):
+                return None
+            if recovery is None:
+                recovery = store.claim_recoverable_qualification(
+                    owner=self.coordinator.owner,
+                    current_block=point[0],
+                    lease_blocks=self.coordinator.lease_blocks,
+                    max_members=self.coordinator.qualification_max_members,
+                    max_active=self.coordinator.service.manifest.capacity.max_active_qualifications,
+                )
+            if recovery is None:
+                return None
+            if recovery.phase is RecoveryPhase.HELD:
+                return _RecoveryClaim(recovery, None)
+            reservations = tuple(
+                store.get(reservation_id)
+                for reservation_id in recovery.lease.reservation_ids
+            )
+            # The attempt number is sealed into the candidate binding, so a
+            # reconstructed claim must derive it exactly as the first claim
+            # did. Dispositions are written only at commit, which closes this
+            # lease, so the count is stable for the lease's whole lifetime.
+            attempts = tuple(
+                store.qualification_attempts(row.reservation_id) + 1
+                for row in reservations
+            )
+        finally:
+            store.close()
+        try:
+            publications = tuple(
+                reopen_worker_bundle(
+                    row.publication_root,
+                    row.arrival.content_hash,
+                    expected_receipt_digest=row.publication_digest,
+                )
+                for row in reservations
+            )
+            authority = _qualification_reservations(reservations, publications)
+            candidates = tuple(
+                ArenaCandidateBinding(item, publication, attempt)
+                for publication, item, attempt in zip(
+                    publications, authority, attempts, strict=True
+                )
+            )
+            claim = ClaimedQualificationEvaluation(
+                recovery.lease,
+                reservations,
+                publications,
+                candidates,
+            )
+        except Exception as exc:
+            self._hold(recovery, "claim_reopen_failed")
+            raise RecoverableQualificationDispatcherError(
+                "qualification claim could not be reconstructed"
+            ) from exc
+        return _RecoveryClaim(recovery, claim)
+
+    def _hold(
+        self, recovery: EvaluationRecovery, reason: str
+    ) -> RecoverableQualificationHold:
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            held = (
+                current
+                if current.phase is RecoveryPhase.HELD
+                else store.hold_recovery(
+                    current,
+                    current_block=point[0],
+                    reason=reason,
+                )
+            )
+        finally:
+            store.close()
+        return RecoverableQualificationHold(
+            held.recovery_id,
+            held.phase,
+            held.request_id,
+            held.reason,
+        )
+
+    def _commit_remote_hold(
+        self,
+        recovery: EvaluationRecovery,
+        product: RemoteQualificationHoldProduct,
+    ) -> CompletedQualificationHold:
+        reason = durable_remote_qualification_hold_reason(product)
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            lease = store.commit_remote_qualification_hold(
+                current,
+                current_block=point[0],
+                result_digest=product.digest,
+                reason=reason,
+                reservation_ids=product.reservation_digests,
+                lease_blocks=self.coordinator.lease_blocks,
+            )
+        finally:
+            store.close()
+        return CompletedQualificationHold(
+            recovery.recovery_id,
+            recovery.request_id,
+            lease,
+            reason,
+            product.digest,
+        )
+
+    def _requeue(
+        self,
+        recovery: EvaluationRecovery,
+        refusal: AuthenticatedPreResidentRefusal,
+        outcome: ExecutionOutcome,
+    ) -> RecoverableQualificationRequeue:
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            store.release_worker_pre_resident_recovery(
+                current, refusal=refusal, current_block=point[0]
+            )
+        finally:
+            store.close()
+        return RecoverableQualificationRequeue(
+            recovery.recovery_id, refusal.request_id, outcome
+        )
+
+    def _renew_if_due(self, recovery: EvaluationRecovery, cancel: Event | None = None) -> EvaluationRecovery:
+        store, point, current = self._current_recovery(recovery.recovery_id, cancel)
+        try:
+            if cancel is not None and cancel.is_set():
+                raise _HeartbeatCancelled()
+            if point[0] + self.coordinator.lease_blocks <= current.lease.expires_block:
+                return current
+            renewed, _lease = store.renew_recovery_lease(
+                current,
+                current_block=point[0],
+                lease_blocks=self.coordinator.lease_blocks,
+            )
+            return renewed
+        finally:
+            store.close()
+
+    def _renew_before_transition(self, recovery: EvaluationRecovery) -> EvaluationRecovery:
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        store.close()
+        if current.phase is RecoveryPhase.CLAIMED:
+            if point[0] >= current.lease.expires_block:
+                raise _RecoveryLeaseRenewalDenied(
+                    current,
+                    "lease_expired_before_request_plan",
+                )
+            return current
+        try:
+            return self._renew_if_due(current)
+        except IntakeError as exc:
+            raise _RecoveryLeaseRenewalDenied(
+                current,
+                "lease_renewal_not_authorized",
+            ) from exc
+
+    def _expected_request(
+        self, claim: ClaimedQualificationEvaluation, retained_body=None, payment_bar="",
+    ) -> RemoteEvaluationRequest:
+        return seal_remote_request(
+            claim.lease,
+            self.coordinator.readiness,
+            self.coordinator.service.manifest.service_id,
+            self.transport_identity,
+            self.credential,
+            checkpoints.request_body(self, claim, retained_body, payment_bar),
+        )
+
+    def _reopen_plan(
+        self,
+        recovery: EvaluationRecovery,
+        claim: ClaimedQualificationEvaluation,
+    ) -> QualificationRequestPlan:
+        store, _point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            plan = store.reopen_recovery_request_plan(current)
+        finally:
+            store.close()
+        expected = self._expected_request(
+            replace(claim, lease=current.lease), plan.remote_request.body
+        )
+        if plan.remote_request.to_dict() != expected.to_dict():
+            raise QualificationRecoveryHold(
+                "cpu_authority_changed",
+                plan.request_id,
+                "retained request differs from the current CPU claim",
+            )
+        return plan
+
+    def _prepare(
+        self,
+        recovery: EvaluationRecovery,
+        claim: ClaimedQualificationEvaluation,
+    ) -> EvaluationRecovery:
+        request = self._expected_request(claim, payment_bar=checkpoints.claim_payment_bar(self, recovery, claim))
+        plan = self.transport.plan_qualification_request(request)
+        if type(plan) is not QualificationRequestPlan or plan.remote_request != request:
+            raise RecoverableQualificationDispatcherError(
+                "transport planned another qualification request"
+            )
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            return store.prepare_qualification_recovery(
+                current,
+                plan,
+                current_block=point[0],
+            )
+        finally:
+            store.close()
+
+    def _commit_publication(
+        self, recovery: EvaluationRecovery
+    ) -> EvaluationRecovery:
+        recovery = self._renew_before_transition(recovery)
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            return store.commit_recovery_publication(
+                current, current_block=point[0]
+            )
+        finally:
+            store.close()
+
+    def _observe_request_ready(
+        self, recovery: EvaluationRecovery
+    ) -> EvaluationRecovery:
+        recovery = self._renew_before_transition(recovery)
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            return store.observe_recovery_request_ready(
+                current, current_block=point[0]
+            )
+        finally:
+            store.close()
+
+    def _record_result(self, recovery: EvaluationRecovery) -> EvaluationRecovery:
+        recovery = self._renew_before_transition(recovery)
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            return store.record_recovery_result(current, current_block=point[0])
+        finally:
+            store.close()
+
+    def _record_import(self, recovery: EvaluationRecovery) -> EvaluationRecovery:
+        recovery = self._renew_before_transition(recovery)
+        store, point, current = self._current_recovery(recovery.recovery_id)
+        try:
+            return store.record_recovery_import(current, current_block=point[0])
+        finally:
+            store.close()
+
+    def _product(
+        self,
+        plan: QualificationRequestPlan,
+        response: AuthenticatedRemoteEvaluationResponse,
+    ) -> RemoteQualificationProduct | RemoteQualificationHoldProduct:
+        try:
+            product = reopen_remote_response(
+                plan.remote_request,
+                response,
+                self.transport_identity,
+                self.credential,
+            )
+        except RemoteEvaluationDispatcherError as exc:
+            raise QualificationRecoveryHold(
+                "remote_response_invalid", plan.request_id, str(exc)
+            ) from None
+        if type(product) is RemoteQualificationHoldProduct:
+            return product
+        if type(product) is not RemoteQualificationProduct:
+            raise QualificationRecoveryHold(
+                "remote_payload_changed",
+                plan.request_id,
+                "qualification returned another payload type",
+            )
+        body = plan.remote_request.body
+        if (
+            product.incumbent_stack.digest != body["incumbent_stack_digest"]
+            or product.incumbent_tree_digest != body["incumbent_tree_digest"]
+        ):
+            raise QualificationRecoveryHold(
+                "remote_payload_changed", plan.request_id,
+                "qualification result differs from its authenticated incumbent",
+            )
+        return product
+
+    def _commit_product(
+        self,
+        recovery: EvaluationRecovery,
+        claim: ClaimedQualificationEvaluation,
+        product: RemoteQualificationProduct,
+    ) -> EvaluationRun:
+        current = self._renew_before_transition(recovery)
+        claim = replace(claim, lease=current.lease)
+        envelope = EvaluationResultEnvelope.seal(
+            current.lease,
+            self.coordinator.readiness,
+            self.coordinator.service,
+            product.batch,
+        )
+        self.coordinator.commit_remote_qualification_result(
+            claim,
+            authority_manifest=product.authority_manifest,
+            incumbent_stack=product.incumbent_stack,
+            incumbent_tree_digest=product.incumbent_tree_digest,
+            batch=product.batch,
+            envelope=envelope,
+            evidence_root=self.qualification_evidence_root,
+            evidence_inventory=product.evidence_inventory,
+        )
+        return EvaluationRun(current.lease, envelope, product.batch, "completed")
+
+    def dispatch_once(
+        self,
+    ) -> (
+        EvaluationRun
+        | QualificationCommissionRequired
+        | RecoverableQualificationHold
+        | CompletedQualificationHold
+        | RecoverableQualificationRequeue
+        | None
+    ):
+        """Run one FIFO item, retaining its completed stages across worker replacement."""
+
+        self._validate_live_authority()
+        completed = checkpoints.recover_replaced_worker(self)
+        if completed is not None:
+            return completed
+        selected = self._claim_or_reopen()
+        if selected is None:
+            return None
+        if type(selected) is QualificationCommissionRequired:
+            return selected
+        recovery, claim = selected.recovery, selected.claim
+        if recovery.phase is RecoveryPhase.HELD:
+            return RecoverableQualificationHold(
+                recovery.recovery_id,
+                recovery.phase,
+                recovery.request_id,
+                recovery.reason,
+            )
+        assert claim is not None
+        try:
+            while True:
+                recovery = self._renew_before_transition(recovery)
+                claim = replace(claim, lease=recovery.lease)
+                if recovery.phase is RecoveryPhase.CLAIMED:
+                    recovery = self._prepare(recovery, claim)
+                    continue
+                plan = self._reopen_plan(recovery, claim)
+                if recovery.phase is RecoveryPhase.PREPARED:
+                    observed = self.transport.materialize_planned_qualification(
+                        plan, plan.remote_request
+                    )
+                    if observed.state != "carrier_materialized":
+                        raise QualificationRecoveryHold(
+                            "prepublication_state_changed",
+                            plan.request_id,
+                            "materialization found post-publication evidence",
+                        )
+                    proof = self.transport.prove_planned_qualification_prepublication(
+                        plan
+                    )
+                    if (
+                        type(proof) is not PlannedQualificationObservation
+                        or proof.plan_digest != plan.plan_digest
+                        or proof.request_id != plan.request_id
+                        or proof.state != "carrier_materialized"
+                    ):
+                        raise QualificationRecoveryHold(
+                            "prepublication_proof_changed",
+                            plan.request_id,
+                            "transport did not prove the exact materialized carrier",
+                        )
+                    recovery = self._commit_publication(recovery)
+                    continue
+                if recovery.phase is RecoveryPhase.PUBLICATION_COMMITTED:
+                    observed = self.transport.publish_planned_qualification(plan)
+                    if observed.state not in {
+                        "request_ready",
+                        "result_ready",
+                        "completed_response",
+                    }:
+                        raise QualificationRecoveryHold(
+                            "publication_missing",
+                            plan.request_id,
+                            "REQUEST_READY was not durably published",
+                        )
+                    recovery = self._observe_request_ready(recovery)
+                    continue
+                if recovery.phase is RecoveryPhase.REQUEST_READY:
+                    recovery, response = await_response(self, recovery, plan)
+                    product = self._product(plan, response)
+                    if (requeue := checkpoints.retire_refused_checkpoint(self, recovery, plan, product)) is not None:
+                        return requeue
+                    recovery = self._record_result(recovery)
+                elif recovery.phase in {
+                    RecoveryPhase.RESULT_READY,
+                    RecoveryPhase.EVIDENCE_IMPORTED,
+                }:
+                    _latest, response = await_response(self, recovery, plan)
+                    product = self._product(plan, response)
+                else:
+                    raise RecoverableQualificationDispatcherError(
+                        "recovery entered an unsupported phase"
+                    )
+                if type(product) is RemoteQualificationHoldProduct:
+                    return self._commit_remote_hold(recovery, product)
+                if recovery.phase is RecoveryPhase.RESULT_READY:
+                    import_remote_qualification_evidence(
+                        product, self.qualification_evidence_root
+                    )
+                    recovery = self._record_import(recovery)
+                    continue
+                if recovery.phase is RecoveryPhase.EVIDENCE_IMPORTED:
+                    return self._commit_product(recovery, claim, product)
+        except _PreResidentRefusalObserved as signal:
+            return self._requeue(recovery, signal.refusal, signal.outcome)
+        except _RecoveryLeaseRenewalDenied as signal:
+            return self._hold(
+                signal.recovery,
+                signal.reason,
+            )
+        except QualificationRecoveryHold as exc:
+            return self._hold(recovery, f"transport_hold:{exc.code}")
+        except (EvaluationRecoveryHoldError, IntakeError) as exc:
+            raise RecoverableQualificationDispatcherError(
+                "durable qualification recovery failed closed"
+            ) from exc
+
+
+__all__ = [
+    "CompletedQualificationHold",
+    "QualificationCommissionRequired",
+    "RecoverableQualificationDispatcher",
+    "RecoverableQualificationDispatcherError",
+    "RecoverableQualificationHold",
+    "RecoverableQualificationRequeue",
+    "RecoverableQualificationTransport",
+]

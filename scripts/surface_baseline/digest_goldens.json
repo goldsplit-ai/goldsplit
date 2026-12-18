@@ -1,0 +1,8 @@
+{
+ "burn_projection": {"authority_digest":"d7d4310ffbfa0ca6cdf30588225a1794af4d9002b9a5b714cf403fef316ed05c","digest":"1bff2d22008c15ea9db77d0a9a1783d05fda479f3e2373b1e3bde0905e9a1870"},
+ "empty_settlement_state_digest": "fbaacf62ca254d67512dbb9c62a5fce40efc36ccaad34f780f0ed1e223dad309",
+ "native_build": "aaf6107a9a2443c3794004d13f918b53f49fd4ddac89244fe9e2e4ff26f59591",
+ "owner_burn_projection": {"authority_digest":"ec95f57ab707289826a29418a9a93c6c6b7f58aa2bb41c9b12a3528dde85dcf3","digest":"be8bc3a244df89e723e26d767642c1d02d0edc44eea27116ff69e00e0a714169"},
+ "slot_audit_control": "4cd3988c2b3796b58e7c235b49b67e968d2d4291410c89acc4d7bfc49ae61e63",
+ "standing_reward_claim": "c562a6650087540de55d2c31159bd554ff1ff28cf6d7ea980fe32ceb4d37d2f5"
+}

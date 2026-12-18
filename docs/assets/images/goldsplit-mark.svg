@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Goldsplit">
+  <defs>
+    <linearGradient id="g" x1="12" y1="16" x2="52" y2="50" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e8bf62"/>
+      <stop offset="1" stop-color="#b8871f"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0f0e0b" stroke="#2c2920" stroke-width="2"/>
+  <path d="M18 18h28l10 28H8z" fill="url(#g)"/>
+  <path d="M22 24.5h20" stroke="#fbfaf6" stroke-width="2.6" stroke-linecap="round" opacity="0.6"/>
+</svg>

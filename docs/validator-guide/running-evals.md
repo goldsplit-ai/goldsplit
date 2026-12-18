@@ -1,0 +1,143 @@
+# Verification and diagnostics
+
+Goldsplit exposes three local contribution checks: `scan`, `verify` and `check`.
+Complete-engine speed and quality decisions belong to a registered validator arena;
+the CLI has no local qualification command.
+
+| Check | Question answered | Authority |
+|---|---|---|
+| `scan` | Does the declared bundle tree satisfy the static intake policy? | Local admission diagnostic |
+| `verify` | Does the bundle scan clean, resolve to a registered target, import, and match each entry signature? | Local interface diagnostic |
+| `check` | In the published arena image, does every bound address pass the audit against stock and complete inside CUDA graphs on every rank? | Local engine diagnostic |
+| Qualification | Does the exact delta clear execution, replay speed (policy 24/25), audit, and pristine-quality gates? | One decision; one complete audited PASS qualifies for settlement |
+
+Unknown bundles still execute code during verification. Run them only inside the minimum
+[hostile-code isolation boundary](../security/isolation.md#operator-requirements) used for
+the relevant device and contribution class; a Python environment or ordinary container is
+not an adequate boundary for untrusted native GPU code.
+
+## Static policy scan
+
+```bash
+python -m goldsplit.cli scan ./my_bundle
+```
+
+The command parses the manifest, applies the Python policy to every declared and vendored
+`.py` file, recognizes manifest-declared CUDA sources, and rejects `.patch`/`.diff`
+files, symlinks, binary artifacts, undeclared executable material, and files outside the
+benign metadata allowlist. It scans an extracted bundle tree, not a transport archive.
+Archive extraction and resource limits belong to finalized intake. A clean result is
+defense in depth, not a sandbox or a correctness proof.
+
+The CLI additionally reports a separate Triton compilability heuristic and exits
+2 on a finding. That heuristic sees syntax inside every `@triton.jit` body but
+cannot prove the body is reachable; an unused broken kernel and the declared
+live kernel look the same statically. It is useful miner feedback, not economic
+authority. A production compile `FAIL` requires the reachable entry to fail in
+the sandboxed build/execution path.
+
+## Interface and engine checks
+
+```bash
+python -m goldsplit.cli verify ./my_bundle
+python -m goldsplit.cli check ./my_bundle --model <MODEL_DIR> \
+  --engine-config <ENGINE_JSON> --requests <REQUESTS_JSON> --output <NEW_DIR>
+```
+
+`verify` scans the bundle, resolves it to a registered target, then imports each
+entry in a spawned child and checks its signature. It runs no forward math,
+preparation or graph capture. `check` runs in the published arena image with the
+arena's engine configuration and public requests. A fresh eager engine audits
+its calls against stock on the same call; a second fresh, graphs-on engine
+must complete every bound address inside a capture on every rank (the prefix
+cache, which SGLang serves outside the graphs, counts on any completion). Logs,
+inputs and raw receipts are retained under `--output`. Neither command establishes
+end-to-end speed, pristine quality, or production isolation.
+
+## Performance development
+
+The repository has no public complete-engine benchmark command and no command that
+materializes a validator's incumbent stack. Local performance work is a
+contributor-controlled experiment built with external launch and profiling tooling.
+It is comparable to a named arena only when the operator has published the complete
+contract and the contributor reproduces every disclosed input.
+
+Freeze these inputs first:
+
+| Input class | Required identity or value |
+|---|---|
+| Candidate | Canonical bundle content hash, target ID, selected variant, and the exact source/native build under test |
+| Comparison stack | Exact incumbent manifest and engine-tree identities; if unavailable, name the substituted baseline and do not call the result an arena reproduction |
+| Runtime | Container/base digest, SGLang revision, model content identity, launch arguments, environment, dtype, graph mode, and cache configuration |
+| Hardware | GPU model, driver/runtime, device sets, TP/EP/DP degrees, rank mapping, clocks/power policy, and interconnect topology |
+| Workload | Request corpus identity, concurrency and release schedule, warmup, window count, work accounting, and timing boundary |
+| Activation | Evidence that the candidate engine activates only the selected target delta and the incumbent engine runs the identical stack without it |
+
+Then mirror the production comparison: one engine at a time on the whole device set,
+each boot fresh.
+
+```text
+stock:     4 fresh boots, N windows each, on the same device set
+candidate: 2 fresh boots, N windows each, on that device set
+cost(b)  = log(mean elapsed time over boot b's N windows)
+speedup  = exp(mean stock boot cost - mean candidate boot cost)
+```
+
+Boot-to-boot spread, about 1% on the production arenas, is the floor; more windows
+within one boot buy little. Keep CUDA graphs
+and the prefix cache as the arena configures them: cache hits, MTP acceptance and
+output generation are part of the measured cost. A gain no larger than the spread
+between windows is unresolved. A profiler range may explain a mechanism, but the
+speed claim uses end-to-end elapsed time for the fixed work.
+
+Record every frozen identity; raw per-window elapsed time and completed work for every
+boot of both engines; warmup, ordering and failure history; the formula; the
+activation evidence on every expected rank; and tool versions with an immutable location
+for raw logs. Without these, label the result a profiling observation. Do not
+substitute guesses for the validator's private workload, calibration or incumbent
+identities.
+
+This is engineering evidence only. A contributor-controlled run cannot supply finalized
+intake identity, validator-owned materialization, hidden work, frozen calibration,
+no-egress worker authority, the sealed stopping rule, or the audit and pristine-T
+products that a qualification attempt retains.
+
+## Reading validator outcomes
+
+- `PASS` means one complete attempt cleared every registered gate.
+- `FAIL` requires complete evidence of a candidate-attributable violation. A speed
+  grade that has not established a gain by the last sealed boot is `FAIL`, as is a sealed
+  futility stop after the first candidate boot, or a slower or attainment-missing read
+  once both boots exist.
+- `NO_DECISION` covers infrastructure faults, missing authority, or incomplete evidence
+  and is eligible only for bounded retry.
+- `qualified` means one complete audited PASS is retained; settlement reopens that
+  exact contribution and its evidence.
+- A qualified PASS earns reward only when it beats the best earlier rewarded PASS
+  against the same arena and incumbent stack by 1.5%; see
+  [Settlement and weights](settlement-and-weights.md).
+
+Never infer rejection from absence in `chain-status`; that command sees public chain
+state, not the validator's private lifecycle database.
+
+## Evidence scope
+
+| Evidence | Establishes | Does not establish |
+|---|---|---|
+| Clean scan | Static policy accepted the declared tree | Safety or correctness |
+| `verify` | Target resolution, imports, and entry signatures | Numerical correctness, graph behavior, or speed |
+| `check` | Audit against stock and captured execution on the public requests | Hidden workload behavior, arena speed, or pristine quality |
+| Local replay | A development performance hypothesis | Registered arena identity or quality authority |
+| One complete audited arena PASS | Qualification and settlement eligibility for that exact context | Reward eligibility, integration, or release readiness |
+
+See [Qualification](qualification.md), [Fidelity](fidelity.md), and
+[Evidence and replay](../security/evidence.md).
+
+## Source anchors
+
+- [CLI](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py)
+- [Static scanner](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/sandbox.py)
+- [Miner development check](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/miner_check.py)
+- [Node binder and audit](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py)
+- [Replay runtime and stock reference](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py)
+- [Statistical grade](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py)

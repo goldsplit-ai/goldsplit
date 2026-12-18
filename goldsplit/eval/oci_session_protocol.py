@@ -1,0 +1,1091 @@
+"""Bounded JSON control and binary token evidence for isolated engine sessions.
+
+No Python objects, worker timing, verdicts, hidden quality inputs or generated
+text cross this protocol. Imports cannot execute candidate or inference code.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import struct
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping, Sequence
+
+from goldsplit.stack_identity import canonical_digest
+from goldsplit._strict import NODE_ADDRESS, require_digest
+from functools import partial
+
+from goldsplit.eval import oci_engine_options as _options
+from goldsplit.eval.oci_engine_options import (
+    ENGINE_ENV_KINDS as _ENGINE_ENV_KINDS,
+    ENGINE_KWARG_KINDS as _ENGINE_KWARG_KINDS,
+    _TOKEN,
+)
+
+
+SESSION_SCHEMA = "goldsplit-isolated-engine-session-v1"
+CONTROL_MAGIC = b"OES1"
+EVIDENCE_MAGIC = b"OEE1"
+FRAME_HEADER_BYTES = 8
+
+MAX_INIT_BYTES = 64 * 1024
+MAX_CONTROL_BYTES = 64 * 1024
+MAX_BATCH_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_BATCH_RESPONSE_BYTES = 512 * 1024 * 1024
+MAX_JSON_NESTING = 24
+MAX_JSON_ITEMS = 2_000_000
+MAX_PROMPTS_PER_BATCH = 4096
+MAX_PROMPT_CHARS = 2_000_000
+MAX_TOTAL_PROMPT_CHARS = 96_000_000
+MAX_NEW_TOKENS = 32_768
+MAX_PROMPT_TOKENS = 16_777_216
+MAX_TOP_LOGPROBS = 4096
+MAX_ERROR_CHARS = 16_384
+MAX_AUDIT_RECEIPTS = 4_096
+ROW_FLOOR_PPM = 20_000  # the node audit's default per-row floor, 2%
+
+CONTAINER_MODEL_PATH = "/goldsplit/input/model"
+
+_HEX_128 = re.compile(r"[0-9a-f]{32}\Z")
+_ARCHITECTURE = re.compile(r"sm[0-9]{2,3}[a-z]?\Z")
+
+ENGINE_CONFIG_FIELDS = frozenset("""
+attention_backend deterministic disable_cuda_graph disable_custom_all_reduce dtype engine_env
+engine_kwargs log_level max_running_requests mem_fraction_static model_path moe_runner_backend tp_size
+""".split())
+
+PREFLIGHT_FACT_FIELDS = frozenset("""
+engine_config_digest gpu_architectures launch_digest loopback_only
+model_content_digest model_manifest_digest model_revision_digest
+private_writable_cache read_only_inputs runtime_digest sglang_version stack_digest
+topology_digest tree_digest worker_distribution_digest
+""".split())
+
+
+class SessionProtocolError(ValueError):
+    """A session value or frame is malformed, ambiguous, or out of bounds."""
+
+
+# The value checkers live beside the option kinds they serve; bound here to this protocol's error.
+_bool = partial(_options._bool, error=SessionProtocolError)
+_bounded_int = partial(_options._bounded_int, error=SessionProtocolError)
+_bounded_float = partial(_options._bounded_float, error=SessionProtocolError)
+_optional_token = partial(_options._optional_token, error=SessionProtocolError)
+_validate_options = partial(_options._validate_options, error=SessionProtocolError)
+
+
+@dataclass(frozen=True)
+class SlotAuditControl:
+    """Seed-independent controls that both qualification passes must reproduce."""
+
+    sample_rate_ppm: int
+    minimum_calls: int
+    expected_slots: tuple[str, ...]
+    expected_member_count: int
+    # The node audit's per-row error floor in ppm, at most the 40% ceiling. Absent from
+    # the wire at the default 2%, so every control sealed before it keeps its digest.
+    row_floor_ppm: int = ROW_FLOOR_PPM
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "row_floor_ppm",
+            _bounded_int(self.row_floor_ppm, field_name="audit row_floor_ppm", minimum=1, maximum=400_000),
+        )
+        object.__setattr__(
+            self,
+            "sample_rate_ppm",
+            _bounded_int(
+                self.sample_rate_ppm,
+                field_name="audit sample_rate_ppm",
+                minimum=1,
+                maximum=1_000_000,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "minimum_calls",
+            _bounded_int(
+                self.minimum_calls,
+                field_name="audit minimum_calls",
+                minimum=1,
+                maximum=1_000_000_000,
+            ),
+        )
+        slots = tuple(self.expected_slots)
+        if (
+            not slots
+            or len(slots) > MAX_AUDIT_RECEIPTS
+            or slots != tuple(sorted(set(slots)))
+            or any(NODE_ADDRESS.fullmatch(slot) is None for slot in slots)  # never widen _TOKEN
+        ):
+            raise SessionProtocolError(
+                "audit expected_slots must be a nonempty sorted unique slot array"
+            )
+        object.__setattr__(self, "expected_slots", slots)
+        object.__setattr__(
+            self,
+            "expected_member_count",
+            _bounded_int(
+                self.expected_member_count,
+                field_name="audit expected_member_count",
+                minimum=1,
+                maximum=64,
+            ),
+        )
+        if len(slots) * self.expected_member_count > MAX_AUDIT_RECEIPTS:
+            raise SessionProtocolError("audit slot/member receipt bound is exceeded")
+
+    def to_dict(self) -> dict[str, object]:
+        floor = {} if self.row_floor_ppm == ROW_FLOOR_PPM else {"row_floor_ppm": self.row_floor_ppm}
+        return {
+            "expected_member_count": self.expected_member_count,
+            "expected_slots": list(self.expected_slots),
+            "minimum_calls": self.minimum_calls,
+            **floor,
+            "sample_rate_ppm": self.sample_rate_ppm,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "SlotAuditControl":
+        fields = "expected_member_count expected_slots minimum_calls sample_rate_ppm".split()
+        floor = isinstance(value, Mapping) and "row_floor_ppm" in value
+        row = _exact_object(value, fields=frozenset(fields + ["row_floor_ppm"] * floor), label="slot audit control")
+        slots = row["expected_slots"]
+        if not isinstance(slots, list):
+            raise SessionProtocolError("audit expected_slots must be an array")
+        if row.get("row_floor_ppm") == ROW_FLOOR_PPM:
+            raise SessionProtocolError("audit row_floor_ppm at its default must be absent")
+        return cls(
+            row["sample_rate_ppm"],
+            row["minimum_calls"],
+            tuple(slots),
+            row["expected_member_count"],
+            row.get("row_floor_ppm", ROW_FLOOR_PPM),
+        )  # type: ignore[arg-type]
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest("goldsplit.eval.slot-audit-control.v1", self.to_dict())
+
+
+@dataclass(frozen=True)
+class SlotAuditPolicy:
+    """Validator-owned policy for one separate untimed candidate audit role."""
+
+    validator_seed: str
+    sample_rate_ppm: int
+    minimum_calls: int
+    expected_slots: tuple[str, ...]
+    expected_member_count: int
+    row_floor_ppm: int = ROW_FLOOR_PPM
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "validator_seed",
+            _binding_id(self.validator_seed, field_name="audit validator_seed"),
+        )
+        control = SlotAuditControl(
+            self.sample_rate_ppm,
+            self.minimum_calls,
+            self.expected_slots,
+            self.expected_member_count,
+            self.row_floor_ppm,
+        )
+        for name in SlotAuditControl.__dataclass_fields__:
+            object.__setattr__(self, name, getattr(control, name))
+
+    @property
+    def control(self) -> SlotAuditControl:
+        return SlotAuditControl(
+            self.sample_rate_ppm,
+            self.minimum_calls,
+            self.expected_slots,
+            self.expected_member_count,
+            self.row_floor_ppm,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {**self.control.to_dict(), "validator_seed": self.validator_seed}
+
+    @classmethod
+    def from_dict(cls, value: object) -> "SlotAuditPolicy":
+        if not isinstance(value, Mapping):
+            raise SessionProtocolError("slot audit policy fields do not match the schema")
+        control = SlotAuditControl.from_dict({k: v for k, v in value.items() if k != "validator_seed"})
+        _exact_object(value, fields=frozenset((*control.to_dict(), "validator_seed")), label="slot audit policy")
+        return cls(value["validator_seed"], control.sample_rate_ppm, control.minimum_calls,
+                   control.expected_slots, control.expected_member_count, control.row_floor_ppm)
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest("goldsplit.eval.slot-audit-policy.v1", self.to_dict())
+
+
+_AUDIT_RECEIPT_FIELDS = frozenset(
+    "baseline_refused compare_errors min_ratio mode n pid rank slot "
+    "violations world_size worst_frac".split()
+)
+
+
+@dataclass(frozen=True)
+class AuditReceiptFacts:
+    """Strict raw scheduler-rank facts; no worker-produced verdict is accepted."""
+
+    slot: str
+    n: int
+    violations: int
+    baseline_refused: int
+    compare_errors: int
+    worst_frac: float
+    min_ratio: float | None
+    mode: str | None
+    pid: int
+    rank: int
+    world_size: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slot, str) or NODE_ADDRESS.fullmatch(self.slot) is None:
+            raise SessionProtocolError("audit receipt slot is invalid")
+        for name in ("n", "violations", "baseline_refused", "compare_errors"):
+            object.__setattr__(
+                self,
+                name,
+                _bounded_int(
+                    getattr(self, name),
+                    field_name=f"audit receipt {name}",
+                    minimum=0,
+                    maximum=1_000_000_000,
+                ),
+            )
+        if self.violations > self.n:
+            raise SessionProtocolError("audit violations exceed compared calls")
+        object.__setattr__(self, "worst_frac", _bounded_float(
+            self.worst_frac, field_name="audit receipt worst_frac", minimum=-1.0, maximum=1.0,
+        ))
+        if self.min_ratio is not None:
+            object.__setattr__(
+                self,
+                "min_ratio",
+                _bounded_float(
+                    self.min_ratio,
+                    field_name="audit receipt min_ratio",
+                    minimum=0.0,
+                    maximum=1.0,
+                ),
+            )
+        if self.mode is not None and self.mode not in {
+            "allclose", "cosine", "matched_ratio", "topk_overlap"
+        }:
+            raise SessionProtocolError("audit receipt mode is invalid")
+        if self.n > 0 and (
+            self.mode is None
+            or self.min_ratio is None
+            or ((self.violations == 0) != (self.worst_frac >= self.min_ratio))
+        ):
+            raise SessionProtocolError(
+                "audit receipt comparison summary is internally inconsistent"
+            )
+        object.__setattr__(
+            self,
+            "pid",
+            _bounded_int(
+                self.pid,
+                field_name="audit receipt pid",
+                minimum=1,
+                maximum=2_147_483_647,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "world_size",
+            _bounded_int(
+                self.world_size,
+                field_name="audit receipt world_size",
+                minimum=1,
+                maximum=64,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "rank",
+            _bounded_int(
+                self.rank,
+                field_name="audit receipt rank",
+                minimum=0,
+                maximum=self.world_size - 1,
+            ),
+        )
+
+    @classmethod
+    def from_receipt_dict(cls, value: object) -> "AuditReceiptFacts":
+        row = _exact_object(value, fields=_AUDIT_RECEIPT_FIELDS, label="audit receipt")
+        return cls(**row)  # type: ignore[arg-type]
+
+    from_dict = from_receipt_dict
+
+    def to_dict(self) -> dict[str, object]:
+        return {name: getattr(self, name) for name in _AUDIT_RECEIPT_FIELDS}
+
+    def to_gate_dict(self) -> dict[str, object]:
+        return self.to_dict()
+
+
+def _exact_object(value: object, *, fields: frozenset[str], label: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise SessionProtocolError(f"{label} fields do not match the schema")
+    return value
+
+
+def _digest(value: object, *, field_name: str) -> str:
+    return require_digest(value, field=field_name, error=SessionProtocolError)
+
+
+def _binding_id(value: object, *, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or _HEX_128.fullmatch(value) is None
+        or value == "0" * 32
+    ):
+        raise SessionProtocolError(f"{field_name} must be nonzero 128-bit lowercase hex")
+    return value
+
+
+@dataclass(frozen=True)
+class EngineSessionConfig:
+    """Reviewed engine-construction inputs; never a workload or verdict policy."""
+
+    model_path: str
+    dtype: str
+    deterministic: bool
+    attention_backend: str | None
+    disable_cuda_graph: bool
+    mem_fraction_static: float
+    log_level: str
+    max_running_requests: int | None
+    tp_size: int
+    moe_runner_backend: str | None
+    disable_custom_all_reduce: bool
+    engine_kwargs: Mapping[str, object] = field(default_factory=dict)
+    engine_env: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.model_path != CONTAINER_MODEL_PATH:
+            raise SessionProtocolError(f"engine_config.model_path must be {CONTAINER_MODEL_PATH!r}")
+        if self.dtype not in {"bfloat16", "float16", "float32"}:
+            raise SessionProtocolError("engine_config.dtype is unsupported")
+        set_value = object.__setattr__
+        set_value(self, "deterministic", _bool(
+            self.deterministic, field_name="engine_config.deterministic"
+        ))
+        set_value(self, "attention_backend", _optional_token(
+            self.attention_backend, field_name="engine_config.attention_backend"
+        ))
+        set_value(self, "disable_cuda_graph", _bool(
+            self.disable_cuda_graph, field_name="engine_config.disable_cuda_graph"
+        ))
+        set_value(self, "mem_fraction_static", _bounded_float(
+            self.mem_fraction_static, field_name="engine_config.mem_fraction_static",
+            minimum=0.000001, maximum=0.999999,
+        ))
+        if not isinstance(self.log_level, str) or _TOKEN.fullmatch(self.log_level) is None:
+            raise SessionProtocolError("engine_config.log_level is invalid")
+        if self.max_running_requests is not None:
+            set_value(self, "max_running_requests", _bounded_int(
+                self.max_running_requests, field_name="engine_config.max_running_requests",
+                minimum=1, maximum=1_048_576,
+            ))
+        set_value(self, "tp_size", _bounded_int(
+            self.tp_size, field_name="engine_config.tp_size", minimum=1, maximum=64
+        ))
+        set_value(self, "moe_runner_backend", _optional_token(
+            self.moe_runner_backend, field_name="engine_config.moe_runner_backend"
+        ))
+        set_value(self, "disable_custom_all_reduce", _bool(
+            self.disable_custom_all_reduce,
+            field_name="engine_config.disable_custom_all_reduce",
+        ))
+        for name, kinds in (("engine_kwargs", _ENGINE_KWARG_KINDS), ("engine_env", _ENGINE_ENV_KINDS)):
+            set_value(self, name, MappingProxyType(
+                _validate_options(getattr(self, name), kinds, label=f"engine_config.{name}")))
+        draft = self.engine_kwargs.get("speculative_draft_model_path")
+        if draft is not None and not _options._sealed_draft_path(draft, root=CONTAINER_MODEL_PATH):
+            raise SessionProtocolError(
+                f"engine_config.engine_kwargs.speculative_draft_model_path must be one directory "
+                f"under {CONTAINER_MODEL_PATH!r}"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        return {name: dict(value) if isinstance(value, Mapping) else value
+                for name, value in ((name, getattr(self, name)) for name in ENGINE_CONFIG_FIELDS)}
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest("goldsplit.eval.engine-session-config",
+                                _options._digest_identity(self.to_dict()))
+
+    @classmethod
+    def from_dict(cls, value: object) -> "EngineSessionConfig":
+        row = _exact_object(value, fields=ENGINE_CONFIG_FIELDS, label="engine_config")
+        return cls(**dict(row))  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
+class RuntimePreflightFacts:
+    """Raw live worker facts checked against validator-owned launch identity."""
+
+    launch_digest: str
+    runtime_digest: str
+    stack_digest: str
+    tree_digest: str
+    engine_config_digest: str
+    worker_distribution_digest: str
+    model_revision_digest: str
+    model_manifest_digest: str
+    model_content_digest: str
+    sglang_version: str
+    gpu_architectures: tuple[str, ...]
+    topology_digest: str
+    loopback_only: bool
+    read_only_inputs: bool
+    private_writable_cache: bool
+
+    def __post_init__(self) -> None:
+        for name in (
+            "launch_digest",
+            "runtime_digest",
+            "stack_digest",
+            "tree_digest",
+            "engine_config_digest",
+            "worker_distribution_digest",
+            "model_revision_digest",
+            "model_manifest_digest",
+            "model_content_digest",
+            "topology_digest",
+        ):
+            object.__setattr__(self, name, _digest(getattr(self, name), field_name=name))
+        if (
+            not isinstance(self.sglang_version, str)
+            or _TOKEN.fullmatch(self.sglang_version) is None
+        ):
+            raise SessionProtocolError("preflight sglang_version is invalid")
+        if (
+            not isinstance(self.gpu_architectures, (tuple, list))
+            or not 1 <= len(self.gpu_architectures) <= 64
+            or any(
+                not isinstance(value, str)
+                or _ARCHITECTURE.fullmatch(value) is None
+                for value in self.gpu_architectures
+            )
+        ):
+            raise SessionProtocolError("preflight gpu_architectures is invalid")
+        object.__setattr__(self, "gpu_architectures", tuple(self.gpu_architectures))
+        for name in ("loopback_only", "read_only_inputs", "private_writable_cache"):
+            value = _bool(getattr(self, name), field_name=f"preflight {name}")
+            if not value:
+                raise SessionProtocolError(f"preflight {name} is not proven")
+
+    def to_dict(self) -> dict[str, object]:
+        row = {name: getattr(self, name) for name in PREFLIGHT_FACT_FIELDS}
+        row["gpu_architectures"] = list(self.gpu_architectures)
+        return row
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest("goldsplit.eval.runtime-preflight-facts", self.to_dict())
+
+    @classmethod
+    def from_dict(cls, value: object) -> "RuntimePreflightFacts":
+        row = _exact_object(
+            value, fields=PREFLIGHT_FACT_FIELDS, label="runtime preflight facts"
+        )
+        values = dict(row)
+        architectures = values.get("gpu_architectures")
+        if not isinstance(architectures, list):
+            raise SessionProtocolError("preflight gpu_architectures must be an array")
+        values["gpu_architectures"] = tuple(architectures)
+        return cls(**values)  # type: ignore[arg-type]
+
+
+# Keep the established public type identity for retained/third-party consumers.
+from goldsplit.eval.oci_request_input import BatchRequest
+BatchRequest.__module__ = __name__
+
+
+@dataclass(frozen=True)
+class PromptEvidence:
+    output_ids: tuple[int, ...]
+    top_logprobs: tuple[tuple[tuple[float, int], ...], ...]
+    # Engine-observed prompt token count for this request, as the exact sealed
+    # runtime consumed it.  A nominal host-side count is not authority.
+    prompt_tokens: int
+
+
+@dataclass(frozen=True)
+class BatchEvidence:
+    """Raw token/top-k facts returned by an isolated engine."""
+
+    prompts: tuple[PromptEvidence, ...]
+
+    @property
+    def observed_tokens(self) -> int:
+        return sum(len(prompt.output_ids) for prompt in self.prompts)
+
+
+@dataclass
+class _JSONBudget:
+    remaining: int = MAX_JSON_ITEMS
+
+    def take(self, count: int = 1) -> None:
+        if count < 0 or count > self.remaining:
+            raise SessionProtocolError("session JSON exceeds its item bound")
+        self.remaining -= count
+
+
+def _reject_duplicate_keys(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SessionProtocolError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _walk_json(value: object, *, depth: int, budget: _JSONBudget) -> None:
+    if depth > MAX_JSON_NESTING:
+        raise SessionProtocolError("session JSON semantic nesting exceeds its bound")
+    budget.take()
+    if value is None or type(value) in (bool, str):
+        return
+    if type(value) is int:
+        if not -(1 << 63) <= value < (1 << 63):
+            raise SessionProtocolError("session JSON integer exceeds its bound")
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise SessionProtocolError("session JSON contains a non-finite number")
+        return
+    if isinstance(value, list):
+        # A token-ID list checked an element at a time cost ~20 ms per 135k-token turn on each side and held the
+        # PD worker's event loop at ~98%, capping the arena below the engines' rate (2026-10-27). Same bounds.
+        if value and depth < MAX_JSON_NESTING and set(map(type, value)) == {int}:
+            budget.take(len(value))
+            if min(value) < -(1 << 63) or max(value) >= 1 << 63:
+                raise SessionProtocolError("session JSON integer exceeds its bound")
+            return
+        for item in value:
+            _walk_json(item, depth=depth + 1, budget=budget)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 256:
+                raise SessionProtocolError("session JSON has an invalid object key")
+            budget.take()
+            _walk_json(item, depth=depth + 1, budget=budget)
+        return
+    raise SessionProtocolError("session JSON contains a non-JSON value")
+
+
+def encode_message(message: Mapping[str, object], *, max_bytes: int) -> bytes:
+    if not isinstance(message, Mapping):
+        raise SessionProtocolError("session message must be an object")
+    detached = dict(message)
+    _walk_json(detached, depth=0, budget=_JSONBudget())
+    try:
+        data = json.dumps(
+            detached,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise SessionProtocolError(f"session message is not strict JSON: {exc}") from None
+    if not data or len(data) > max_bytes:
+        raise SessionProtocolError(f"session message exceeds {max_bytes} bytes")
+    return data
+
+
+def decode_message(data: bytes, *, max_bytes: int) -> dict[str, Any]:
+    if not isinstance(data, bytes) or not data or len(data) > max_bytes:
+        raise SessionProtocolError(f"session message exceeds {max_bytes} bytes")
+    try:
+        text = data.decode("utf-8", errors="strict")
+        decoder = json.JSONDecoder(
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                SessionProtocolError(f"non-finite JSON constant {value!r}")
+            ),
+        )
+        value, end = decoder.raw_decode(text)
+    except SessionProtocolError:
+        raise
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise SessionProtocolError(f"session message is not valid JSON: {exc}") from None
+    if end != len(text):
+        raise SessionProtocolError("session message has trailing bytes/whitespace")
+    if not isinstance(value, dict):
+        raise SessionProtocolError("session message must decode to an object")
+    _walk_json(value, depth=0, budget=_JSONBudget())
+    return value
+
+
+def frame_message(message: Mapping[str, object], *, max_bytes: int) -> bytes:
+    payload = encode_message(message, max_bytes=max_bytes)
+    return CONTROL_MAGIC + struct.pack(">I", len(payload)) + payload
+
+
+def make_init(
+    config: EngineSessionConfig,
+    *,
+    session_id: str,
+    launch_digest: str,
+    expected_engine_config_digest: str,
+    audit_policy: SlotAuditPolicy | None = None,
+) -> dict[str, object]:
+    if not isinstance(config, EngineSessionConfig):
+        raise SessionProtocolError("init engine_config is not typed")
+    expected = _digest(expected_engine_config_digest, field_name="expected_engine_config_digest")
+    if config.digest != expected:
+        raise SessionProtocolError("engine_config does not match its launch digest")
+    message: dict[str, object] = {
+        "engine_config": config.to_dict(),
+        "engine_config_digest": expected,
+        "launch_digest": _digest(launch_digest, field_name="launch_digest"),
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "init",
+    }
+    if audit_policy is not None:
+        if type(audit_policy) is not SlotAuditPolicy:
+            raise SessionProtocolError("init audit_policy is not exactly typed")
+        message["audit_policy"] = audit_policy.to_dict()
+    return message
+
+
+def audit_policy_from_init(message: object) -> SlotAuditPolicy | None:
+    if not isinstance(message, Mapping):
+        raise SessionProtocolError("init must be an object")
+    if "audit_policy" not in message:
+        return None
+    return SlotAuditPolicy.from_dict(message["audit_policy"])
+
+
+def validate_init(
+    message: object,
+    *,
+    expected_launch_digest: str | None = None,
+    expected_engine_config_digest: str | None = None,
+    expected_audit_policy_digest: str | None = None,
+) -> tuple[str, str, EngineSessionConfig]:
+    base_fields = frozenset(
+        "engine_config engine_config_digest launch_digest schema session_id type".split()
+    )
+    has_audit = isinstance(message, Mapping) and "audit_policy" in message
+    fields = base_fields | ({"audit_policy"} if has_audit else set())
+    row = _exact_object(message, fields=fields, label="init")
+    if row["schema"] != SESSION_SCHEMA or row["type"] != "init":
+        raise SessionProtocolError("init schema/type mismatch")
+    session_id = _binding_id(row["session_id"], field_name="session_id")
+    launch_digest = _digest(row["launch_digest"], field_name="launch_digest")
+    config_digest = _digest(row["engine_config_digest"], field_name="engine_config_digest")
+    config = EngineSessionConfig.from_dict(row["engine_config"])
+    if config.digest != config_digest:
+        raise SessionProtocolError("init engine_config digest mismatch")
+    if expected_launch_digest is not None and launch_digest != _digest(
+        expected_launch_digest, field_name="expected_launch_digest"
+    ):
+        raise SessionProtocolError("init launch binding is stale")
+    if expected_engine_config_digest is not None and config_digest != _digest(
+        expected_engine_config_digest, field_name="expected_engine_config_digest"
+    ):
+        raise SessionProtocolError("init engine_config binding is stale")
+    audit_policy = audit_policy_from_init(row)
+    if expected_audit_policy_digest is not None:
+        expected_audit = _digest(
+            expected_audit_policy_digest,
+            field_name="expected_audit_policy_digest",
+        )
+        if audit_policy is None or audit_policy.digest != expected_audit:
+            raise SessionProtocolError("init audit policy binding is stale")
+    return session_id, launch_digest, config
+
+
+def preflight_message(
+    *, session_id: str, launch_digest: str, facts: RuntimePreflightFacts
+) -> dict[str, object]:
+    if not isinstance(facts, RuntimePreflightFacts):
+        raise SessionProtocolError("runtime preflight facts are not typed")
+    launch = _digest(launch_digest, field_name="launch_digest")
+    if facts.launch_digest != launch:
+        raise SessionProtocolError("runtime preflight launch binding mismatch")
+    return {
+        "facts": facts.to_dict(),
+        "launch_digest": launch,
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "preflight",
+    }
+
+
+def validate_preflight(
+    message: object,
+    *,
+    session_id: str,
+    launch_digest: str,
+    expected_facts: RuntimePreflightFacts | None = None,
+) -> RuntimePreflightFacts:
+    fields = frozenset("facts launch_digest schema session_id type".split())
+    row = _exact_object(message, fields=fields, label="preflight")
+    exact = {
+        "launch_digest": _digest(launch_digest, field_name="launch_digest"),
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "preflight",
+    }
+    if any(row[name] != value for name, value in exact.items()):
+        raise SessionProtocolError("runtime preflight binding is stale or malformed")
+    facts = RuntimePreflightFacts.from_dict(row["facts"])
+    if facts.launch_digest != exact["launch_digest"]:
+        raise SessionProtocolError("runtime preflight facts bind another launch")
+    if expected_facts is not None:
+        if not isinstance(expected_facts, RuntimePreflightFacts):
+            raise SessionProtocolError("expected runtime preflight facts are not typed")
+        if facts != expected_facts:
+            raise SessionProtocolError("runtime preflight facts differ from host policy")
+    return facts
+
+
+def preflight_accept_message(
+    *, session_id: str, launch_digest: str, facts: RuntimePreflightFacts
+) -> dict[str, object]:
+    """Authorize engine entry only after the host accepted exact live facts."""
+
+    if not isinstance(facts, RuntimePreflightFacts):
+        raise SessionProtocolError("accepted runtime preflight facts are not typed")
+    launch = _digest(launch_digest, field_name="launch_digest")
+    if facts.launch_digest != launch:
+        raise SessionProtocolError("preflight acceptance launch binding mismatch")
+    return {
+        "facts_digest": facts.digest,
+        "launch_digest": launch,
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "preflight_accept",
+    }
+
+
+def validate_preflight_accept(
+    message: object,
+    *,
+    session_id: str,
+    launch_digest: str,
+    expected_facts_digest: str,
+) -> None:
+    expected = {
+        "facts_digest": _digest(
+            expected_facts_digest, field_name="expected_facts_digest"
+        ),
+        "launch_digest": _digest(launch_digest, field_name="launch_digest"),
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "preflight_accept",
+    }
+    if message != expected:
+        raise SessionProtocolError("preflight acceptance is stale or malformed")
+
+
+def ready_message(
+    *,
+    session_id: str,
+    launch_digest: str,
+) -> dict[str, object]:
+    return {
+        "launch_digest": _digest(launch_digest, field_name="launch_digest"),
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "type": "ready",
+    }
+
+
+def validate_ready(
+    message: object,
+    *,
+    session_id: str,
+    launch_digest: str,
+) -> None:
+    if message != ready_message(session_id=session_id, launch_digest=launch_digest):
+        raise SessionProtocolError(
+            "worker ready marker is early, stale, or malformed"
+        )
+
+
+_BATCH_REQUEST_FIELDS = frozenset("""
+batch_index expected_prompt_tokens launch_digest max_new_tokens nonce prompts
+request_id schema session_id temperature top_logprobs_num type
+""".split())
+
+
+def validate_batch_request(message: object) -> BatchRequest:
+    from goldsplit.eval.phase_latency import parse_batch_request
+    return parse_batch_request(message, fields=_BATCH_REQUEST_FIELDS)
+
+
+_AUDIT_EVIDENCE_FIELDS = frozenset(
+    "audit_policy_digest batch_index launch_digest nonce receipts request_id "
+    "schema session_id type".split()
+)
+
+
+def audit_evidence_message(
+    *,
+    request: BatchRequest,
+    policy: SlotAuditPolicy,
+    receipts: Sequence[AuditReceiptFacts],
+) -> dict[str, object]:
+    if type(request) is not BatchRequest or type(policy) is not SlotAuditPolicy:
+        raise SessionProtocolError("audit evidence binding is not exactly typed")
+    facts = tuple(receipts)
+    if len(facts) > MAX_AUDIT_RECEIPTS or any(
+        type(row) is not AuditReceiptFacts for row in facts
+    ):
+        raise SessionProtocolError("audit evidence receipt sequence is invalid")
+    return {
+        "audit_policy_digest": policy.digest,
+        "batch_index": request.batch_index,
+        "launch_digest": request.launch_digest,
+        "nonce": request.nonce,
+        "receipts": [row.to_dict() for row in facts],
+        "request_id": request.request_id,
+        "schema": SESSION_SCHEMA,
+        "session_id": request.session_id,
+        "type": "audit_evidence",
+    }
+
+
+def validate_audit_evidence(
+    message: object,
+    *,
+    request: BatchRequest,
+    policy: SlotAuditPolicy,
+) -> tuple[AuditReceiptFacts, ...]:
+    if type(request) is not BatchRequest or type(policy) is not SlotAuditPolicy:
+        raise SessionProtocolError("audit evidence expectation is not exactly typed")
+    row = _exact_object(
+        message, fields=_AUDIT_EVIDENCE_FIELDS, label="audit evidence"
+    )
+    expected = {
+        "audit_policy_digest": policy.digest,
+        "batch_index": request.batch_index,
+        "launch_digest": request.launch_digest,
+        "nonce": request.nonce,
+        "request_id": request.request_id,
+        "schema": SESSION_SCHEMA,
+        "session_id": request.session_id,
+        "type": "audit_evidence",
+    }
+    if any(row[name] != value for name, value in expected.items()):
+        raise SessionProtocolError(
+            "audit evidence nonce/request/session/launch/policy binding mismatch"
+        )
+    raw_receipts = row["receipts"]
+    if not isinstance(raw_receipts, list) or len(raw_receipts) > MAX_AUDIT_RECEIPTS:
+        raise SessionProtocolError("audit evidence receipts must be a bounded array")
+    receipts = tuple(AuditReceiptFacts.from_dict(value) for value in raw_receipts)
+    if len({(row.slot, row.rank) for row in receipts}) != len(receipts):
+        raise SessionProtocolError("audit evidence duplicates one slot/rank receipt")
+    return receipts
+
+
+_EVIDENCE_BINDING = struct.Struct(">16s32s16s16sIIIH2x")
+_TOKEN_ID = struct.Struct(">I")
+
+
+def expected_evidence_payload_bytes(request: BatchRequest) -> int:
+    if not isinstance(request, BatchRequest):
+        raise SessionProtocolError("evidence request is not typed")
+    if request.top_logprobs_num != 0:
+        raise SessionProtocolError("top-k rollout logprobs are retired; top_logprobs_num must be 0")
+    prompt_count = request.prompt_count
+    # Each prompt record leads with its engine-observed prompt token count.
+    total = _EVIDENCE_BINDING.size + prompt_count * (
+        _TOKEN_ID.size + request.max_new_tokens * _TOKEN_ID.size
+    )
+    if total > MAX_BATCH_RESPONSE_BYTES:
+        raise SessionProtocolError("exact binary evidence exceeds its hard bound")
+    return total
+
+
+def _validated_evidence(evidence: BatchEvidence, *, request: BatchRequest) -> BatchEvidence:
+    if not isinstance(evidence, BatchEvidence) or len(evidence.prompts) != request.prompt_count:
+        raise SessionProtocolError("binary evidence prompt count is invalid")
+    if request.top_logprobs_num != 0:
+        raise SessionProtocolError("top-k rollout logprobs are retired; top_logprobs_num must be 0")
+    clean_prompts: list[PromptEvidence] = []
+    for prompt in evidence.prompts:
+        if not isinstance(prompt, PromptEvidence):
+            raise SessionProtocolError("binary prompt evidence is not typed")
+        if len(prompt.output_ids) != request.max_new_tokens:
+            raise SessionProtocolError("binary evidence returned a short/oversized output")
+        if len(prompt.top_logprobs) != request.max_new_tokens or any(
+            not isinstance(position, (tuple, list)) or position for position in prompt.top_logprobs
+        ):
+            raise SessionProtocolError("binary evidence has invalid top-k positions")
+        prompt_tokens = _bounded_int(
+            prompt.prompt_tokens, field_name="engine-observed prompt tokens",
+            minimum=1, maximum=MAX_PROMPT_TOKENS,
+        )
+        if (
+            request.expected_prompt_tokens is not None
+            and prompt_tokens != request.expected_prompt_tokens
+        ):
+            raise SessionProtocolError(
+                "engine-observed prompt tokens differ from the sealed workload cell"
+            )
+        clean_ids = [
+            _bounded_int(token, field_name="output token ID", minimum=0,
+                         maximum=2_147_483_647)
+            for token in prompt.output_ids
+        ]
+        clean_prompts.append(
+            PromptEvidence(tuple(clean_ids), ((),) * request.max_new_tokens, prompt_tokens)
+        )
+    return BatchEvidence(tuple(clean_prompts))
+
+
+def evidence_frame(evidence: BatchEvidence, *, request: BatchRequest) -> bytes:
+    clean = _validated_evidence(evidence, request=request)
+    payload = bytearray(_EVIDENCE_BINDING.pack(
+        bytes.fromhex(request.session_id), bytes.fromhex(request.launch_digest),
+        bytes.fromhex(request.request_id), bytes.fromhex(request.nonce),
+        request.batch_index, request.prompt_count, request.max_new_tokens,
+        0,
+    ))
+    for prompt in clean.prompts:
+        payload.extend(_TOKEN_ID.pack(prompt.prompt_tokens))
+        for token_id in prompt.output_ids:
+            payload.extend(_TOKEN_ID.pack(token_id))
+    expected = expected_evidence_payload_bytes(request)
+    if len(payload) != expected:  # pragma: no cover - format-table invariant
+        raise AssertionError("binary evidence encoder violated its exact size")
+    return EVIDENCE_MAGIC + struct.pack(">I", expected) + bytes(payload)
+
+
+def decode_evidence_payload(payload: bytes, *, request: BatchRequest) -> BatchEvidence:
+    expected = expected_evidence_payload_bytes(request)
+    if not isinstance(payload, bytes) or len(payload) != expected:
+        raise SessionProtocolError("binary evidence has the wrong exact size")
+    try:
+        (session, launch, request_id, nonce, batch_index, prompt_count,
+         token_count, topk_width) = _EVIDENCE_BINDING.unpack_from(payload)
+    except struct.error:
+        raise SessionProtocolError("binary evidence binding is truncated") from None
+    if (
+        session.hex() != request.session_id
+        or launch.hex() != request.launch_digest
+        or request_id.hex() != request.request_id
+        or nonce.hex() != request.nonce
+        or batch_index != request.batch_index
+        or prompt_count != request.prompt_count
+        or token_count != request.max_new_tokens
+        or topk_width != 0
+    ):
+        raise SessionProtocolError("binary evidence nonce/request/session/launch binding mismatch")
+    offset = _EVIDENCE_BINDING.size
+    prompts: list[PromptEvidence] = []
+    for _ in range(prompt_count):
+        (prompt_tokens,) = _TOKEN_ID.unpack_from(payload, offset)
+        offset += _TOKEN_ID.size
+        output_ids: list[int] = []
+        for _ in range(token_count):
+            (token_id,) = _TOKEN_ID.unpack_from(payload, offset)
+            offset += _TOKEN_ID.size
+            output_ids.append(token_id)
+        prompts.append(
+            PromptEvidence(tuple(output_ids), ((),) * token_count, prompt_tokens)
+        )
+    if offset != len(payload):  # pragma: no cover - exact size already proves it
+        raise SessionProtocolError("binary evidence contains trailing bytes")
+    return _validated_evidence(BatchEvidence(tuple(prompts)), request=request)
+
+
+def error_message(
+    *,
+    session_id: str,
+    launch_digest: str,
+    stage: str,
+    error: BaseException,
+    request: BatchRequest | None = None,
+) -> dict[str, object]:
+    if not isinstance(stage, str) or not stage or len(stage) > 128 or not _TOKEN.fullmatch(stage):
+        raise SessionProtocolError("worker error stage is invalid")
+    if request is not None and (
+        request.session_id != session_id or request.launch_digest != launch_digest
+    ):
+        raise SessionProtocolError("worker error request binding mismatch")
+    first_arg = error.args[0] if error.args else None
+    if not error.args:
+        bounded_message = ""
+    elif type(first_arg) is str:
+        bounded_message = first_arg[:MAX_ERROR_CHARS]
+    elif type(first_arg) in {int, float, bool, type(None)}:
+        bounded_message = str(first_arg)[:MAX_ERROR_CHARS]
+    else:
+        # Candidate-defined exception rendering is executable code and can return
+        # an unbounded value. Preserve the type/stage binding without invoking it.
+        bounded_message = "<non-primitive exception detail omitted>"
+    return {
+        "batch_index": None if request is None else request.batch_index,
+        "error_type": type(error).__name__[:128],
+        "launch_digest": _digest(launch_digest, field_name="launch_digest"),
+        "message": bounded_message,
+        "nonce": None if request is None else request.nonce,
+        "request_id": None if request is None else request.request_id,
+        "schema": SESSION_SCHEMA,
+        "session_id": _binding_id(session_id, field_name="session_id"),
+        "stage": stage,
+        "type": "session_error",
+    }
+
+
+def parse_error_message(
+    message: object,
+    *,
+    session_id: str,
+    launch_digest: str,
+    request: BatchRequest | None = None,
+) -> tuple[str, str, str] | None:
+    if not isinstance(message, Mapping) or (
+        message.get("schema") != SESSION_SCHEMA
+        or message.get("type") != "session_error"
+    ):
+        return None
+    fields = frozenset("""
+    batch_index error_type launch_digest message nonce request_id schema session_id stage type
+    """.split())
+    row = _exact_object(message, fields=fields, label="worker error")
+    exact_request = {
+        "batch_index": None if request is None else request.batch_index,
+        "nonce": None if request is None else request.nonce,
+        "request_id": None if request is None else request.request_id,
+    }
+    if (
+        row["session_id"] != _binding_id(session_id, field_name="session_id")
+        or row["launch_digest"] != _digest(launch_digest, field_name="launch_digest")
+        or any(row[name] != value for name, value in exact_request.items())
+    ):
+        raise SessionProtocolError("worker error marker has a stale binding")
+    for name, maximum in (
+        ("stage", 128),
+        ("error_type", 128),
+        ("message", MAX_ERROR_CHARS),
+    ):
+        value = row[name]
+        if not isinstance(value, str) or len(value) > maximum or "\x00" in value:
+            raise SessionProtocolError("worker error marker is malformed")
+    if not row["stage"] or not _TOKEN.fullmatch(row["stage"]):
+        raise SessionProtocolError("worker error stage is invalid")
+    return row["stage"], row["error_type"], row["message"]  # type: ignore[return-value]

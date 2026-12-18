@@ -1,0 +1,27 @@
+Goldsplit
+Copyright 2026 latent-to
+
+Validator harness for the Goldsplit inference-throughput subnet.
+https://github.com/goldsplit-ai/goldsplit
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+Miner submissions to the subnet are accepted under the terms in
+docs/legal/submission-terms.md, which are separate from and additional to
+this repository's license.
+
+The pinned seccomp profile at goldsplit/eval/seccomp_moby_v0_2_1.json is from
+moby/profiles tag seccomp/v0.2.1, licensed under the Apache License, Version
+2.0. The packaged, GPU-tested file is the exact upstream profile with one
+terminal LF appended.
+
+Source revisions, sizes, hashes, and transformations are recorded in
+goldsplit/vendor_provenance.json.
+
+Optional object-store support (`pip install -e ".[object-store]"`) uses
+boto3/botocore (Apache-2.0) against S3-compatible APIs. Hippius is configured
+as one endpoint/region preset in goldsplit/object_store.py; no Hippius or other
+provider SDK source is vendored.
+
+dashboard/static/Ubuntu.ttf is the unmodified Ubuntu Font Family variable
+font, copyright 2010–2022 Canonical Ltd, distributed under the Ubuntu Font
+Licence 1.0 (dashboard/static/Ubuntu-LICENCE.txt).

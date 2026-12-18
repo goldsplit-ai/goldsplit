@@ -1,0 +1,483 @@
+"""Immutable identities for evaluation incumbents.
+
+The types in this module describe content; they do not resolve artifacts,
+materialize files, launch engines, or establish attribution authenticity.
+Structural parsing is context-free.  A validator must separately call
+``validate_against`` with its explicit expected runtime/catalog context.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from goldsplit.stack_identity import (
+    StackIdentityError,
+    canonical_digest,
+    canonical_json_bytes,
+)
+from goldsplit._strict import require_digest, require_exact_fields
+
+
+# Domain separators are immutable wire/storage identifiers. The Python package
+# is Goldsplit, but manifests written before the rename must retain the same
+# identities when they are reopened or reproduced.
+_TARGET_CATALOG_DOMAIN = "goldsplit.target-catalog"
+_TARGET_SPEC_DOMAIN = "goldsplit.target-spec"
+_SELECTED_DELTA_DOMAIN = "goldsplit.contribution.selected_delta"
+_PROPOSAL_DOMAIN = "goldsplit.contribution.proposal"
+_EVALUATION_STACK_DOMAIN = "goldsplit.stack.evaluation"
+
+
+CONTRIBUTION_REF_SCHEMA_VERSION = 1
+STACK_MANIFEST_SCHEMA_VERSION = 1
+EVALUATION_STACK_POLICY_VERSION = "evaluation-stack.v1"
+
+_TARGET_RE = re.compile(r"^[0-9A-Za-z._-]+$")
+
+
+class StackManifestError(ValueError):
+    """A contribution or stack manifest is malformed or stale."""
+
+
+def _target_id(value: object, *, field: str = "target_id") -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.strip() != value
+        or not _TARGET_RE.fullmatch(value)
+    ):
+        raise StackManifestError(f"{field} must be a canonical target ID")
+    return value
+
+
+def _digest(value: object, *, field: str) -> str:
+    return require_digest(value, field=field, error=StackManifestError)
+
+
+def _current_version(value: object, *, field: str, expected: object) -> object:
+    if value != expected or type(value) is not type(expected):
+        raise StackManifestError(f"unsupported {field} {value!r}")
+    return value
+
+
+def _strict_object(
+    value: object, *, fields: frozenset[str], name: str
+) -> Mapping[str, object]:
+    return require_exact_fields(value, fields=fields, label=name, error=StackManifestError)
+
+
+def _catalog_json(snapshot: object) -> bytes:
+    if not isinstance(snapshot, Mapping) or not snapshot:
+        raise StackManifestError("catalog_snapshot must be a non-empty object")
+    try:
+        return canonical_json_bytes(snapshot)
+    except StackIdentityError as exc:
+        raise StackManifestError(f"invalid catalog_snapshot: {exc}") from exc
+
+
+def _catalog_binding(snapshot: object, digest: str) -> tuple[bytes, str]:
+    canonical = _catalog_json(snapshot)
+    supplied = _digest(digest, field="catalog_digest")
+    decoded = json.loads(canonical)
+    computed = canonical_digest(_TARGET_CATALOG_DOMAIN, decoded)
+    if supplied != computed:
+        raise StackManifestError(
+            "catalog_digest does not match the embedded catalog_snapshot"
+        )
+    return canonical, supplied
+
+
+def _spec_rows(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, Mapping):
+        raise StackManifestError("target_spec_digests must be an object")
+    rows: list[tuple[str, str]] = []
+    for raw_target, raw_digest in value.items():
+        target = _target_id(raw_target, field="target_spec_digests key")
+        rows.append(
+            (target, _digest(raw_digest, field=f"target spec {target!r} digest"))
+        )
+    if len({target for target, _ in rows}) != len(rows):
+        raise StackManifestError("target_spec_digests contains duplicate targets")
+    return tuple(sorted(rows))
+
+
+def _catalog_spec_rows(catalog_json: bytes) -> tuple[tuple[str, str], ...]:
+    catalog = json.loads(catalog_json)
+    targets = catalog.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise StackManifestError("catalog_snapshot targets must be a non-empty list")
+    rows: list[tuple[str, str]] = []
+    for index, row in enumerate(targets):
+        if not isinstance(row, Mapping):
+            raise StackManifestError(f"catalog target {index} must be an object")
+        target = _target_id(row.get("target_id"), field=f"catalog target {index} ID")
+        rows.append((target, canonical_digest(_TARGET_SPEC_DOMAIN, row)))
+    if len({target for target, _ in rows}) != len(rows):
+        raise StackManifestError("catalog_snapshot contains duplicate target IDs")
+    return tuple(sorted(rows))
+
+
+def _context_spec_rows(catalog_json: bytes, supplied: object) -> tuple[tuple[str, str], ...]:
+    rows = _spec_rows(supplied)
+    if rows != _catalog_spec_rows(catalog_json):
+        raise StackManifestError(
+            "target_spec_digests do not match the complete catalog_snapshot"
+        )
+    return rows
+
+
+def _selected_delta(target_id: str, target_spec: str, payload: str) -> str:
+    return canonical_digest(
+        _SELECTED_DELTA_DOMAIN,
+        {
+            "selected_payload_digest": payload,
+            "target_id": target_id,
+            "target_spec_digest": target_spec,
+        },
+    )
+
+
+@dataclass(frozen=True)
+class ProposalContributionRef:
+    """One hostile proposal, with artifact, selected delta, and attribution separate."""
+
+    target_id: str
+    target_spec_digest: str
+    artifact_digest: str
+    selected_payload_digest: str
+    attribution_digest: str
+    schema_version: int = CONTRIBUTION_REF_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_id", _target_id(self.target_id))
+        for field in (
+            "target_spec_digest",
+            "artifact_digest",
+            "selected_payload_digest",
+            "attribution_digest",
+        ):
+            object.__setattr__(self, field, _digest(getattr(self, field), field=field))
+        _current_version(
+            self.schema_version,
+            field="proposal contribution schema_version",
+            expected=CONTRIBUTION_REF_SCHEMA_VERSION,
+        )
+
+    @property
+    def selected_delta_digest(self) -> str:
+        return _selected_delta(
+            self.target_id, self.target_spec_digest, self.selected_payload_digest
+        )
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest(_PROPOSAL_DOMAIN, self.to_dict())
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "artifact_digest": self.artifact_digest,
+            "attribution_digest": self.attribution_digest,
+            "schema_version": self.schema_version,
+            "selected_payload_digest": self.selected_payload_digest,
+            "target_id": self.target_id,
+            "target_spec_digest": self.target_spec_digest,
+            "type": "proposal",
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "ProposalContributionRef":
+        row = _strict_object(
+            value,
+            fields=frozenset(
+                {
+                    "artifact_digest",
+                    "attribution_digest",
+                    "schema_version",
+                    "selected_payload_digest",
+                    "target_id",
+                    "target_spec_digest",
+                    "type",
+                }
+            ),
+            name="proposal contribution",
+        )
+        if row["type"] != "proposal":
+            raise StackManifestError("proposal contribution type must be 'proposal'")
+        return cls(
+            target_id=row["target_id"],  # type: ignore[arg-type]
+            target_spec_digest=row["target_spec_digest"],  # type: ignore[arg-type]
+            artifact_digest=row["artifact_digest"],  # type: ignore[arg-type]
+            selected_payload_digest=row["selected_payload_digest"],  # type: ignore[arg-type]
+            attribution_digest=row["attribution_digest"],  # type: ignore[arg-type]
+            schema_version=row["schema_version"],  # type: ignore[arg-type]
+        )
+
+
+def _entry_rows(
+    entries: Mapping[str, ProposalContributionRef]
+    | Iterable[tuple[str, ProposalContributionRef]],
+) -> tuple[tuple[str, ProposalContributionRef], ...]:
+    if isinstance(entries, Mapping):
+        raw_rows = tuple(entries.items())
+    elif isinstance(entries, (str, bytes)):
+        raise StackManifestError("entries must be a mapping or pair iterable")
+    else:
+        raw_rows = tuple(entries)
+    rows: list[tuple[str, ProposalContributionRef]] = []
+    for index, raw in enumerate(raw_rows):
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            raise StackManifestError(f"entry {index} must be a target/ref pair")
+        raw_target, ref = raw
+        target = _target_id(raw_target, field=f"entry {index} target")
+        if not isinstance(ref, ProposalContributionRef):
+            raise StackManifestError(f"entry {target!r} has invalid contribution type")
+        if ref.target_id != target:
+            raise StackManifestError(
+                f"entry key {target!r} does not match ref target {ref.target_id!r}"
+            )
+        rows.append((target, ref))
+    if len({target for target, _ in rows}) != len(rows):
+        raise StackManifestError("entries contain duplicate targets")
+    return tuple(sorted(rows, key=lambda row: row[0]))
+
+
+@dataclass(frozen=True, init=False)
+class EvaluationStackContext:
+    """Validator-owned identities expected for one evaluation arena."""
+
+    runtime_digest: str
+    base_engine_digest: str
+    arena_digest: str
+    catalog_digest: str
+    _catalog_json: bytes
+    _target_specs: tuple[tuple[str, str], ...]
+
+    def __init__(
+        self,
+        *,
+        runtime_digest: str,
+        base_engine_digest: str,
+        arena_digest: str,
+        catalog_snapshot: Mapping[str, object],
+        catalog_digest: str,
+        target_spec_digests: Mapping[str, str],
+    ) -> None:
+        object.__setattr__(
+            self, "runtime_digest", _digest(runtime_digest, field="runtime_digest")
+        )
+        object.__setattr__(
+            self,
+            "base_engine_digest",
+            _digest(base_engine_digest, field="base_engine_digest"),
+        )
+        object.__setattr__(
+            self, "arena_digest", _digest(arena_digest, field="arena_digest")
+        )
+        catalog_json, checked_catalog_digest = _catalog_binding(
+            catalog_snapshot, catalog_digest
+        )
+        object.__setattr__(self, "catalog_digest", checked_catalog_digest)
+        object.__setattr__(self, "_catalog_json", catalog_json)
+        object.__setattr__(
+            self, "_target_specs", _context_spec_rows(catalog_json, target_spec_digests)
+        )
+
+    @property
+    def catalog_snapshot(self) -> dict[str, Any]:
+        return json.loads(self._catalog_json)
+
+    @property
+    def target_spec_digests(self) -> Mapping[str, str]:
+        return MappingProxyType(dict(self._target_specs))
+
+
+def _validate_catalog_and_entries(
+    *,
+    manifest_catalog_json: bytes,
+    manifest_catalog_digest: str,
+    entries: tuple[tuple[str, ProposalContributionRef], ...],
+    context_catalog_json: bytes,
+    context_catalog_digest: str,
+    target_specs: tuple[tuple[str, str], ...],
+) -> None:
+    if manifest_catalog_digest != context_catalog_digest:
+        raise StackManifestError("catalog digest does not match expected context")
+    if manifest_catalog_json != context_catalog_json:
+        raise StackManifestError("catalog snapshot does not match expected context")
+    expected = dict(target_specs)
+    for target, ref in entries:
+        if target not in expected:
+            raise StackManifestError(
+                f"active target {target!r} is absent from expected catalog context"
+            )
+        if ref.target_spec_digest != expected[target]:
+            raise StackManifestError(
+                f"target spec digest for {target!r} does not match expected context"
+            )
+
+
+@dataclass(frozen=True, init=False)
+class EvaluationStackManifest:
+    """A complete, content-addressed hostile evaluation incumbent."""
+
+    runtime_digest: str
+    base_engine_digest: str
+    arena_digest: str
+    catalog_digest: str
+    schema_version: int
+    stack_policy_version: str
+    _catalog_json: bytes
+    _entries: tuple[tuple[str, ProposalContributionRef], ...]
+
+    def __init__(
+        self,
+        *,
+        runtime_digest: str,
+        base_engine_digest: str,
+        arena_digest: str,
+        catalog_snapshot: Mapping[str, object],
+        catalog_digest: str,
+        entries: Mapping[str, ProposalContributionRef]
+        | Iterable[tuple[str, ProposalContributionRef]],
+        schema_version: int = STACK_MANIFEST_SCHEMA_VERSION,
+        stack_policy_version: str = EVALUATION_STACK_POLICY_VERSION,
+    ) -> None:
+        _current_version(
+            schema_version,
+            field="stack schema_version",
+            expected=STACK_MANIFEST_SCHEMA_VERSION,
+        )
+        _current_version(
+            stack_policy_version,
+            field="stack_policy_version",
+            expected=EVALUATION_STACK_POLICY_VERSION,
+        )
+        object.__setattr__(
+            self, "runtime_digest", _digest(runtime_digest, field="runtime_digest")
+        )
+        object.__setattr__(
+            self,
+            "base_engine_digest",
+            _digest(base_engine_digest, field="base_engine_digest"),
+        )
+        object.__setattr__(
+            self, "arena_digest", _digest(arena_digest, field="arena_digest")
+        )
+        catalog_json, checked_catalog_digest = _catalog_binding(
+            catalog_snapshot, catalog_digest
+        )
+        object.__setattr__(self, "catalog_digest", checked_catalog_digest)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "stack_policy_version", stack_policy_version)
+        object.__setattr__(self, "_catalog_json", catalog_json)
+        object.__setattr__(self, "_entries", _entry_rows(entries))
+
+    @property
+    def catalog_snapshot(self) -> dict[str, Any]:
+        return json.loads(self._catalog_json)
+
+    @property
+    def sealed_target_spec_digests(self) -> Mapping[str, str]:
+        """Target spec digests of the catalog this stack was sealed under."""
+        return MappingProxyType(dict(_catalog_spec_rows(self._catalog_json)))
+
+    @property
+    def entries(self) -> Mapping[str, ProposalContributionRef]:
+        return MappingProxyType(dict(self._entries))
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest(_EVALUATION_STACK_DOMAIN, self.to_dict())
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "arena_digest": self.arena_digest,
+            "base_engine_digest": self.base_engine_digest,
+            "catalog_digest": self.catalog_digest,
+            "catalog_snapshot": self.catalog_snapshot,
+            "entries": {target: ref.to_dict() for target, ref in self._entries},
+            "runtime_digest": self.runtime_digest,
+            "schema_version": self.schema_version,
+            "stack_policy_version": self.stack_policy_version,
+            "type": "evaluation_stack",
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "EvaluationStackManifest":
+        row = _strict_object(
+            value,
+            fields=frozenset(
+                {
+                    "arena_digest",
+                    "base_engine_digest",
+                    "catalog_digest",
+                    "catalog_snapshot",
+                    "entries",
+                    "runtime_digest",
+                    "schema_version",
+                    "stack_policy_version",
+                    "type",
+                }
+            ),
+            name="evaluation stack manifest",
+        )
+        if row["type"] != "evaluation_stack":
+            raise StackManifestError("evaluation stack type must be 'evaluation_stack'")
+        if not isinstance(row["entries"], Mapping):
+            raise StackManifestError("evaluation stack entries must be an object")
+        entries = [
+            (target, ProposalContributionRef.from_dict(ref))
+            for target, ref in row["entries"].items()
+        ]
+        return cls(
+            runtime_digest=row["runtime_digest"],  # type: ignore[arg-type]
+            base_engine_digest=row["base_engine_digest"],  # type: ignore[arg-type]
+            arena_digest=row["arena_digest"],  # type: ignore[arg-type]
+            catalog_snapshot=row["catalog_snapshot"],  # type: ignore[arg-type]
+            catalog_digest=row["catalog_digest"],  # type: ignore[arg-type]
+            entries=entries,
+            schema_version=row["schema_version"],  # type: ignore[arg-type]
+            stack_policy_version=row["stack_policy_version"],  # type: ignore[arg-type]
+        )
+
+    def validate_against(self, context: EvaluationStackContext) -> None:
+        if not isinstance(context, EvaluationStackContext):
+            raise TypeError("context must be an EvaluationStackContext")
+        if self.runtime_digest != context.runtime_digest:
+            raise StackManifestError("runtime digest does not match expected context")
+        if self.base_engine_digest != context.base_engine_digest:
+            raise StackManifestError("base engine digest does not match expected context")
+        if self.arena_digest != context.arena_digest:
+            raise StackManifestError("arena digest does not match expected context")
+        _validate_catalog_and_entries(
+            manifest_catalog_json=self._catalog_json,
+            manifest_catalog_digest=self.catalog_digest,
+            entries=self._entries,
+            context_catalog_json=context._catalog_json,
+            context_catalog_digest=context.catalog_digest,
+            target_specs=context._target_specs,
+        )
+
+    def with_contribution(
+        self,
+        contribution: ProposalContributionRef,
+    ) -> "EvaluationStackManifest":
+        if not isinstance(contribution, ProposalContributionRef):
+            raise StackManifestError("contribution has invalid type")
+        updated = dict(self._entries)
+        updated[contribution.target_id] = contribution
+        return EvaluationStackManifest(
+            runtime_digest=self.runtime_digest,
+            base_engine_digest=self.base_engine_digest,
+            arena_digest=self.arena_digest,
+            catalog_snapshot=self.catalog_snapshot,
+            catalog_digest=self.catalog_digest,
+            entries=updated,
+            schema_version=self.schema_version,
+            stack_policy_version=self.stack_policy_version,
+        )

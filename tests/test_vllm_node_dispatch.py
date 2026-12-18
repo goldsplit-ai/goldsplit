@@ -1,0 +1,190 @@
+"""vLLM node dispatch live switches, engine adapter hardening, seeded edge cases, and operator checks."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from goldsplit import receipts
+from goldsplit.eval.oci_session_protocol import EngineSessionConfig
+from goldsplit.eval.resident_audit_authority import _audit_engine_config
+from goldsplit.integrations import vllm_seeded
+from goldsplit.integrations.vllm_engine import VllmEngineAdapter, _coerce_structured_vllm_configs
+from goldsplit.integrations.vllm_plugin import _fp32_neg_entropy, _state_rows, bind_vllm_model
+from goldsplit.registry import Eligibility, KernelImpl, KernelRegistry
+
+
+def test_node_dispatcher_rereads_every_live_switch_per_call(tmp_path, monkeypatch) -> None:
+    tuner = SimpleNamespace(is_tuning_mode=False)
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner",
+                        SimpleNamespace(AutoTuner=SimpleNamespace(get=lambda: tuner)))
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path / "a"))
+    monkeypatch.setattr(receipts, "_CALLS", {})
+    layers = torch.nn.ModuleList([torch.nn.ModuleDict({"mlp": torch.nn.Identity()})])
+    model = torch.nn.ModuleDict({"model": torch.nn.ModuleDict({"layers": layers})})
+    reg, modes = KernelRegistry(), []
+    reg.register(KernelImpl(slot="model.layers.*.mlp", bundle_id="t", eligibility=Eligibility(),
+                            entry=lambda module, x: module.forward(x) * 2.0))
+    monkeypatch.setattr(reg, "select", lambda s, d, f=reg.select: modes.append(d["graph_mode"]) or f(s, d))
+    reg.enable()
+    bind_vllm_model(model, registry=reg)
+    mlp, x = layers[0].mlp, torch.ones(2, 4)
+    assert [float(mlp(x)[0, 0]) for _ in range(2)] == [2.0, 2.0]
+    assert [r["calls"] for r in receipts.collect(tmp_path / "a", "completed")] == [1]
+    tuner.is_tuning_mode = True
+    assert float(mlp(x)[0, 0]) == 1.0
+    tuner.is_tuning_mode, capturing[0] = False, True
+    assert float(mlp(x)[0, 0]) == 2.0 and modes == ["eager", "cuda_graph"]
+    assert receipts.collect(tmp_path / "a", "completed")[0]["captured"] is True
+    capturing[0] = False
+    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path / "b"))
+    assert float(mlp(x)[0, 0]) == 2.0
+    assert [r["slot"] for r in receipts.collect(tmp_path / "b", "completed")] == ["model.layers.*.mlp"]
+    reg.disable()
+    assert float(mlp(x)[0, 0]) == 1.0
+
+
+def test_vllm_engine_caches_sampling_defaults_retries_flush_and_validates_top_p(tmp_path, monkeypatch) -> None:
+    diff_calls = {"n": 0}
+    flush_outcomes = iter([False, False, True, False, False])
+
+    class _Engine:
+        model_config = SimpleNamespace(
+            get_diff_sampling_param=lambda: diff_calls.__setitem__("n", diff_calls["n"] + 1) or {"top_p": 0.95}
+        )
+
+        async def reset_prefix_cache(self, reset_connector: bool = False) -> bool:
+            assert reset_connector is True
+            return next(flush_outcomes, False)
+
+        async def generate(self, prompt, sp, req_id, **kwargs):
+            yield SimpleNamespace(prompt_token_ids=[1, 2], num_cached_tokens=0, finished=True,
+                                  outputs=[SimpleNamespace(token_ids=[3], finish_reason="length", logprobs=None)])
+
+        def shutdown(self) -> None:
+            pass
+
+    adapter = VllmEngineAdapter(
+        _Engine(),
+        sampling_params_cls=lambda **kw: SimpleNamespace(**kw),
+        tokens_prompt_cls=lambda **kw: kw,
+        output_kind_cumulative="CUMULATIVE",
+    )
+
+    async def run():
+        await adapter.async_generate(input_ids=[[1, 2]], sampling_params={"temperature": 1.0, "max_new_tokens": 1})
+        await adapter.async_generate(input_ids=[[1, 2]], sampling_params={"temperature": 1.0, "max_new_tokens": 1})
+        ok = await adapter.tokenizer_manager.flush_cache(timeout_s=0.5, interval_s=0.001)
+        fail = await adapter.tokenizer_manager.flush_cache(timeout_s=0.005, interval_s=0.001)
+        return ok, fail
+
+    ok, fail = adapter.loop.run_until_complete(run())
+    assert diff_calls["n"] == 1 and ok.success is True and fail.success is False
+    adapter.shutdown()
+
+    # Non-numeric strings pass through override_generation_config; nan/inf raise loudly.
+    coerced = _coerce_structured_vllm_configs({"override_generation_config": {"top_p": "0.95", "tag": "kimi"}})
+    assert coerced["override_generation_config"] == {"top_p": 0.95, "tag": "kimi"}
+    with pytest.raises(ValueError, match="finite"):
+        _coerce_structured_vllm_configs({"override_generation_config": {"top_p": "nan"}})
+
+    # from_engine_kwargs reads generation_config.json fallback, rejects bool top_p, and clears stale env.
+    (tmp_path / "generation_config.json").write_text(json.dumps({"top_p": 0.9}), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", SimpleNamespace(AsyncEngineArgs=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm",
+                        SimpleNamespace(AsyncLLM=SimpleNamespace(from_engine_args=lambda args: _Engine())))
+    monkeypatch.setenv("GOLDSPLIT_SEEDED_SAMPLING", "1")
+    ad1 = VllmEngineAdapter.from_engine_kwargs({"model_path": str(tmp_path)})
+    assert sys.modules and ad1 and float(os.environ["GOLDSPLIT_TEACHER_TOP_P"]) == 0.9
+    ad1.shutdown()
+    with pytest.raises(ValueError, match="outside"):
+        VllmEngineAdapter.from_engine_kwargs({"model_path": str(tmp_path), "override_generation_config": {"top_p": True}})
+    monkeypatch.delenv("GOLDSPLIT_SEEDED_SAMPLING")
+    monkeypatch.delenv("GOLDSPLIT_TEACHER_ENTROPY", raising=False)
+    ad2 = VllmEngineAdapter.from_engine_kwargs({"model_path": str(tmp_path)})
+    assert "GOLDSPLIT_TEACHER_TOP_P" not in os.environ
+    ad2.shutdown()
+
+
+def test_entropy_nan_guard_4d_gqa_state_rows_seeded_edge_cases_and_config_caps(tmp_path, monkeypatch) -> None:
+    # _fp32_neg_entropy stays finite when masked logits are -inf at top_p < 1.0.
+    logits = torch.tensor([[1.0, 0.5, float("-inf"), float("-inf")]])
+    ent = _fp32_neg_entropy(logits, top_p=0.95)
+    assert math.isfinite(float(ent[0])) and float(ent[0]) <= 0.0
+
+    # _state_rows reads and restores 4D GQA draft cache [block, head, token, width] in place.
+    buf = torch.zeros(3, 2, 4, 8, dtype=torch.bfloat16)
+    attn = torch.nn.Module()
+    attn.layer_name, attn.kv_cache, attn.kv_cache_dtype = "draft.93", buf, "bfloat16"
+    attn.num_kv_heads, attn.head_size, attn.head_size_v = 2, 4, 4
+    ctx = SimpleNamespace(attn_metadata={}, slot_mapping={"draft.93": torch.tensor([5, -1])})
+    fc_mod = ModuleType("vllm.forward_context")
+    fc_mod.is_forward_context_available = lambda: True
+    fc_mod.get_forward_context = lambda: ctx
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", fc_mod)
+    ((view, idx, held),) = _state_rows(attn)
+    assert held == torch.bfloat16
+    view.index_put_(idx, torch.ones(1, 2, 8, dtype=torch.bfloat16))
+    assert float(buf[1, 0, 1, 0]) == 1.0 and float(buf[1, 1, 1, 7]) == 1.0
+
+    # Empty picks in accept() and extra logit-mutating SamplingParams fields in check_request().
+    sampled, num = vllm_seeded.accept(torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=torch.int32),
+                                      torch.zeros(3, dtype=torch.int32), 5)
+    assert sampled.shape == (2, 5) and num.tolist() == [0, 0]
+    monkeypatch.setenv(vllm_seeded.TOP_P_ENV, "0.95")
+    monkeypatch.setitem(vllm_seeded._STATE, "warmup", SimpleNamespace(temperature=0.5))
+    base = dict(seed=7, temperature=1.0, top_p=0.95, min_p=0.0, top_k=0, presence_penalty=0.0,
+                frequency_penalty=0.0, repetition_penalty=1.0, logit_bias=None, allowed_token_ids=None,
+                bad_words=None, min_tokens=0)
+    vllm_seeded.check_request(SimpleNamespace(**base), 100)
+    for bad_field in ("_bad_words_token_ids", "structured_outputs", "thinking_token_budget",
+                      "watermarking", "repetition_detection", "trace_decode_token_ids"):
+        with pytest.raises(RuntimeError, match="no other logits processing"):
+            vllm_seeded.check_request(SimpleNamespace(**base, **{bad_field: [1]}), 100)
+
+    # resident_audit_authority caps cpu_bytes_to_use too.
+    cfg = EngineSessionConfig("/goldsplit/input/model", "bfloat16", False, "fa4", False, 0.9, "error", 8, 1, "auto", False,
+                              engine_kwargs={"kv_transfer_config": {"kv_connector": "SimpleCPUOffloadConnector",
+                                             "kv_connector_extra_config": {"cpu_bytes_to_use": 900 * 10**9}}})
+    assert _audit_engine_config(cfg).engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["cpu_bytes_to_use"] == 8 * 10**9
+
+    # render_operator rejects pause_load without load_sessions and replay_max_work_seconds > 7200.
+    spec = importlib.util.spec_from_file_location("render_operator", Path(__file__).parents[1] / "scripts/arena/render_operator.py")
+    ro = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ro)
+    base_op = {
+        "schema": "goldsplit-arena-operator-v1", "arena_id": "a", "slug": "s", "model_profile_key": "m",
+        "tensor_parallel_size": 8, "tokens_per_prompt": 100, "replay_load": 24, "tokenizer_asset": "tok",
+        "owner": "o", "model_in_ram": False, "audit_control_delta_digests": [],
+        "node": {"name": "n", "architecture": "sm103", "topology_class": "t",
+                 "scheduler_starts": [0], "helper_starts": [1], "client_cpus": {"0,1,2,3,4,5,6,7": [2]}},
+    }
+    p0 = tmp_path / "op0.json"
+    p0.write_text(json.dumps(base_op), encoding="utf-8")
+    assert ro.load_operator(p0)["arena_id"] == "a"
+    p1 = tmp_path / "op1.json"
+    p1.write_text(json.dumps({**base_op, "pause_load": True, "pause_order": "x"}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="pause_load is sealed"):
+        ro.load_operator(p1)
+    p2 = tmp_path / "op2.json"
+    p2.write_text(json.dumps({**base_op, "replay_max_work_seconds": 7201}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="7200"):
+        ro.load_operator(p2)
+
+    # The key that opens an arena to weights names the one target the prompt authority registers.
+    p0.write_text(json.dumps({**base_op, "target": "engine_weights"}), encoding="utf-8")
+    assert ro.load_operator(p0)["target"] == "engine_weights"
+    p2.write_text(json.dumps({**base_op, "target": "weights"}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="target is engine_weights"):
+        ro.load_operator(p2)

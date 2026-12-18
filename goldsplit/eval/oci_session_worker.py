@@ -1,0 +1,761 @@
+"""In-container worker for one isolated, open-ended engine session.
+
+This module is intentionally safe to import in the trusted controller: its module
+body imports only the standard library and the data-only session protocol.  Runtime,
+candidate, native-artifact, and SGLang imports occur only after a live preflight has
+been emitted on the dedicated controller pipe.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.metadata
+import json
+import os
+import secrets
+import stat
+import struct
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Iterator
+
+from goldsplit.eval import pd_engine
+from goldsplit.eval.engine_worker import (
+    _path_mount_is_read_only as _path_is_read_only,
+)
+from goldsplit.eval.oci_session_protocol import (
+    CONTROL_MAGIC,
+    CONTAINER_MODEL_PATH,
+    FRAME_HEADER_BYTES,
+    MAX_CONTROL_BYTES,
+    MAX_INIT_BYTES,
+    BatchRequest,
+    EngineSessionConfig,
+    RuntimePreflightFacts,
+    SessionProtocolError,
+    SlotAuditPolicy,
+    audit_policy_from_init,
+    decode_message,
+    error_message,
+    frame_message,
+    preflight_message,
+    ready_message,
+    validate_init,
+    validate_preflight_accept,
+)
+from goldsplit.eval.oci_request_loop import RequestFailure, serve_requests
+from goldsplit.eval.reference_execution import (
+    reference_evidence as _reference_evidence,
+)
+
+
+CONTAINER_TREE_PATH = "/goldsplit/engine-tree"
+CONTAINER_ARTIFACT_BASE = "/goldsplit/native-artifacts"
+CONTAINER_CACHE_PATH = "/goldsplit/runtime-cache"
+_WRITABLE_RUNTIME_DIRECTORIES = (
+    "CUDA_CACHE_PATH",
+    "FLASHINFER_WORKSPACE_BASE",
+    "HF_HOME",
+    "HOME",
+    "SGLANG_CACHE_DIR",
+    "TMPDIR",
+    "TORCH_EXTENSIONS_DIR",
+    "TORCHINDUCTOR_CACHE_DIR",
+    "TRITON_CACHE_DIR",
+    "TRITON_HOME",
+    "XDG_CACHE_HOME",
+)
+NVIDIA_SMI = "/usr/bin/nvidia-smi"
+WORKER_STDERR_DIAGNOSTIC_MAX_BYTES = 8 << 10
+
+_DIGEST_ENV = {
+    "runtime_digest": "GOLDSPLIT_RUNTIME_DIGEST",
+    "worker_distribution_digest": "GOLDSPLIT_WORKER_DISTRIBUTION_DIGEST",
+    "model_revision_digest": "GOLDSPLIT_MODEL_REVISION_DIGEST",
+    "model_manifest_digest": "GOLDSPLIT_MODEL_MANIFEST_DIGEST",
+    "model_content_digest": "GOLDSPLIT_MODEL_CONTENT_DIGEST",
+}
+
+
+class SessionWorkerError(RuntimeError):
+    """The live isolated worker or engine violated its launch contract."""
+
+
+def _read_exact(fd: int, size: int) -> bytes:
+    if type(size) is not int or size < 0:
+        raise SessionProtocolError("session read size is invalid")
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        try:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+        except InterruptedError:
+            continue
+        if not chunk:
+            raise SessionProtocolError("controller closed a partial session request")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_control_frame(fd: int, *, max_bytes: int) -> dict[str, Any]:
+    header = _read_exact(fd, FRAME_HEADER_BYTES)
+    if header[:4] != CONTROL_MAGIC:
+        raise SessionProtocolError("controller frame magic/version mismatch")
+    size = struct.unpack(">I", header[4:8])[0]
+    if size > max_bytes:
+        raise SessionProtocolError("controller frame exceeds its hard bound")
+    return decode_message(_read_exact(fd, size), max_bytes=max_bytes)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    offset = 0
+    while offset < len(view):
+        try:
+            written = os.write(fd, view[offset:])
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise SessionProtocolError("worker could not write session evidence")
+        offset += written
+
+
+def _reserve_protocol_fd() -> int:
+    """Keep stdout as CLOEXEC protocol and retain engine stdout as diagnostics.
+
+    The trusted host continuously drains the separate stderr pipe and retains its
+    bounded artifact.  Redirecting fd 1 there keeps Python and native-library
+    stdout out of the framed protocol without throwing miner diagnostics away.
+    """
+
+    protocol = os.dup(1)
+    os.set_inheritable(protocol, False)
+    os.dup2(2, 1)
+    return protocol
+
+
+def _write_stderr_diagnostic(stage: str, exc: BaseException) -> None:
+    """Best-effort last-line diagnostic when the framed error cannot be sent."""
+
+    try:
+        error_type = f"{type(exc).__module__}.{type(exc).__qualname__}"
+        first_arg = exc.args[0] if exc.args else None
+        if type(first_arg) is str:
+            detail = first_arg[:4096]
+        elif type(first_arg) in {int, float, bool, type(None)}:
+            detail = str(first_arg)
+        else:
+            # Do not invoke a candidate-defined __str__/__repr__ while handling
+            # the failure path. The framed error policy remains authoritative
+            # whenever it can be emitted.
+            detail = "<non-primitive exception detail omitted>"
+        raw = (
+            f"[goldsplit-session-worker] stage={stage[:64]!r} "
+            f"error_type={error_type[:256]!r} detail={detail!r}\n"
+        ).encode("utf-8", errors="backslashreplace")
+        payload = raw[:WORKER_STDERR_DIAGNOSTIC_MAX_BYTES]
+        view = memoryview(payload)
+        offset = 0
+        while offset < len(view):
+            try:
+                written = os.write(2, view[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                break
+            offset += written
+    except BaseException:
+        pass
+
+
+def _reserve_control_fd(input_fd: int) -> int:
+    """Keep controller input CLOEXEC and hide it from spawned engine children."""
+
+    control = os.dup(input_fd)
+    os.set_inheritable(control, False)
+    if input_fd == 0:
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            os.close(devnull)
+    return control
+
+
+def _required_digest_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if (
+        len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+        or value == "0" * 64
+    ):
+        raise SessionWorkerError(f"{name} must be a nonzero lowercase SHA-256 digest")
+    return value
+
+
+def _required_sglang_version() -> str:
+    value = os.environ.get("GOLDSPLIT_EXPECTED_SGLANG_VERSION", "").strip()
+    if (
+        not value
+        or len(value) > 256
+        or any(character.isspace() or character == "\x00" for character in value)
+    ):
+        raise SessionWorkerError("expected SGLang version is invalid")
+    return value
+
+
+def _read_only_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(info.st_mode)
+        and stat.S_ISDIR(info.st_mode)
+        and _path_is_read_only(path)
+    )
+
+
+def _validate_private_cache() -> None:
+    path = Path(CONTAINER_CACHE_PATH)
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise SessionWorkerError(f"private runtime cache is unavailable: {exc}") from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.geteuid()
+        or info.st_gid != os.getegid()
+        or _path_is_read_only(path)
+        or not os.path.ismount(path)
+    ):
+        raise SessionWorkerError("private runtime cache is not an owned writable 0700 mount")
+    cache_root = path.resolve(strict=True)
+    for name in _WRITABLE_RUNTIME_DIRECTORIES:
+        raw = os.environ.get(name, "")
+        selected = Path(raw)
+        if not raw or not selected.is_absolute() or selected.is_symlink():
+            raise SessionWorkerError(f"{name} is not one absolute runtime directory")
+        if name != "TMPDIR":
+            try:
+                selected.relative_to(cache_root)
+            except ValueError:
+                raise SessionWorkerError(f"{name} escapes the private runtime cache") from None
+        try:
+            selected.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resolved = selected.resolve(strict=True)
+            if name != "TMPDIR":
+                resolved.relative_to(cache_root)
+            info = resolved.stat()
+        except (OSError, ValueError) as exc:
+            raise SessionWorkerError(f"{name} runtime directory is unavailable: {exc}") from None
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_gid != os.getegid()
+            or _path_is_read_only(resolved)
+        ):
+            raise SessionWorkerError(f"{name} is not an owned writable runtime directory")
+        source = resolved / (".preflight-" + secrets.token_hex(16))
+        renamed = source.with_name(source.name + "-renamed")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        try:
+            fd = os.open(source, flags, 0o600)
+            os.write(fd, b"preflight")
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            source.rename(renamed)
+            renamed.unlink()
+        except OSError as exc:
+            raise SessionWorkerError(f"{name} write/rename/delete probe failed: {exc}") from None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            source.unlink(missing_ok=True)
+            renamed.unlink(missing_ok=True)
+
+    executable = cache_root / (".preflight-exec-" + secrets.token_hex(16))
+    try:
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        executable.chmod(0o700)
+        result = subprocess.run(
+            (str(executable),),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+            close_fds=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SessionWorkerError(f"private runtime cache execute probe failed: {exc}") from None
+    finally:
+        executable.unlink(missing_ok=True)
+    if result.returncode != 0:
+        raise SessionWorkerError(
+            "private runtime cache execute probe failed: "
+            + result.stderr.decode("utf-8", errors="replace")[:256]
+        )
+
+
+def _run_nvidia_smi(*args: str) -> str:
+    try:
+        result = subprocess.run(
+            (NVIDIA_SMI, *args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            timeout=30,
+            check=False,
+            close_fds=True,
+            shell=False,
+            env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise SessionWorkerError(f"live GPU preflight failed: {exc}") from None
+    if result.returncode != 0 or result.stderr.strip():
+        raise SessionWorkerError(
+            f"live GPU preflight exited {result.returncode}: {result.stderr[:512]}"
+        )
+    if len(result.stdout.encode("utf-8")) > 4 << 20:
+        raise SessionWorkerError("live GPU preflight output exceeds its hard bound")
+    return result.stdout
+
+
+def _gpu_architectures() -> tuple[str, ...]:
+    text = _run_nvidia_smi(
+        "--query-gpu=compute_cap", "--format=csv,noheader,nounits"
+    )
+    architectures: list[str] = []
+    for raw in text.splitlines():
+        value = raw.strip()
+        pieces = value.split(".")
+        if (
+            len(pieces) != 2
+            or not all(piece.isdigit() for piece in pieces)
+            or not 1 <= len(pieces[0]) <= 2
+            or len(pieces[1]) != 1
+        ):
+            raise SessionWorkerError(f"invalid live GPU compute capability {value!r}")
+        architectures.append(f"sm{pieces[0]}{pieces[1]}")
+    if not 1 <= len(architectures) <= 64:
+        raise SessionWorkerError("live GPU preflight returned an invalid device count")
+    return tuple(architectures)
+
+
+def _topology_digest() -> str:
+    """Digest the visible GPU topology square using the host provisioning schema."""
+
+    clean = _run_nvidia_smi("topo", "-m")
+    # nvidia-smi underlines the topology header even without a TTY on some
+    # drivers. Normalize only its known SGR pair and reject every other escape.
+    clean = clean.replace("\x1b[4m", "").replace("\x1b[0m", "")
+    if "\x1b" in clean:
+        raise SessionWorkerError("live GPU topology contains an unknown escape")
+    rows = [line.split() for line in clean.splitlines() if line.strip()]
+    header: list[str] | None = None
+    for row in rows:
+        run: list[str] = []
+        for cell in row:
+            if cell.startswith("GPU") and cell[3:].isdigit():
+                run.append(cell)
+            elif run:
+                break
+        if run:
+            header = run
+            break
+    if not header:
+        raise SessionWorkerError("live GPU topology lacks a canonical header")
+    links: dict[str, list[str]] = {}
+    allowed = {"X", "PIX", "PXB", "PHB", "NODE", "SYS"}
+    for row in rows:
+        if row and row[0] in header and len(row) >= 1 + len(header):
+            selected = row[1 : 1 + len(header)]
+            if all(value in allowed or (value.startswith("NV") and value[2:].isdigit())
+                   for value in selected):
+                links[row[0]] = selected
+    if set(links) != set(header):
+        raise SessionWorkerError("live GPU topology square is incomplete")
+    matrix = [[links[label][column] for column in range(len(header))] for label in header]
+    if any(row[index] != "X" for index, row in enumerate(matrix)):
+        raise SessionWorkerError("live GPU topology diagonal is malformed")
+    payload = json.dumps(
+        {"matrix": matrix, "schema": "goldsplit-gpu-topology-v1"},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _artifact_root() -> Path:
+    raw = os.environ.get("GOLDSPLIT_NATIVE_ARTIFACT_ROOT", "").strip()
+    if not raw:
+        raise SessionWorkerError("GOLDSPLIT_NATIVE_ARTIFACT_ROOT is missing")
+    requested = Path(raw)
+    base = Path(CONTAINER_ARTIFACT_BASE)
+    if (
+        not requested.is_absolute()
+        or requested != Path(os.path.normpath(requested))
+        or requested == base
+        or base not in requested.parents
+    ):
+        raise SessionWorkerError("native artifact root escapes its fixed container mount")
+    return requested
+
+
+def _validate_live_preflight(
+    config: EngineSessionConfig, *, launch_digest: str
+) -> tuple[RuntimePreflightFacts, object]:
+    """Reopen every executable input and collect facts before candidate entry."""
+
+    from goldsplit.engine_tree import reopen_materialized_engine_tree
+    from goldsplit.eval.engine_worker import (
+        _egress_is_blocked,
+        _loopback_is_up,
+        _network_namespace_is_loopback_only,
+        _process_sandbox_is_hardened,
+    )
+    from goldsplit.eval.native_artifact import reopen_native_artifact
+
+    if os.environ.get("GOLDSPLIT_LAUNCH_DIGEST", "").strip() != launch_digest:
+        raise SessionWorkerError("live launch digest differs from the init binding")
+    if _required_digest_env("GOLDSPLIT_ENGINE_CONFIG_DIGEST") != config.digest:
+        raise SessionWorkerError("live engine configuration differs from the init binding")
+    expected_tree = _required_digest_env("GOLDSPLIT_ENGINE_TREE_DIGEST")
+    expected_stack = _required_digest_env("GOLDSPLIT_STACK_DIGEST")
+    tree = reopen_materialized_engine_tree(
+        CONTAINER_TREE_PATH, expected_tree_digest=expected_tree
+    )
+    if tree.stack_digest != expected_stack:
+        raise SessionWorkerError("materialized tree stack digest differs from launch identity")
+
+    artifact = _artifact_root()
+    reopen_native_artifact(
+        artifact,
+        expected_build_spec_digest=_required_digest_env(
+            "GOLDSPLIT_NATIVE_BUILD_SPEC_DIGEST"
+        ),
+        expected_publication_digest=_required_digest_env(
+            "GOLDSPLIT_NATIVE_ARTIFACT_PUBLICATION_DIGEST"
+        ),
+        expected_owner_uid=None,
+    )
+    inputs = (Path(CONTAINER_MODEL_PATH), Path(CONTAINER_TREE_PATH), artifact)
+    if any(not _read_only_directory(path) for path in inputs):
+        raise SessionWorkerError("model, engine tree, and native artifacts must be read-only")
+    _validate_private_cache()
+    if not (
+        _loopback_is_up()
+        and _network_namespace_is_loopback_only()
+        and _egress_is_blocked()
+        and _process_sandbox_is_hardened()
+    ):
+        raise SessionWorkerError("live OCI sandbox is not loopback-only and hardened")
+
+    backend = config.engine_env.get("GOLDSPLIT_ENGINE_BACKEND", "sglang")
+    if backend not in ("sglang", "vllm"):
+        raise SessionWorkerError(f"unsupported engine backend {backend!r}")
+    expected_version = _required_sglang_version()
+    if backend == "vllm":
+        try:
+            vllm_version = importlib.metadata.version("vllm")
+        except importlib.metadata.PackageNotFoundError:
+            raise SessionWorkerError("installed vLLM package is missing") from None
+        observed_sglang = f"vllm:{vllm_version}" if expected_version.startswith("vllm:") else vllm_version
+        if observed_sglang != expected_version:
+            raise SessionWorkerError("installed vLLM differs from the launch identity")
+    else:
+        observed_sglang = importlib.metadata.version("sglang")
+        if observed_sglang != expected_version:
+            raise SessionWorkerError("installed SGLang differs from the launch identity")
+    architectures = _gpu_architectures()
+    # A prefill/decode pair (speed policy 20) sees every role's GPUs, as engine_worker pins them.
+    if len(architectures) != pd_engine.lane_width(config.tp_size, config.engine_kwargs):
+        raise SessionWorkerError("visible GPU count differs from the engine tensor-parallel degree")
+    facts = RuntimePreflightFacts(
+        launch_digest=launch_digest,
+        runtime_digest=_required_digest_env(_DIGEST_ENV["runtime_digest"]),
+        stack_digest=tree.stack_digest,
+        tree_digest=tree.tree_digest,
+        engine_config_digest=config.digest,
+        worker_distribution_digest=_required_digest_env(
+            _DIGEST_ENV["worker_distribution_digest"]
+        ),
+        model_revision_digest=_required_digest_env(
+            _DIGEST_ENV["model_revision_digest"]
+        ),
+        model_manifest_digest=_required_digest_env(
+            _DIGEST_ENV["model_manifest_digest"]
+        ),
+        model_content_digest=_required_digest_env(
+            _DIGEST_ENV["model_content_digest"]
+        ),
+        sglang_version=observed_sglang,
+        gpu_architectures=architectures,
+        topology_digest=_topology_digest(),
+        loopback_only=True,
+        read_only_inputs=True,
+        private_writable_cache=True,
+    )
+    return facts, tree
+
+
+def _prepare_descendant_bootstrap() -> None:
+    """Expose only installed sitecustomize to spawned SGLang interpreters."""
+
+    site = Path(__file__).resolve().parent / "oci_site"
+    customizer = site / "sitecustomize.py"
+    try:
+        info = customizer.lstat()
+    except OSError as exc:
+        raise SessionWorkerError(f"installed OCI site bootstrap is unavailable: {exc}") from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or not _path_is_read_only(customizer)
+    ):
+        raise SessionWorkerError("installed OCI site bootstrap has an unsafe shape")
+    os.environ["PYTHONPATH"] = str(site)
+    os.environ["PYTHONNOUSERSITE"] = "1"
+    os.environ["PYTHONSAFEPATH"] = "1"
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    import goldsplit.bootstrap  # noqa: F401 - deliberately after live preflight
+
+
+@contextlib.contextmanager
+def _engine_session(
+    config: EngineSessionConfig,
+    tree: object,
+    *,
+    audit_policy: SlotAuditPolicy | None = None,
+) -> Iterator[object]:
+    """Construct one content-selected engine without any scheduling role."""
+
+    session_protocol = os.environ.get("GOLDSPLIT_SESSION_PROTOCOL", "ordinary")
+    reference_mode = session_protocol == "reference"
+    if reference_mode:
+        os.environ["PYTHONPATH"] = ""
+    else:
+        _prepare_descendant_bootstrap()
+    from goldsplit.manifest import load_manifest
+
+    tree_root = Path(getattr(tree, "root"))
+    runtime_manifest = getattr(tree, "runtime_manifest", None)
+    manifest = load_manifest(tree_root) if runtime_manifest is not None else None
+    active = bool(manifest is not None and manifest.ops)
+    engine_kwargs = dict(config.engine_kwargs)
+    if reference_mode:  # teacher scoring reads every response logprob; bounded replay refuses them
+        engine_kwargs.pop("enable_decoder_swa_bounded_replay", None)
+    cfg = SimpleNamespace(
+        model_path=config.model_path,
+        dtype=config.dtype,
+        deterministic=config.deterministic,
+        attention_backend=config.attention_backend,
+        disable_cuda_graph=config.disable_cuda_graph,
+        mem_fraction_static=config.mem_fraction_static,
+        log_level=config.log_level,
+        max_running_requests=config.max_running_requests,
+        tp_size=config.tp_size,
+        moe_runner_backend=config.moe_runner_backend,
+        disable_custom_all_reduce=config.disable_custom_all_reduce,
+        extra_engine_kwargs=engine_kwargs, engine_env=dict(config.engine_env),
+        seed=0,
+        isolate=True,
+        allow_unsafe_no_isolation=False,
+    )
+    from goldsplit.eval.engine_worker import isolated_engine_session
+
+    bundle_path = str(tree_root) if active else ""
+    with isolated_engine_session(
+        cfg,
+        bundle_path=bundle_path,
+        active=active,
+        install_seams=not reference_mode,
+        audit_policy=audit_policy,
+    ) as handle:
+        audit_collector = getattr(handle, "collect_audit_receipts", None)
+        if audit_policy is not None and not callable(audit_collector):
+            raise SessionWorkerError(
+                "audited engine lacks a raw audit receipt collector"
+            )
+        if not callable(audit_collector):
+            audit_collector = lambda: []
+        yield SimpleNamespace(
+            engine=handle.engine,
+            require_completion=handle.require_completion,
+            collect_audit_receipts=audit_collector,
+        )
+
+
+def _serve_reference(
+    engine: object,
+    control_fd: int,
+    protocol_fd: int,
+    *,
+    session_id: str,
+    launch_digest: str,
+) -> None:
+    from goldsplit.eval.reference_protocol import encode_reference_evidence, read_reference_request
+
+    expected_index = 0
+    plan_digest: str | None = None
+    seen_request_ids: set[str] = set()
+    seen_nonces: set[str] = set()
+    while True:
+        request = read_reference_request(lambda size: _read_exact(control_fd, size))
+        if plan_digest is None:
+            plan_digest = request.plan_digest
+        if (
+            request.session_id != session_id
+            or request.launch_digest != launch_digest
+            or request.plan_digest != plan_digest
+            or request.request_index != expected_index
+            or request.request_id in seen_request_ids
+            or request.nonce in seen_nonces
+        ):
+            raise SessionProtocolError("reference ordering, binding, or replay check failed")
+        seen_request_ids.add(request.request_id)
+        seen_nonces.add(request.nonce)
+        evidence = _reference_evidence(engine, request)
+        _write_all(protocol_fd, encode_reference_evidence(evidence, request))
+        expected_index += 1
+
+
+def run_session(*, input_fd: int = 0, output_fd: int | None = None) -> int:
+    """Serve batches until the trusted host force-destroys the container."""
+
+    session_protocol = os.environ.get("GOLDSPLIT_SESSION_PROTOCOL", "ordinary")
+    if session_protocol not in {"ordinary", "reference"}:
+        return 1
+    protocol_fd = _reserve_protocol_fd() if output_fd is None else output_fd
+    os.set_inheritable(protocol_fd, False)
+    control_fd = _reserve_control_fd(input_fd)
+    session_id: str | None = None
+    launch_digest: str | None = None
+    request: BatchRequest | None = None
+    stage = "init"
+    try:
+        init = _read_control_frame(control_fd, max_bytes=MAX_INIT_BYTES)
+        session_id, launch_digest, config = validate_init(
+            init,
+            expected_launch_digest=os.environ.get("GOLDSPLIT_LAUNCH_DIGEST", ""),
+            expected_engine_config_digest=os.environ.get(
+                "GOLDSPLIT_ENGINE_CONFIG_DIGEST", ""
+            ),
+        )
+        audit_policy = audit_policy_from_init(init)
+        if session_protocol != "ordinary" and audit_policy is not None:
+            raise SessionProtocolError(
+                "only ordinary sessions may carry slot audit policy"
+            )
+        stage = "preflight"
+        facts, tree = _validate_live_preflight(config, launch_digest=launch_digest)
+        _write_all(
+            protocol_fd,
+            frame_message(
+                preflight_message(
+                    session_id=session_id, launch_digest=launch_digest, facts=facts
+                ),
+                max_bytes=MAX_CONTROL_BYTES,
+            ),
+        )
+        stage = "preflight-accept"
+        validate_preflight_accept(
+            _read_control_frame(control_fd, max_bytes=MAX_CONTROL_BYTES),
+            session_id=session_id,
+            launch_digest=launch_digest,
+            expected_facts_digest=facts.digest,
+        )
+        stage = "engine"
+        if (
+            session_protocol != "ordinary"
+            and getattr(tree, "runtime_manifest", None) is not None
+        ):
+            raise SessionProtocolError(
+                "reference trees must contain no contribution manifest"
+            )
+        if session_protocol == "reference":
+            os.environ["GOLDSPLIT_TEACHER_ENTROPY"] = "1"
+        engine_context = (
+            _engine_session(config, tree)
+            if audit_policy is None
+            else _engine_session(config, tree, audit_policy=audit_policy)
+        )
+        with engine_context as handle:
+            _write_all(
+                protocol_fd,
+                frame_message(
+                    ready_message(
+                        session_id=session_id,
+                        launch_digest=launch_digest,
+                    ),
+                    max_bytes=MAX_CONTROL_BYTES,
+                ),
+            )
+            if session_protocol == "reference":
+                stage = "reference"
+                _serve_reference(
+                    handle.engine,
+                    control_fd,
+                    protocol_fd,
+                    session_id=session_id,
+                    launch_digest=launch_digest,
+                )
+                raise AssertionError("reference session loop returned")
+            stage = "batch"
+            try:
+                handle.engine.loop.run_until_complete(serve_requests(
+                    handle, control_fd, protocol_fd,
+                    session_id=session_id,
+                    launch_digest=launch_digest,
+                    audit_policy=audit_policy,
+                ))
+            except RequestFailure as failure:
+                request = failure.request
+                raise failure.cause
+    except BaseException as exc:  # noqa: BLE001 - bounded untrusted diagnostic
+        reported = False
+        if session_id is not None and launch_digest is not None:
+            try:
+                _write_all(
+                    protocol_fd,
+                    frame_message(
+                        error_message(
+                            session_id=session_id,
+                            launch_digest=launch_digest,
+                            stage=stage,
+                            error=exc,
+                            request=request,
+                        ),
+                        max_bytes=MAX_CONTROL_BYTES,
+                    ),
+                )
+                reported = True
+            except BaseException:
+                pass
+        if not reported:
+            _write_stderr_diagnostic(stage, exc)
+        return 1
+    finally:
+        os.close(control_fd)
+        if output_fd is None:
+            os.close(protocol_fd)
+
+
+def main() -> int:
+    return run_session()
+
+
+if __name__ == "__main__":  # pragma: no cover - container entry point
+    raise SystemExit(main())

@@ -1,0 +1,156 @@
+name: Documentation
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+
+      - name: Install documentation dependencies
+        run: python -m pip install -r docs/requirements.txt
+
+      - name: Check documentation contracts
+        run: python scripts/check_docs.py
+
+      - name: Build documentation
+        run: python -m mkdocs build --strict
+
+  publish:
+    name: Request frontend rebuild
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect published documentation changes
+        id: docs
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL: ${{ secrets.GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL is not configured; skipping frontend publish."
+            exit 0
+          fi
+          NULL_SHA="0000000000000000000000000000000000000000"
+          if [ "$BEFORE_SHA" = "$NULL_SHA" ] || ! git cat-file -e "$BEFORE_SHA^{commit}"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "The previous revision is unavailable; requesting a safe rebuild."
+          elif git diff --quiet "$BEFORE_SHA" "$AFTER_SHA" -- docs mkdocs.yml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No published documentation inputs changed."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger Goldsplit frontend deployment
+        if: steps.docs.outputs.changed == 'true'
+        env:
+          GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL: ${{ secrets.GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL" ]; then
+            echo "::error::GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL is not configured; refusing to leave canonical docs unpublished."
+            exit 1
+          fi
+
+          response="$(curl \
+            --fail \
+            --max-time 30 \
+            --proto '=https' \
+            --request POST \
+            --retry 3 \
+            --retry-all-errors \
+            --show-error \
+            --silent \
+            "$GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL")"
+
+          build_uuid="$(
+            jq --exit-status --raw-output \
+              'select(.success == true) | .result.build_uuid | select(type == "string" and length > 0)' \
+              <<<"$response"
+          )" || {
+            echo "::error::Cloudflare did not accept the frontend build request."
+            jq --compact-output '{ errors, messages }' <<<"$response" || true
+            exit 1
+          }
+          echo "Cloudflare accepted frontend build $build_uuid."
+
+      - name: Verify published documentation revision
+        if: steps.docs.outputs.changed == 'true'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          for attempt in {1..60}; do
+            html="$(
+              curl \
+                --fail \
+                --header 'Cache-Control: no-cache' \
+                --location \
+                --max-time 15 \
+                --proto '=https' \
+                --proto-redir '=https' \
+                --show-error \
+                --silent \
+                "https://goldsplit.ai/docs/?revision=$EXPECTED_SHA&attempt=$attempt" \
+                || true
+            )"
+            published_sha="$(
+              sed -n \
+                's/.*name="goldsplit-docs-revision" content="\([0-9a-f]\{40\}\)".*/\1/p' \
+                <<<"$html" \
+                | head -n 1
+            )"
+
+            if [ "$published_sha" = "$EXPECTED_SHA" ]; then
+              echo "Published documentation matches $EXPECTED_SHA."
+              exit 0
+            fi
+
+            if [ -n "$published_sha" ]; then
+              if git fetch --quiet --no-tags origin main \
+                && git merge-base --is-ancestor "$EXPECTED_SHA" "$published_sha"; then
+                echo "Published documentation at $published_sha includes $EXPECTED_SHA."
+                exit 0
+              fi
+              echo "Waiting for $EXPECTED_SHA; goldsplit.ai currently reports $published_sha."
+            else
+              echo "Waiting for goldsplit.ai to expose documentation revision metadata."
+            fi
+            sleep 10
+          done
+
+          echo "::error::goldsplit.ai did not publish documentation containing $EXPECTED_SHA within ten minutes."
+          exit 1

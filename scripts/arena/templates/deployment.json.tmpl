@@ -1,0 +1,91 @@
+{
+  "architecture": "@ARCHITECTURE@",
+  "arena_id": "@ARENA_ID@",
+  "docker_binary": "__DOCKER_BINARY__",
+  "gid": 65534,
+  "image": "__WORKER_IMAGE__",
+  "incumbent": "stock",
+  "machine": "x86_64",
+  "model_content_digest": "__MODEL_CONTENT_DIGEST__",
+  "model_manifest_digest": "__MODEL_MANIFEST_DIGEST__",
+  "model_profile_key": "@MODEL_PROFILE_KEY@",
+  "model_receipt_digest": "__MODEL_RECEIPT_DIGEST__",
+  "model_revision_digest": "__MODEL_REVISION_DIGEST__",
+  "oci_platform": "linux/amd64",
+  "python_executable": "/usr/bin/python3.12",
+  "python_platform": "linux-x86_64",
+  "qualification_policy": {
+    "audit_minimum_calls": 4,
+    "nll_tail_threshold": "@NLL_TAIL_THRESHOLD@",
+    "select_count": @QUALITY_PROMPTS@,
+    "tokens_per_prompt": @TOKENS_PER_PROMPT@
+  },
+  "resources": {
+    "runtime": {
+      "cpu_pins": {
+        "0": [
+          0,
+          1,
+          120,
+          121
+        ],
+        "1": [
+          15,
+          16,
+          135,
+          136
+        ],
+        "2": [
+          30,
+          31,
+          150,
+          151
+        ],
+        "3": [
+          45,
+          46,
+          165,
+          166
+        ],
+        "4": [
+          60,
+          61,
+          180,
+          181
+        ],
+        "5": [
+          75,
+          76,
+          195,
+          196
+        ],
+        "6": [
+          90,
+          91,
+          210,
+          211
+        ],
+        "7": [
+          105,
+          106,
+          225,
+          226
+        ]
+      }
+    }
+  },
+  "sglang_version": "__SGLANG_VERSION__",
+  "source_commit": "__SOURCE_COMMIT__",
+  "speed_policy": {@SPEED_VERSION_FIELD@
+    "max_qualification_seconds": 14400,
+    "max_stage_seconds": 7200
+  },
+  "stage_root": "__STAGE_ROOT__",
+  "tensor_parallel_size": @TP@,
+  "topology_class": "@TOPOLOGY_CLASS@",
+  "topology_digest": "__TOPOLOGY_DIGEST__",
+  "uid": 65534,
+  "worker_digest": "__WORKER_DIGEST__",
+  "worker_distribution": "goldsplit-harness",
+  "worker_version": "0.0.1"
+}

@@ -1,0 +1,30 @@
+# Python and build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+/.python-version
+/uv.lock
+build/
+dist/
+site/
+
+# Local runtime state
+sglang/
+chain_intake/
+*.sqlite3*
+*.log
+.env
+.DS_Store
+
+# Private operator continuity and deployment state
+/docs/reference/state-of-record.md
+/chainops/
+/AUTHORITY_REBIND_RUNBOOK.md
+/CONTEXT_MAINNET_FIFO.md
+/HANDOVER_ops_mainnet_fifo_screen_hardening.md
+/STATUS_MAINNET_FIFO.md
+/TODO_MAINNET_FIFO.md
+/handoff.md
+/examples/arena_inputs/*/operator.json

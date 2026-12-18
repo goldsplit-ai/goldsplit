@@ -1,0 +1,670 @@
+# The finalized chain loop
+
+The production loop is a non-emitting, restart-safe intake and qualification
+controller. It does **not** accept a shell evaluator, keep a JSON scoring ledger, or
+submit weights after each pass.
+
+Encrypted submissions use the private key named by
+`GOLDSPLIT_BUNDLE_DECRYPTION_KEY`: a validator-owned mode-0600 file containing a
+32-byte X25519 key encoded as 64 hexadecimal characters. Configure the same key
+for intake and the dashboard before advertising its public key. Back it up
+privately; changing or losing it while encrypted submissions are pending prevents
+their decryption. Missing key provisioning is a transport retry, not a miner
+failure. Plaintext submissions from older clients remain readable.
+
+## One pass
+
+`run_pass(...)` performs these operations in order:
+
+1. **Bind chain scope.** Open the SQLite store against the chain genesis hash and
+   netuid. A database created for another scope is not reused.
+2. **Read finalized history.** Continue after the durable cursor and reconstruct exact
+   reveal priority from finalized storage and canonical event positions.
+3. **Reserve before transport.** Persist every arrival in chain order before any fetch.
+   Slow hosting therefore cannot rewrite priority.
+4. **Fetch privately.** Accept HTTPS only, validate DNS and every redirect, enforce
+   archive limits, decrypt recipient-encrypted archives, extract regular files
+   safely, and rederive the committed hash.
+5. **Classify and fingerprint.** Parse the target-scoped proposal; a bundle the
+   component parser rejects is refused. Copy identity covers the submitted delta,
+   never the validator's incumbent stack.
+6. **Publish immutably.** Copy the validated private tree to a content-addressed worker
+   publication and reopen it before use.
+7. **Reconcile copies.** Compare durable fingerprints in finalized order. This step is
+   separate and idempotent so a crash between publication and copy disposition cannot
+   bypass priority.
+
+The pass returns counts and dispositions. It never opens a wallet or calls
+`set_weights`. Admission (duplicate `FAIL` replay and closed targets),
+qualification claims and settlement run in the
+[standing CPU supervisor](#standing-cpu-supervisor) against the same store.
+
+## Reservation state machine
+
+The row status is an operational control signal, not merely a progress label:
+
+```mermaid
+stateDiagram-v2
+    [*] --> reserved
+    reserved --> fetching
+    fetching --> transport_retry: transient transport / publication fault
+    transport_retry --> fetching: bounded retry
+    fetching --> published: hash + manifest + publication pass
+    published --> qualifying: first claim admits
+    qualifying --> qualified: complete audited PASS
+    qualifying --> published: primary NO_DECISION requeue
+    reserved --> failed
+    fetching --> failed
+    published --> failed
+    qualifying --> failed
+    reserved --> held
+    fetching --> held
+    published --> held
+    qualifying --> held
+    no_decision --> published: reviewed requeue / release
+```
+
+`qualified` means a complete audited PASS qualification has been retained. The associated
+settlement candidate then has its own transactional state (`pending`, `leased`, and a
+terminal economic disposition such as `crowned` or `held`). A reservation can remain `qualified` while settlement decides its
+economic outcome; do not infer a crown from the reservation status alone.
+
+Several terminal paths are omitted from the diagram for readability: an operator may
+explicitly expire sufficiently old inactive work, copy reconciliation can turn a later
+submission into `failed`, and bounded retry exhaustion leads to `held`.
+
+The lease layer caps ordinary qualification infrastructure failures at three
+releases since the reservation's most recent completed lease. Deliberate
+`operator` dispositions are exempt. Worker replacements are also exempt when
+the store verifies that the new epoch differs from the retired request's sealed
+epoch. So is the release that retires a checkpoint its replacement refused as
+changed computation; each retires a distinct digest, recorded under
+`checkpoints/retired/`. Neither exempt release counts or re-holds a reservation the
+operator released. Repeated spot losses do not consume the broken-worker retry budget, and
+successful completion resets the count. At the cap the reservation is `held` with
+reason `systemic_release_cap:<count>` and waits for the operator `release_hold`
+disposition. Infrastructure failures are never converted into a candidate verdict.
+
+## Public CLI: intake only
+
+The supported standalone command is:
+
+```bash
+goldsplit chain-validate \
+  --netuid 307 \
+  --network "wss://test.chain.opentensor.ai:443" \
+  --intake-db chain_intake/intake.sqlite3 \
+  --private-root chain_intake/private \
+  --publication-root chain_intake/worker \
+  --audit-log chain_intake/chain-audit.jsonl \
+  --intake-only \
+  --once
+```
+
+Remove `--once` to run continuously; `--interval` controls the delay between passes.
+
+`chain-validate` requires `--intake-only` and accepts only its declared intake schema.
+Chain-signing credentials, external evaluator commands, scoring policy, and weight
+publication belong to separate authorities and must not be added to the validator-loop
+service. Qualification and settlement run in the
+[standing CPU supervisor](#standing-cpu-supervisor). Run the intake under the arena
+image's Python minor version: admission parses bundle source with that interpreter.
+
+In daemon mode, `run_validator` contains pass-level validator faults. It logs the full
+exception, increases the sleep multiplier up to six times the configured interval, and
+resets the failure count after a successful pass. The Python API default stops after ten
+consecutive failures so a supervisor can intervene. Candidate dispositions already
+committed before the process-level exception remain in SQLite; the loop does not roll
+the entire pass back as one transaction.
+
+## HTTPS intake boundary
+
+The on-chain payload is a canonical JSON object containing schema version, lowercase
+SHA-256 content hash, and an HTTPS URL. It is limited to 1024 UTF-8 bytes.
+
+Production fetch enforces:
+
+- HTTPS and TLS 1.2 or newer;
+- globally routable resolved addresses;
+- connection to a reviewed address while retaining TLS SNI and hostname checks;
+- validation of every redirect, with at most five redirects;
+- 64 MiB downloaded archive, 256 MiB extracted content, and 4096 members;
+- 16 MiB per regular file, 8 MiB per inspectable source file, and 32 MiB aggregate
+  inspectable content;
+- raw gzip/tar preflight before `tarfile` materializes metadata, including 64 KiB per
+  PAX/GNU extension header and 1 MiB aggregate extension payload;
+- no symlinks, hardlinks, special files, duplicate/path-conflicting members, or path
+  traversal; and
+- a bounded transfer deadline.
+
+`file://` exists only behind explicit test helpers. It is not accepted by
+`chain-submit`, payload decoding, or the production fetch function. Plain HTTP is not
+accepted at all.
+
+## Private and worker storage
+
+The fetch root is validator-owned private storage. The code requires owner-private
+directories and files and never mounts this mutable intake tree directly into a worker.
+
+Publication creates a separate carrier:
+
+- all bytes are proven to participate in the committed identity;
+- files are sealed read-only and directories are non-writable;
+- the destination address is content-derived; and
+- reopening independently rederives the publication and content hash.
+
+Treat both roots as operational data, not as interchangeable caches.
+
+## Redacted journal and private recovery snapshots
+
+When `--audit-log` is configured (the CLI default), each completed pass appends and
+fsyncs one canonical JSONL record. The record contains finalized position,
+content-derived reservation and receipt digests, counts, and bounded disposition
+classes. It deliberately omits URLs, hotkeys, candidate bytes, exception messages,
+wallets, credentials, and ambient environment. A fault record retains only the
+exception type and consecutive-failure count.
+
+SQLite remains the state machine. The journal is supplementary operational chronology:
+an audit append failure is reported but cannot cause the loop to replay a pass whose
+SQLite transitions already committed.
+
+## Operator reservation diagnostics
+
+The CPU validator can answer a miner's status question without stopping intake or
+opening a second writable controller:
+
+```bash
+goldsplit chain-reservation-status \
+  --intake-db /srv/goldsplit/state/intake.sqlite3 \
+  --audit-log /srv/goldsplit/state/chain-audit.jsonl \
+  --reservation-id <64-HEX-RESERVATION-ID>
+```
+
+Use `--content-hash` or `--miner-hotkey` only when it identifies exactly one retained
+row. Ambiguous selectors are refused. `--json` emits the same privacy-safe record for a
+support tool. Both output forms omit proposal URLs, private filesystem roots, and raw
+exception messages.
+
+Read the result in this order:
+
+1. `arrival_authority` is the finalized-chain ordering fact. The order key is block,
+   event index, event subindex, hotkey, and content hash.
+2. `queue` is present only for queued or active work. A numeric position ranks actual
+   selectable work in finalized arrival order. An active qualification has no queue position. A durable remote
+   lease is `leased`, has no queue position, and is excluded from the remaining waiting
+   depth; `evaluation_lease` supplies its stage, generation, cohort position, and expiry
+   block without exposing the private worker owner.
+3. A qualification outcome is explained by its persisted
+   `PASS`/`FAIL`/`NO_DECISION`, reason code, report or failure digest, and typed attempt
+   reference when one was retained.
+4. Attribution is derived only from a persisted typed decision. A row whose status is
+   `failed` but which has no persisted `FAIL` remains `unattributed`; status text alone
+   is never used to blame candidate code.
+5. `evidence_limitations` is mandatory support context. In particular,
+   `qualification_failure_retained_by_digest_only` means the current schema retained
+   an infrastructure failure product's digest but not a reopenable artifact reference.
+   Report it as validator `NO_DECISION`, quote the digest, and do not guess at a more
+   specific cause.
+
+Candidate-owned load and invocation errors are now durably referenced by a typed
+qualification failure product and are rendered by `chain-miner-report` when its
+evidence store is supplied. New remote results also carry a request-scoped
+`worker_log`; with `--remote-spool-root`, the same report joins its adapter phases
+and retained OCI output to lease, recovery, and transport events. Historical
+digest-only failures remain explicitly limited because later code cannot recreate
+bytes that were never retained.
+
+The read-only submissions dashboard uses the same `worker_log` reader. A request
+with retained forensics shows that explanation in its detail drawer and provides a
+hash-verified raw log containing its adapter diagnostics and retained engine
+stdout/stderr. Section headers state when an older or interrupted runtime lost or
+truncated a stream.
+
+For support across every retained submission by one miner, use
+`chain-miner-report --miner-hotkey <HOTKEY>`. It composes the same privacy-safe
+reservation facts with duplicate-replay history and prints the stated cause and
+next action for each row. It does not infer candidate blame from status text. See the
+[CLI reference](../reference/cli.md#chain-miner-report).
+
+The private recovery mirror is also outside the live transaction path:
+
+```bash
+goldsplit chain-snapshot \
+  --intake-db chain_intake/intake.sqlite3 \
+  --audit-log chain_intake/chain-audit.jsonl \
+  --object-store-bucket <PRIVATE_BUCKET> \
+  --object-store-endpoint <S3_COMPATIBLE_ENDPOINT> \
+  --sealed-input qualification-inputs=/srv/goldsplit/sealed-inputs
+
+goldsplit chain-snapshot-verify \
+  --manifest-key <PRINTED_MANIFEST_KEY> \
+  --object-store-bucket <PRIVATE_BUCKET> \
+  --object-store-endpoint <S3_COMPATIBLE_ENDPOINT>
+```
+
+`chain-snapshot` takes a consistent online SQLite backup, checks integrity and foreign
+keys, discovers database-referenced immutable worker publications and retained
+settlement qualification artifacts, and adds only explicitly named sealed inputs.
+Every object is digest-addressed, bounded during download, and reopened before the
+manifest is accepted. Models, OCI images, wallets, credentials, caches, unredacted
+logs, and unrelated evidence roots are not auto-discovered.
+
+`chain-snapshot-verify` restores into a fresh private staging root (temporary by
+default), rechecks SQLite, publication receipts and hashes, evidence references, and
+the redacted journal, and emits a restore map when a retained `--restore-root` is
+requested. It never overlays live state. Schedule snapshots separately from validator
+passes so remote object-store failure cannot enter the SQLite controller's commit
+path. Protect the archive with a private bucket or policy-isolated private prefix and
+exercise restore regularly.
+
+## Evaluation-lease ownership
+
+`FinalizedIntakeStore` owns durable evaluation-lease state. FIFO selection order,
+qualification cohort formation, lease generations, heartbeat
+compare-and-swap, expiry, and infrastructure release are store policy. No other
+module implements a second lease state machine, and deployment tooling must not
+mutate lease rows with raw SQL.
+
+`goldsplit chain-evaluation-lease` is the tracked one-shot operator adapter over that
+API: `preview`, `claim`, and `requeue-expired`, with all
+authority coming from one sealed owner-controlled config file. It is not an
+evaluation worker, daemon, or scheduler; see the
+[CLI reference](../reference/cli.md#chain-evaluation-lease).
+
+Site orchestration — launch wrappers, tmux composition, endpoints, wallets, exact
+filesystem paths, and sealed production configs — stays in the private deployment
+tree outside this repository. Tracked code owns lease semantics; private operations
+own only identities and launch composition.
+
+## Remote worker transport
+
+Remote execution of leased work is a durable-spool transport, not a second
+evaluation authority. `chain/remote_worker_registration.py` binds one worker
+epoch — endpoint, pinned host keys, commissioned READY receipt, worker
+readiness, physical lane, interpreter, and shared credential — under one
+semantic digest. The immutable worker carrier places the validator's
+`.goldsplit-native-artifact.json` receipt beside the miner's committed source.
+`chain/publication.py` reopens and hashes the publication's source inventory
+against the chain commitment. `chain/remote_worker_spool.py` owns the sealed
+request/result carriers and their verification;
+`chain/ssh_worker_transport.py` shuttles them over host-key-pinned SSH and
+implements the authenticated transport that
+`chain/recoverable_qualification_dispatcher.py` drives; the recoverable
+dispatcher and this durable spool transport are the only dispatch path.
+`chain/remote_worker_pod_service.py`
+supervises one persistent pod adapter per epoch and parks the epoch on its
+first command-level adapter failure rather than restarting into an unproven
+resident model. Transport, pod, and adapter failures are infrastructure
+outcomes, never a candidate verdict: an authenticated pre-resident refusal
+releases the durable lease without consuming an evaluation attempt, and an
+unresolved transport failure holds the recovery. The standing supervisor
+records the typed requeue or hold disposition and continues to the next unit
+rather than exiting. After every completed qualification the pod adapter
+retires itself behind the durable result, so the next request boots a fresh
+adapter on idle GPUs instead of waiting on the qualification's lane containers.
+
+The tracked B300 adapter (`python -m goldsplit.eval.b300_remote_worker_adapter
+--serve`) has one mode: it serves authenticated qualification requests from
+stdin and refuses to start without qualification authority, which is one
+digest-exact `--qualification-capabilities` factory (or, from Python, one
+injected commission). It constructs the shared commissioned B300 service,
+resolves each authenticated leased cohort, and executes remote qualification
+through the same READY-bound worker and durable continuation store. Deployment
+wrappers supply every installed path as an explicit argument; active endpoints,
+credentials, sealed capability bytes, and process composition stay in the
+private operations tree.
+
+New qualification requests bind `incumbent_stack_digest` and
+`incumbent_tree_digest` from the CPU's commissioned authority. The worker checks
+both against its one commission before resolving publications or marking
+resident entry. A returned product
+must match that authenticated request pin. A new request also carries
+`payment_bar`: the speedup settlement would pay, 1.5% over the best rewarded PASS
+that arrived before the bundle against the same arena and incumbent stack, or over
+stock. A speed PASS below it is graded `FAIL` (`below_payment_bar`) and ends before the
+quality controls, audit and T. A crown revoked after dispatch leaves that FAIL standing;
+re-run the bundle. Retained requests keep their original
+bytes and grammar when reopened; an older unbound request remains readable for
+completed-result recovery but cannot start execution on the new worker.
+
+Before changing arena/service identity, drain the prior active reservations,
+leases, and unresolved recoveries under their original authority. A blank legacy
+reservation for a target shared by two models does not identify its intended
+arena. A service-specific baseline lookup never substitutes another arena's sole
+stack. Restarting an unchanged service retains the existing recovery path.
+
+## Standing CPU supervisor
+
+A bounded qualification-result wait can expire while the published request is
+still pending. With a healthy lease heartbeat and the same retained carrier,
+the supervisor reports `qualification` / `waiting` and continues its existing
+no-progress backoff. It resumes that request without publishing another job,
+consuming another attempt, or assigning a miner verdict. Restart preserves the
+same request too. Missing carriers, failed lease renewal, invalid results and
+unclassified transport errors retain their existing HOLD/error behavior; a
+timeout is not permission to repeat GPU work on a replacement machine.
+When a result wait ends, stopping its recovery heartbeat cancels outstanding
+database-ownership retries before the waiter continues. Cancellation preserves
+the retained request and lease; actual renewal errors still propagate.
+
+`python -m goldsplit.chain.standing_cpu_supervisor --config <path>` is the
+standing CPU daemon over those pieces. Its sealed, closed, owner-controlled
+config names the dispatcher config under the key `screen_dispatcher_config`
+(`chain/mainnet_screen_dispatcher.py` supplies that config's schema and builds
+the CPU coordinator and durable spool transport) and the
+recoverable-qualification authorities to compose, and optionally the settlement
+network. The coordinator reopens the intake-only validator's durable finalized
+cursor read-only, rejecting scope drift, regression, and hash changes. The
+qualification stage runs admission, claims one durable qualification lease at a
+time, hands the typed request to the authenticated spool transport, and resumes
+the same durable request across restarts rather than restarting the experiment.
+The required `ArenaService` provider slot is filled by a digest-exact
+remote-only proxy whose execution method always fails closed. Stage faults tear down the
+constructed authority and rebuild it under bounded exponential backoff; every
+status change is one canonical-JSON line on stdout.
+
+`pruning_review_root` names the owner-controlled mode-0700 directory where the
+operator's pruning review writes its verdicts; an empty value claims bundles without
+one. Each verdict is `<reservation_id>.json` holding `schema`
+`goldsplit-pruning-review-v1`, the `reservation_id`, the bundle's `content_hash` and a
+`verdict` of `pass` or `fail`, and on a `fail` an optional `fail_reason`; other fields
+are the operator's record. Admission fails a `fail` as its `fail_reason`,
+`repackaged_upstream_pr` (owner ruling: upstream work is not paid) or by default
+`routed_expert_pruning`, holds a first claim that has no verdict yet, and
+stops the stage on a verdict that does not bind to its row
+(`chain/pruning_review.py`). The review process and its prompt are operator-side and
+are not in this repository.
+
+`enable_settlement` installs the transactional settlement stage. When enabled,
+`settlement_network` must name the finalized-head endpoint used to clock lease
+and commit; the stage refreshes that clock immediately before each stateful
+boundary and never opens a wallet. A commission may stage a nonempty
+`settlement_network` while the flag remains false so arming is a reviewed
+one-field change; enabling settlement with an empty endpoint is refused.
+
+For a pool of independent GPU pairs, each evaluation supervisor has its own
+dispatcher `owner` and worker paths. Set `enable_qualification=false` on the
+separate settlement supervisor so it continues settlement while all evaluation
+workers are occupied. The config has no screen gate; a
+config that carries `enable_screen` is refused. See
+[same-arena worker pools](arena-service.md#registry-and-cli-boundary) for allocation,
+schema migration and ordered reward eligibility.
+
+Eval-side weight-offer pushes run in the standalone service
+(`python -m goldsplit.chain.weight_offer_service --config <path>`), separate from
+the standing CPU supervisor. Its sealed, closed, owner-controlled weights config
+carries schema `goldsplit-standing-weights-config-v2` with `network` (explicit
+`wss://` finalized-head reader), `fallback_endpoint` (empty or `wss://`),
+`push_url` (`http(s)` serve-weights offer endpoint), `push_credentials`
+(owner-only path to the push credential set), `confirmation_journal` (owner-only
+path to the signer's publication journal, which starts each reward's decay),
+`attribution_hotkey`, `half_life_blocks`, `refresh_blocks`, and `burn_hotkey`.
+Every `max(1, refresh_blocks // 2)` blocks the service reads the finalized head
+and metagraph, reopens the intake store, and pushes the current V1 offer: the
+real projection whenever an active reward claim or crowned arena exists;
+otherwise the full-pool burn offer to `burn_hotkey` when that field is set, or
+the builder's crownless refusal as an error when it is empty. The service never
+signs; the `serve-weights` lane owns readback and the `follow-weights` signer
+decides what reaches the chain.
+
+The producer keeps an atomic `.rewards.json` checkpoint beside this config
+(replace the config filename's final suffix). The directory must be writable
+by the service user. A missing or busy intake database uses the saved reward
+inputs and the live block to recompute decay; corrupt evidence still fails the
+live pass. The checkpoint and follower's 12-hour last-seen/burn policy are
+described in [Shared current weights](settlement-and-weights.md#shared-current-weights-endpoint).
+
+### Static allocation configuration
+
+Use weights config schema `goldsplit-standing-weights-config-v2` with the existing
+fields above plus `confirmation_journal` (absolute, owner-only signer journal
+path). The optional `arena_allocation_path` points to an owner-controlled JSON
+file, reloaded on every projection. The standalone offer service consumes the
+same stage. Keep one producer and the existing signer; this adds no publisher.
+
+An illustrative allocation file is:
+
+```json
+{
+  "activation_block": 200,
+  "burn_hotkey": "REGISTERED_BURN_HOTKEY",
+  "sources": {
+    "primary": "/config/primary-dispatcher.json",
+    "secondary": "/config/secondary-dispatcher.json",
+    "third": "/config/third-dispatcher.json"
+  },
+  "history": [
+    {"from_block": 0, "weights_ppm": {"primary": 1000000, "secondary": 0, "third": 0}},
+    {"from_block": 200, "weights_ppm": {"primary": 600000, "secondary": 400000, "third": 0}, "stall_bonus_ppm": 250000}
+  ]
+}
+```
+
+Each source names an existing sealed dispatcher config (the file a supervisor
+names as `screen_dispatcher_config`), which supplies its intake database, scope
+and intake policy. Paths must be absolute and
+databases distinct, with exactly one matching the producer's primary store.
+Every history row names every source. Names may describe any commissioned
+arenas; no model identities are hardcoded. The example assigns a quarter-strength
+waiting bonus to submissions arriving at block 200 or later. The block number
+is illustrative; select a future deployment boundary rather than copying it.
+
+Register the file with a successful projection before `activation_block` and
+before intake has reached that block. The block-zero row preserves the primary
+store at 100% and other sources at zero. Before activation the primary's existing
+projection is preserved. After activation, all sources must be present, share
+the chain scope, and have consistent finalized cursors no later than the
+metagraph. Intake may stop advancing: retained rewards are still projected at
+the current finalized block, including their publication-based decay. Missing
+or corrupt evidence prevents a live projection. A busy or missing source uses
+the producer's last complete reward checkpoint when one exists; before the first
+checkpoint a busy source skips the pass.
+
+To change percentages or waiting-bonus strength, atomically replace the file with the complete history
+plus a new row whose `from_block` is later than both current intake and projection
+blocks. Existing rows cannot change or disappear. The accepted history survives
+restart in primary intake metadata. Removing an activated config cannot restore
+the single-store producer. Activation, existing source config identities and the
+burn recipient remain fixed. To add an arena, append its source config and give
+it zero weight in every previously accepted history row; all existing terms and
+bonus values must remain unchanged. Add its nonzero share only in a new future
+row. The new store must already be readable with a consistent finalized cursor.
+The producer accepts the extended history transactionally with its projection;
+failure leaves the accepted history unchanged. Existing sources cannot be
+removed or redirected. Earlier submissions retain their original terms even
+after the new arena opens.
+
+For an already registered full-strength schedule, append a future row with the
+existing complete `weights_ppm` and `stall_bonus_ppm: 250000`; do not edit an
+accepted row. Retain `half_life_blocks` and the other emissions-policy settings.
+Confirm that the producer accepts the appended history before its boundary.
+Strength is selected by finalized arrival, so earlier queued submissions retain
+their old bonus even if evaluation finishes after the boundary. Omitting the
+bonus field means full strength, not inheritance: repeat `250000` in subsequent
+percentage updates to keep the reduced rule for those new submissions.
+
+Reopen an allocation report after an affected PASS earns and check its
+`submission_stall_bonus_ppm` entry is `250000`, while earlier claims remain
+`1000000`. Reports without any reduced-bonus claims retain their old encoding.
+The change must leave the logarithmic improvement factor and decay settings
+unchanged, and waiting bonuses must remain internal to each arena. Reverting
+future strength also requires a new future row; it cannot undo terms already
+assigned. Publication continues through the same existing producer and signer.
+
+Allocation reports live under `weight-allocation-evidence` beside the primary
+database. Back them up with the existing retained evidence. The source databases
+are locked together while projecting; individual SQLite commits remain separate.
+A failed refresh sends no offer and is retried through the existing service.
+Read [the accounting rules](../reference/emissions-policy.md#static-arena-percentages)
+before selecting transition settings; new earning submissions can dilute older
+payouts without changing their terms. Stall bonuses split rewards inside a source
+and do not price that source's emission pool.
+Every arena's chain listener admits every valid reveal, so one arrival can sit in
+several source databases. Only the source holding its PASS owns the reward; the
+same reservation passing in two sources is rejected. Both histories stay.
+
+## Durable reservation states
+
+The store makes work and failure class explicit:
+
+| Class | States |
+|---|---|
+| Active | `reserved`, `fetching`, `transport_retry`, `published`, `qualifying` |
+| Terminal | `failed`, `expired`, `qualified` |
+| Operator/retry disposition | `held`, `no_decision` |
+
+Default intake policy bounds include queue size, per-hotkey evaluated-submission
+and per-target admission, transport and qualification retries, cohort size,
+epoch cutoff, and expiry. These are
+code defaults, not a promise that they suit every deployment; an operator should review
+them alongside arena capacity.
+
+The default `IntakePolicy` values are:
+
+| Bound | Default | Effect |
+|---|---:|---|
+| Epoch / cutoff | 360 / 30 blocks | Arrivals in the cutoff tail are admitted into the next epoch |
+| Pending queue | 256 | New valid arrivals beyond the bound fail admission deterministically |
+| Evaluated submissions / hotkey | 1 | Limits each registered hotkey to one evaluated submission (`hotkey_already_evaluated`); infrastructure faults never spend the hotkey |
+| Per target / epoch | 64 | Applied after the target is resolved from submitted bytes |
+| Transport / qualification attempts | 3 / 3 | Exhaustion produces a retained hold rather than infinite work |
+| Controller cohort | 8 | Bounds fetch and qualification selection per pass |
+| Finalized-block expiry SLA | 500,000 blocks | Keeps queued work for roughly 69 days before automatic stale-state expiry and sets the minimum age for explicit expiry |
+
+The expiry SLA is only meaningful against the queue's service rate. The former
+10,000-block bound covered only about 51 reservations at the measured service time and
+expired 178 queued rows without verdicts. The 500,000-block default keeps automatic
+expiry as a last-resort stale-state bound rather than a normal capacity disposition.
+Treat any cohort expiring without being reached as a capacity fault, not a miner outcome.
+
+An exact cohort that expired because the validator worker was unavailable can be
+readmitted with `chain-evaluation-lease requeue-expired --authority <SEALED_JSON>`.
+The closed authority binds the reservation IDs, retained-result IDs, and the
+fixed `validator_worker_unavailable` reason. The store restores each row that
+retains a worker publication to the `published` queue and grants a fresh finalized-block SLA
+without deleting history. The bounded refresh budget fails closed; an
+owner-escalated repeat must be explicit in a newly sealed authority. This is not
+a generic expiry undo.
+
+Arena capacity is an additional bound. Its queue age/depth, active-qualification,
+and cohort limits are content-bound in the service manifest.
+Changing either policy changes operational behavior and should be reviewed and recorded;
+the code defaults are not calibrated economics.
+
+The controller applies the finalized-block SLA on every pass and inside intake and
+settlement transactions that depend on unresolved priority.
+Eligible `reserved`, `transport_retry`, `published`,
+`held`, and `no_decision` rows expire automatically when their
+arrival or retained-progress block reaches the bound. In-flight `fetching` and
+`qualifying` rows are not aged out underneath active work.
+
+### Per-hotkey admission and duplicate replay
+
+There is no TAO submission fee: GPU evaluation is funded via Gamma, and spam
+control is enforced directly inside `reserve_finalized`'s transaction via
+`IntakePolicy.max_evaluated_per_hotkey` (default `1`). Once a registered hotkey
+has an evaluated submission (finalized `PASS` or candidate-fault `FAIL`),
+subsequent reveals from that hotkey are rejected cleanly as
+`hotkey_already_evaluated`. Infrastructure faults (`NO_DECISION`, requeued
+leases, expired validator-side stalls, and closed-target parks) never spend the
+hotkey.
+
+Byte-identical resubmissions replay their prior verdict before any lease is claimed:
+a bundle whose exact content hash already reached a terminal `FAIL` under the exact
+current arena service digest inherits that `FAIL` (reason
+`duplicate_of:<reservation>:<original reason>`) and costs no qualification. A prior
+`PASS` is never replayed — settlement requires an independently bound audited PASS,
+so a resubmitted winner queues for a real evaluation. Any changed
+byte, or any change to the arena, produces a fresh evaluation.
+
+## Verdict and retry semantics
+
+The controller maps failures according to where authority was lost:
+
+| Point of failure | Stored disposition | Retry behavior |
+|---|---|---|
+| Invalid chain payload, hotkey already evaluated (`hotkey_already_evaluated`), unsafe archive, content-hash mismatch, malformed proposal | `failed` / `FAIL` | None; attributable intake failure |
+| Transient HTTPS/DNS or immutable-publication storage fault | `transport_retry` / `NO_DECISION` | Retry until the transport budget, then `held` |
+| Qualification plan/runner/raw-speed failure affecting a registered cohort | `NO_DECISION` for every member plus a persisted bisection plan | Cohort halves are retried to isolate poisoning without assigning losses |
+| Completed remote `NO_DECISION` | Retained result; reservation remains `held` and earns no reward | No automatic rerun; later PASSes can settle and earn without releasing this hold |
+| Complete audited `PASS` | `qualified`; candidate becomes settlement-pending | No second qualification; settlement leases it when earlier economic blockers clear |
+
+The qualification retry counter counts retained qualification dispositions; the same
+count numbers the next candidate binding's attempt. Restarting the service does not
+reset it.
+Likewise, changing a reason string or moving files does not create a fresh economic
+identity.
+
+## Restart behavior
+
+On restart, the store does not pretend interrupted work completed:
+
+- interrupted fetch or qualification becomes `held` with `NO_DECISION`; and
+- an expired settlement lease returns to pending with a new generation.
+
+The finalized cursor, reservation identities, and immutable publications make repeated
+passes idempotent. Validator/storage faults should produce retry or hold, not a miner
+loss. A supervisor can restart the loop, but must not delete or hand-edit the database to
+“unstick” it.
+
+Recovery is intentionally conservative:
+
+- `fetching` and `qualifying` become `held` with `NO_DECISION`, because the controller
+  cannot prove what completed outside the transaction; and
+- a `leased` settlement candidate returns to `pending`, clears its lease, and increments
+  the generation so a stale worker cannot commit it later.
+
+A hold is not self-healing. Diagnose the retained `reason`, repair the authority, and use
+the reviewed release/requeue API appropriate to the deployment. The store's
+`release_hold(...)` appends an operator reason and chooses the queue position from
+retained publication state; it does not erase prior attempts.
+[`goldsplit chain-release-hold`](../reference/cli.md#chain-release-hold) wraps it and
+requires a stated `--reason`.
+
+## Incident playbook
+
+| Alert | Immediate containment | Safe recovery criterion |
+|---|---|---|
+| Finalized cursor regression or changed hash | Stop the controller; preserve DB and endpoint logs | Chain endpoint/finality authority is understood; never overwrite the cursor |
+| “another intake controller owns this database” | Find the legitimate owner; do not remove `.lock` | Exactly one live controller/signer window owns the DB |
+| Repeated transport retry | Preserve URL, DNS, TLS, redirect, and archive evidence | Same committed bytes can be fetched within policy, or work remains held |
+| Publication fault | Stop worker consumption of the affected address | Storage ownership/modes and independent reopen pass |
+| Growing queue age | Stop new operational expansion; inspect qualification capacity | Registered capacity and hardware can drain finalized order without reordering |
+| Cohort-wide `NO_DECISION` | Preserve failure digest and retry groups | Bisection or infrastructure repair completes under the same frozen authority |
+| Evidence root unavailable | Block settlement and weights | Exact referenced artifacts reopen; rebuilding “equivalent” JSON is insufficient |
+| Repeated pass exceptions | Let the bounded loop exit and quarantine the host if needed | Root cause fixed; one `--once` pass succeeds before daemon restart |
+
+## Operations checklist
+
+- Put the database, private root, and publication root on durable local storage.
+- Schedule `chain-snapshot` against a private object-store namespace and run
+  `chain-snapshot-verify` after every backup; copying only the main file while WAL
+  writes are active is not a valid backup.
+- Test a retained fresh-root restore before relying on the archive, and keep bucket
+  access policy, encryption, versioning/object lock, lifecycle, and capacity alerts
+  under operator review.
+- Alert on growing `held`, `no_decision`, transport retry, and queue-age counts.
+- Monitor disk and inode use in both private and immutable publication roots.
+- Run `goldsplit chain-compat` after changing the Bittensor SDK.
+- Keep coldkeys off this host. Intake needs no wallet; the separate weight signer uses
+  only the configured validator hotkey.
+- Coordinate signer access between passes because the SQLite authority is single-owner.
+- Retain service manifest, policy, logs, qualification artifacts, and
+  software/image digests long enough to explain every standing claim.
+
+Continue with [Arena service](arena-service.md) and
+[Settlement and weights](settlement-and-weights.md).
+
+## Source anchors
+
+- [Finalized reveal reader](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/__init__.py)
+- [Payload schema](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py)
+- [HTTPS fetcher](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py)
+- [Finalized intake store](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py)
+- [Immutable publication](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publication.py)
+- [Validator loop](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py)
+- [Evaluation-lease operator adapter](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_lease_operator.py)
+- [Redacted chain journal](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/audit_log.py)
+- [Private validator archive](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/archive.py)
+- [Archive-bound tests](https://github.com/goldsplit-ai/goldsplit/blob/main/tests/test_validator_hostile_intake.py)
+- [Snapshot and restore tests](https://github.com/goldsplit-ai/goldsplit/blob/main/tests/test_validator_operator.py)

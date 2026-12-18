@@ -1,0 +1,1578 @@
+from __future__ import annotations
+
+import os
+import json
+from dataclasses import replace
+
+import pytest
+
+from goldsplit.chain.intake import (
+    FinalizedArrival, FinalizedIntakeStore, IntakeError, IntakePolicy,
+    IntakeScope, SQLiteWeightPublicationJournal,
+)
+from goldsplit.chain.weights import WeightProjection, WeightPublicationRecord
+from goldsplit.copy_fingerprint import SubmittedDeltaFingerprint
+from goldsplit.eval.evidence_store import EvidenceArtifactRef, publish_evidence
+from goldsplit.eval.oci_session_protocol import SlotAuditPolicy
+from goldsplit.eval.qualification import QualificationDecision
+from goldsplit.eval.qualification_intake import (
+    QualificationIntakeBatch,
+    QualificationIntakeOutcome,
+    QualificationRetryPlan,
+)
+from goldsplit.economics import (
+    EconomicsError,
+    EmissionsPolicyManifest,
+    GlobalRewardProjectionContext,
+    MetagraphMember,
+    StandingRewardClaim,
+)
+from goldsplit.settlement import (
+    ResidentLaneOrientation, SettlementCandidate, SettlementEventType,
+    SettlementQualification, TargetLineage, TargetLineageNode, plan_settlement,
+)
+from goldsplit.stack_identity import sha256_hex
+from goldsplit.stack_manifest import (
+    EvaluationStackContext,
+    EvaluationStackManifest,
+    ProposalContributionRef,
+)
+from goldsplit.stack_plan import plan_marginal_arm
+from goldsplit.target_catalog import TargetCatalog, default_target_catalog
+
+
+SCOPE = IntakeScope("0x" + "0" * 64, 307)
+AUTHORITY = {"schema": "test-authority"}
+ATTEMPT = EvidenceArtifactRef(
+    "qualification.cohort-attempt",
+    "9" * 64,
+    1,
+    "application/json",
+    "goldsplit.qualification.cohort-attempt.v1",
+)
+POLICY = EmissionsPolicyManifest(100)
+
+
+def _arrival(index: int, *, hotkey: str = "miner", block: int = 10) -> FinalizedArrival:
+    return FinalizedArrival(
+        hotkey=hotkey,
+        content_hash=f"{index + 1:064x}",
+        url=f"https://example.com/{index}.tar.gz",
+        block=block,
+        block_hash="0x" + f"{block:064x}",
+        event_index=index,
+    )
+
+
+def _store(tmp_path, **policy):
+    return FinalizedIntakeStore(
+        tmp_path / "private" / "intake.sqlite3",
+        IntakePolicy(**policy),
+        scope=SCOPE,
+    )
+
+
+def test_default_expiry_preserves_fifo_backlog_for_roughly_sixty_nine_days():
+    assert IntakePolicy().expiry_blocks == 500_000
+
+
+def _fingerprint(
+    target: str,
+    member: str,
+    marker: str = "a",
+    *,
+    selected_delta: str = "3" * 64,
+):
+    return SubmittedDeltaFingerprint(
+        "component", target, "1" * 64, (member,), "2" * 64,
+        selected_delta, "4" * 64, (marker * 64,), ("5" * 64,),
+    )
+
+
+def _h(label: str) -> str:
+    return sha256_hex(label.encode())
+
+
+def _audit_policy(label: str, slots: tuple[str, ...]) -> SlotAuditPolicy:
+    return SlotAuditPolicy(_h(f"audit-seed:{label}")[:32], 100_000, 32, slots, 1)
+
+
+def _claim(
+    store: FinalizedIntakeStore,
+    reservation_id: str,
+    authority: str = "7" * 64,
+    *,
+    service: str = _h("service"),
+):
+    return store.mark_qualifying(
+        reservation_id, authority, AUTHORITY, service_digest=service
+    )
+
+
+def _bh(block: int) -> str:
+    return "0x" + f"{block:064x}"
+
+
+def _reserve(store, arrivals, *, block=10):
+    return store.reserve_finalized(
+        arrivals, finalized_block=block, finalized_block_hash=_bh(block)
+    )
+
+
+def _reserve_one(store, *, index=0, hotkey="miner", block=10):
+    return _reserve(
+        store, (_arrival(index, hotkey=hotkey, block=block),), block=block
+    )[0]
+
+
+def _publish(store, reservation_id, fingerprint, *, digest, root):
+    store.mark_fetching(reservation_id)
+    store.mark_published(
+        reservation_id,
+        delta_fingerprint=fingerprint,
+        publication_digest=digest,
+        publication_root=root, competition_arena=store._competition_arena,
+    )
+
+
+def _publish_pair(store, rows):
+    for row, marker in zip(rows, ("a", "b"), strict=True):
+        _publish(
+            store,
+            row.reservation_id,
+            _fingerprint(f"target.{marker}", f"slot.{marker}", marker),
+            digest=marker * 64,
+            root=f"/published/{marker}",
+        )
+        _claim(store, row.reservation_id)
+
+
+def _settlement_plan(store, lease):
+    plan = plan_settlement(
+        lease.candidates,
+        current_manifest=lease.stack.manifest,
+        current_tree_digest=lease.stack.tree_digest,
+        initial_event_sequence=lease.initial_event_sequence,
+        previous_event_digest=lease.previous_event_digest,
+        lineage_tips=lease.lineage_tips,
+    )
+    evidence = tuple(
+        store.reopen_settlement_evidence(row) for row in lease.candidates
+    )
+    return plan, evidence
+
+
+def _context(*hotkeys):
+    return GlobalRewardProjectionContext(
+        SCOPE.digest,
+        "validator",
+        12,
+        _bh(12),
+        tuple(MetagraphMember(uid, hotkey) for uid, hotkey in enumerate(hotkeys)),
+    )
+
+
+def _staging_manifest(prefix, catalog):
+    return EvaluationStackManifest(
+        runtime_digest=_h(f"{prefix}-runtime"),
+        base_engine_digest=_h(f"{prefix}-base"),
+        arena_digest=_h(f"{prefix}-arena"),
+        catalog_snapshot=catalog.snapshot(),
+        catalog_digest=catalog.digest,
+        entries={},
+    )
+
+
+def _policy_metadata(store):
+    return store._db.execute(
+        "SELECT value FROM metadata WHERE key='emissions_policy_digest'"
+    ).fetchone()
+
+
+def _journal_projection():
+    return WeightProjection(
+        _h("scope"), 307, "validator", _h("policy"), _h("settlement"),
+        _h("evaluation"), _h("metagraph"), (_h("arena-state"),),
+        1, 10, 1, (_h("evidence"),), (("miner", 1_000_000),),
+    )
+
+
+def _stack_context(
+    catalog: TargetCatalog, *, arena_digest: str = _h("arena")
+) -> EvaluationStackContext:
+    targets = catalog.snapshot()["targets"]
+    assert isinstance(targets, list)
+    return EvaluationStackContext(
+        runtime_digest=_h("runtime"),
+        base_engine_digest=_h("base"),
+        arena_digest=arena_digest,
+        catalog_snapshot=catalog.snapshot(),
+        catalog_digest=catalog.digest,
+        target_spec_digests={
+            row["target_id"]: catalog.target_spec_digest(row["target_id"])
+            for row in targets
+        },
+    )
+
+
+def _qualified_settlement_candidate(
+    store: FinalizedIntakeStore,
+    *,
+    primary_only: bool = False,
+    retained_block: int = 10,
+    index: int = 0,
+    marker: str = "",
+    speedups: tuple[str, str] = ("1.05", "1.04"),
+    check_single_pass: bool = True,
+    initialize_stack: bool = True,
+    arena_marker: str = "",
+    submission_block: int = 10,
+    attempt_payloads: tuple[bytes, bytes] | None = None,
+    target: str = "forward_pass",
+) -> SettlementCandidate | str:
+    catalog = default_target_catalog()
+    arena_digest = _h("arena" + arena_marker)
+    incumbent = EvaluationStackManifest(
+        runtime_digest=_h("runtime"),
+        base_engine_digest=_h("base"),
+        arena_digest=arena_digest,
+        catalog_snapshot=catalog.snapshot(),
+        catalog_digest=catalog.digest,
+        entries={},
+    )
+    replacement = ProposalContributionRef(
+        target_id=target,
+        target_spec_digest=catalog.target_spec_digest(target),
+        artifact_digest=_h("artifact" + marker),
+        selected_payload_digest=_h("payload" + marker),
+        attribution_digest=_h("attribution" + marker),
+    )
+    arm = plan_marginal_arm(
+        incumbent,
+        replacement,
+        catalog=catalog,
+        incumbent_tree_digest=_h("incumbent-tree"),
+        candidate_tree_digest=_h("candidate-tree" + marker),
+        expected_context=_stack_context(catalog, arena_digest=arena_digest),
+    )
+    if initialize_stack:
+        store.initialize_evaluation_stack(
+            incumbent, tree_digest=arm.baseline_before.tree_digest
+        )
+    evidence_root = store.path.parent / "evidence"
+    payloads = attempt_payloads or (
+        json.dumps({"marker": marker, "speed_witness": {"resident_policy": {"min_margin": "0.01"}}}).encode(),
+        json.dumps({"marker": marker + "repro", "speed_witness": {"resident_policy": {"min_margin": "0.01"}}}).encode(),
+    )
+    primary_attempt = publish_evidence(
+        evidence_root,
+        payloads[0],
+        domain="qualification.cohort-attempt",
+        media_type="application/json",
+        schema="goldsplit.qualification.cohort-attempt.v1",
+    )
+    row = _reserve_one(
+        store, index=index, hotkey="miner" + marker, block=submission_block
+    )
+    _publish(
+        store,
+        row.reservation_id,
+        _fingerprint(target, target, selected_delta=arm.selected_delta_digest),
+        digest="d" * 64 if not marker else _h("publication" + marker),
+        root="/published/candidate" + marker,
+    )
+    def qualification(marker: str, authority: str, attempt, speedup: str):
+        audit_policy = _audit_policy(marker, (target,))
+        return SettlementQualification(
+            lane="registered",
+            arena_digest=incumbent.arena_digest,
+            reservation_digest=row.reservation_id,
+            finalized_block=row.arrival.block,
+            event_index=row.arrival.event_index,
+            event_subindex=row.arrival.event_subindex,
+            hotkey=row.arrival.hotkey,
+            target_id=target,
+            members=(target,),
+            selected_delta_digest=arm.selected_delta_digest,
+            qualification_authority_digest=authority,
+            qualification_plan_digest=_h("plan-" + marker),
+            qualification_attempt_digest=attempt.sha256,
+            qualification_report_digest=_h("report-" + marker),
+            selection_commitment_digest=_h("commitment-" + marker),
+            selection_secret_commitment_digest=_h("secret-" + marker),
+            selection_evidence_digest=_h("selection-" + marker),
+            arm_digest=arm.digest,
+            incumbent_stack_digest=arm.baseline_before.stack_digest,
+            incumbent_tree_digest=arm.baseline_before.tree_digest,
+            candidate_stack_digest=arm.challenger.stack_digest,
+            candidate_tree_digest=arm.challenger.tree_digest,
+            speedup=speedup,
+            incumbent_manifest=incumbent,
+            candidate_manifest=arm.candidate,
+            audit_control_digest=audit_policy.control.digest,
+            audit_policy=audit_policy,
+            audit_evidence_digest=_h("audit-evidence-" + marker),
+            resident_lane_orientation=ResidentLaneOrientation(
+                _h("lane-control-" + marker), _h("lane-" + marker), _h("lane-" + marker)
+            ),
+        )
+
+    authority = _h("primary-authority" + arena_marker)
+    settled = qualification("primary" + marker, authority, primary_attempt, speedups[0])
+    _claim(store, row.reservation_id, authority, service=arena_digest)
+    outcome = QualificationIntakeOutcome(
+        row.reservation_id, arm.selected_delta_digest, authority,
+        QualificationDecision.PASS, "qualified", False,
+        attempt_artifact_sha256=primary_attempt.sha256,
+        report_digest=settled.qualification_report_digest,
+        settlement_qualification=settled,
+    )
+    store.apply_qualification_batch(
+        QualificationIntakeBatch(authority, (outcome,), primary_attempt),
+        current_finalized_block=retained_block, evidence_root=evidence_root,
+    )
+    if check_single_pass:
+        assert store.get(row.reservation_id).status == "qualified"
+        assert store._db.execute(
+            "SELECT COUNT(*) FROM settlement_qualifications WHERE reservation_id=?",
+            (row.reservation_id,),
+        ).fetchone()[0] == 1
+    return row.reservation_id if primary_only else SettlementCandidate.from_qualification(settled)
+
+
+def test_finalized_batch_is_reserved_atomically_before_transport(tmp_path):
+    rows = (_arrival(0), _arrival(1, hotkey="other"))
+    with _store(tmp_path) as store:
+        reserved = _reserve(store, rows)
+        assert tuple(row.arrival for row in reserved) == rows
+        assert store.pending() == reserved
+        assert oct(os.stat(store.path).st_mode & 0o777) == "0o600"
+        for suffix in ("-wal", "-shm"):
+            sidecar = store.path.with_name(store.path.name + suffix)
+            if sidecar.exists():
+                assert oct(os.stat(sidecar).st_mode & 0o777) == "0o600"
+
+    with _store(tmp_path) as reopened:
+        assert tuple(row.arrival for row in reopened.all()) == rows
+        assert _reserve(reopened, rows) == ()
+
+
+def test_malformed_payload_still_reserves_its_finalized_position(tmp_path):
+    invalid = FinalizedArrival(
+        "miner", "", "", 10, "0x" + f"{10:064x}", 4, 0,
+        "9" * 64, "invalid_payload",
+    )
+    with _store(tmp_path) as store:
+        row = _reserve(store, (invalid,))[0]
+        assert row.status == "failed" and row.reason == "invalid_payload"
+        assert store.pending() == ()
+
+
+def test_store_rejects_a_symlink_database(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    target = tmp_path / "elsewhere"
+    target.write_text("do not overwrite")
+    (private / "intake.sqlite3").symlink_to(target)
+    with pytest.raises(IntakeError, match="symlink"):
+        FinalizedIntakeStore(private / "intake.sqlite3", scope=SCOPE)
+
+
+def test_store_rejects_an_existing_nonprivate_parent(tmp_path):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o755)
+    with pytest.raises(IntakeError, match="mode 0700"):
+        FinalizedIntakeStore(parent / "intake.sqlite3", scope=SCOPE)
+
+
+def test_store_binds_chain_scope_and_excludes_a_second_controller(tmp_path):
+    path = tmp_path / "private" / "intake.sqlite3"
+    with _store(tmp_path):
+        with pytest.raises(IntakeError, match="another intake controller"):
+            FinalizedIntakeStore(path, scope=SCOPE)
+    with pytest.raises(IntakeError, match="another chain scope"):
+        FinalizedIntakeStore(
+            path, scope=IntakeScope("0x" + "1" * 64, SCOPE.netuid)
+        )
+
+
+def test_finalized_cursor_rejects_hash_change_or_regression(tmp_path):
+    with _store(tmp_path) as store:
+        _reserve_one(store)
+        with pytest.raises(IntakeError, match="cursor"):
+            store.reserve_finalized(
+                (), finalized_block=10, finalized_block_hash="0x" + "f" * 64
+            )
+        with pytest.raises(IntakeError, match="cursor"):
+            _reserve(store, (), block=9)
+
+
+def test_cursor_rejection_rolls_back_automatic_expiry(tmp_path, monkeypatch):
+    with _store(tmp_path, expiry_blocks=20) as store:
+        row = _reserve_one(store)
+        # Force the cursor check after the in-transaction expiry update to reject
+        # this proposed head.  No partial liveness transition may survive.
+        monkeypatch.setattr(store, "_cursor", lambda: (31, _bh(31)))
+        with pytest.raises(IntakeError, match="cursor"):
+            _reserve(store, (), block=30)
+        assert store.get(row.reservation_id).status == "reserved"
+
+
+def test_restart_holds_interrupted_work_instead_of_replaying(tmp_path):
+    with _store(tmp_path) as store:
+        row = _reserve_one(store)
+        store.mark_fetching(row.reservation_id)
+    with _store(tmp_path) as reopened:
+        held = reopened.get(row.reservation_id)
+        assert held.status == "held" and held.decision == ""  # a hold is not a verdict
+        assert reopened.pending() == ()
+
+
+def test_restart_applies_finalized_sla_before_admitting_a_new_arrival(tmp_path):
+    with _store(tmp_path, max_pending=1, max_cohort=1, expiry_blocks=20) as store:
+        stale = _reserve_one(store)
+        store.mark_fetching(stale.reservation_id)
+
+    with _store(
+        tmp_path, max_pending=1, max_cohort=1, expiry_blocks=20
+    ) as reopened:
+        assert reopened.get(stale.reservation_id).status == "held"
+        delayed, admitted = _reserve(
+            reopened,
+            (_arrival(2, hotkey="late-miner", block=10), _arrival(1, block=30)),
+            block=30,
+        )
+        expired = reopened.get(stale.reservation_id)
+        assert (expired.status, expired.decision, expired.reason) == (
+            "expired", "NO_DECISION", "finalized_block_sla_expired",
+        )
+        assert (delayed.status, delayed.reason) == (
+            "expired", "finalized_block_sla_expired",
+        )
+        assert admitted.status == "reserved"
+        assert reopened.pending() == (admitted,)
+
+
+def test_admission_bounds_and_epoch_cutoff_are_durable(tmp_path):
+    policy = dict(
+        max_evaluated_per_hotkey=1,
+        max_pending=2,
+        max_cohort=2,
+        epoch_blocks=100,
+        cutoff_blocks=10,
+    )
+    with _store(tmp_path, **policy) as store:
+        rows = (
+            _arrival(0, block=95),
+            _arrival(1, block=96),
+            _arrival(2, hotkey="other", block=97),
+        )
+        result = _reserve(store, rows, block=100)
+        assert [row.admission_epoch for row in result] == [1, 1, 1]
+        assert [row.status for row in result] == ["reserved", "failed", "reserved"]
+        assert result[1].decision == "" and result[1].reason == "hotkey_already_evaluated"
+
+
+def test_one_evaluated_submission_per_hotkey_spam_guard(tmp_path):
+    """max_evaluated_per_hotkey=1 blocks in-flight/PASS/candidate-FAIL; infra & admission failures never spend."""
+    with _store(tmp_path, max_evaluated_per_hotkey=1, expiry_blocks=20) as store:
+        # Admission-only rejection (invalid_payload, decision='') does NOT spend the hotkey.
+        bad = FinalizedArrival("miner-a", "", "", 10, _bh(10), 0, 0, "9" * 64, "invalid_payload")
+        bad_row = _reserve(store, (bad,), block=10)[0]
+        assert (bad_row.status, bad_row.decision, bad_row.reason) == ("failed", "", "invalid_payload")
+
+        # Valid submission reserves; a second arrival from same hotkey while in-flight is rejected.
+        in_flight, blocked, peer = _reserve(
+            store,
+            (_arrival(1, hotkey="miner-a", block=11),
+             _arrival(2, hotkey="miner-a", block=11),
+             _arrival(3, hotkey="miner-b", block=11)),
+            block=11,
+        )
+        assert in_flight.status == "reserved"
+        assert (blocked.status, blocked.decision, blocked.reason) == (
+            "failed", "", "hotkey_already_evaluated",
+        )
+        assert peer.status == "reserved"  # other hotkeys unaffected
+
+        # Infrastructure fault (expired / NO_DECISION) frees miner-a to submit again.
+        expired = store.expire(in_flight.reservation_id, current_block=31, reason="finalized_block_sla_expired")
+        assert (expired.status, expired.decision) == ("expired", "NO_DECISION")
+        retry_a = _reserve_one(store, index=4, hotkey="miner-a", block=32)
+        assert retry_a.status == "reserved"
+
+        # Worker hold (decision='') also does NOT spend the hotkey.
+        _publish(store, retry_a.reservation_id, _fingerprint("target.a", "slot.a", "a"),
+                 digest="a" * 64, root="/published/a")
+        _claim(store, retry_a.reservation_id, "7" * 64)
+        held = store.mark_held(retry_a.reservation_id, "remote_qualification_hold:worker_error")
+        assert (held.status, held.decision) == ("held", "")
+        after_hold = _reserve_one(store, index=5, hotkey="miner-a", block=33)
+        assert after_hold.status == "reserved"
+
+        # Candidate FAIL (status='failed', decision='FAIL') permanently spends the hotkey.
+        _publish(store, after_hold.reservation_id, _fingerprint("target.b", "slot.b", "b"),
+                 digest="b" * 64, root="/published/b")
+        _claim(store, after_hold.reservation_id, "8" * 64)
+        store.apply_qualification_batch(
+            QualificationIntakeBatch(
+                "8" * 64,
+                (QualificationIntakeOutcome(
+                    after_hold.reservation_id, "3" * 64, "8" * 64,
+                    QualificationDecision.FAIL, "candidate_slower", False,
+                    attempt_artifact_sha256=ATTEMPT.sha256, report_digest="4" * 64,
+                ),),
+                ATTEMPT,
+            ),
+            current_finalized_block=34,
+        )
+        assert (store.get(after_hold.reservation_id).status, store.get(after_hold.reservation_id).decision) == (
+            "failed", "FAIL",
+        )
+        after_fail = _reserve_one(store, index=6, hotkey="miner-a", block=35)
+        assert (after_fail.status, after_fail.decision, after_fail.reason) == (
+            "failed", "", "hotkey_already_evaluated",
+        )
+
+        # Evaluated PASS (status='qualified', decision='PASS') permanently spends that hotkey, leaving others free.
+        winner = _qualified_settlement_candidate(store, index=7, marker="-pass", submission_block=36, retained_block=36)
+        assert isinstance(winner, SettlementCandidate)
+        after_pass = _reserve_one(store, index=8, hotkey=winner.hotkey, block=37)
+        assert (after_pass.status, after_pass.decision, after_pass.reason) == (
+            "failed", "", "hotkey_already_evaluated",
+        )
+        fresh_hotkey = _reserve_one(store, index=9, hotkey="miner-c", block=37)
+        assert fresh_hotkey.status == "reserved"
+
+
+def test_copy_decision_uses_only_durable_delta_fingerprints(tmp_path):
+    with _store(tmp_path) as store:
+        first, second = _reserve(
+            store, (_arrival(0, hotkey="author"), _arrival(1, hotkey="copycat"))
+        )
+        for row in (first, second):
+            _publish(
+                store, row.reservation_id, _fingerprint("target.a", "slot.a"),
+                digest="d" * 64, root=f"/published/{row.reservation_id}",
+            )
+        assert store.copy_predecessors(second.reservation_id) == (
+            store.get(first.reservation_id),
+        )
+        copied = store.mark_copy(second.reservation_id, first.reservation_id)
+        assert copied.status == "failed" and copied.decision == "FAIL"
+
+
+def test_expiry_and_retry_release_are_explicit(tmp_path):
+    with _store(tmp_path, expiry_blocks=20) as store:
+        row = _reserve_one(store)
+        store.mark_fetching(row.reservation_id)
+        store.mark_transport_retry(row.reservation_id, "host unavailable")
+        with pytest.raises(IntakeError, match="not old enough"):
+            store.expire(row.reservation_id, current_block=29, reason="operator expiry")
+        expired = store.expire(row.reservation_id, current_block=30, reason="operator expiry")
+        assert expired.status == "expired" and expired.decision == "NO_DECISION"
+
+
+def test_transport_retry_exhaustion_becomes_an_explicit_hold(tmp_path):
+    with _store(tmp_path, max_transport_retries=1) as store:
+        row = _reserve_one(store)
+        store.mark_fetching(row.reservation_id)
+        held = store.mark_transport_retry(row.reservation_id, "host unavailable")
+        assert held.status == "held"
+        assert held.decision == ""  # a hold is not a verdict
+        assert held.reason == "transport_retry_limit"
+        released = store.release_hold(
+            row.reservation_id, reason="operator granted one fresh transport budget"
+        )
+        assert released.status == "transport_retry"
+        assert released.transport_attempts == 0
+        assert store.pending() == (released,)
+
+
+def test_finalized_sla_removes_old_blocker_but_preserves_settled_candidate(tmp_path):
+    with _store(tmp_path, max_transport_retries=1, expiry_blocks=20) as store:
+        blocker = _reserve_one(store, index=99, block=9)
+        store.mark_fetching(blocker.reservation_id)
+        blocker = store.mark_transport_retry(
+            blocker.reservation_id, "host unavailable"
+        )
+        assert blocker.status == "held" and blocker.target_members == ()
+
+        candidate = _qualified_settlement_candidate(store)
+        assert store.lease_settlement_cohort(current_block=28) is None
+        lease = store.lease_settlement_cohort(current_block=29)
+        assert lease is not None and lease.candidates == (candidate,)
+        expired = store.get(blocker.reservation_id)
+        assert (expired.status, expired.reason) == (
+            "expired", "finalized_block_sla_expired",
+        )
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=30)
+        assert store.get(candidate.reservation_digest).status == "qualified"
+        assert store.expire_stale(current_block=100) == ()
+        assert store.get(candidate.reservation_digest).status == "qualified"
+
+
+def test_completed_primary_is_not_subject_to_pending_evaluation_expiry(tmp_path):
+    with _store(tmp_path, expiry_blocks=20) as store:
+        reservation_id = _qualified_settlement_candidate(store, primary_only=True, retained_block=29)
+        assert store.expire_stale(current_block=30) == ()
+        assert store.get(reservation_id).status == "qualified"
+        assert store._db.execute(
+            "SELECT retained_block FROM settlement_qualifications WHERE reservation_id=?",
+            (reservation_id,),
+        ).fetchone()[0] == 29
+    with _store(tmp_path, expiry_blocks=20) as reopened:
+        assert reopened.expire_stale(current_block=48) == ()
+        assert reopened.expire_stale(current_block=49) == ()
+        assert reopened.get(reservation_id).decision == "PASS"
+
+
+def test_qualification_batch_persists_dispositions_and_groups_atomically(tmp_path):
+    with _store(tmp_path, max_cohort=2) as store:
+        rows = _reserve(store, (_arrival(0), _arrival(1, hotkey="other")))
+        _publish_pair(store, rows)
+        failure = "6" * 64
+        outcomes = tuple(
+            QualificationIntakeOutcome(
+                row.reservation_id,
+                "3" * 64,
+                "7" * 64,
+                QualificationDecision.NO_DECISION,
+                "shared_failure",
+                True,
+                failure_digest=failure,
+            )
+            for row in rows
+        )
+        retry = QualificationRetryPlan(
+            "7" * 64,
+            "bisect",
+            tuple((row.reservation_id,) for row in rows),
+            failure,
+        )
+        stored = store.apply_qualification_batch(
+            QualificationIntakeBatch("7" * 64, outcomes, retry_plan=retry),
+            current_finalized_block=10,
+        )
+        assert [row.status for row in stored] == ["published", "published"]
+        # The live cohort selector must isolate the first republished retry
+        # group rather than merging both groups back into one failing cohort.
+        assert store.preview_evaluation_claim(stage="qualification", max_members=2) == (
+            rows[0].reservation_id,
+        )
+        assert store.qualification_dispositions(rows[0].reservation_id)[0][
+            "authority_manifest"
+        ] == AUTHORITY
+
+
+def test_worker_failure_retry_holds_offender_without_stranding_peer(tmp_path):
+    with _store(
+        tmp_path, max_cohort=2, max_qualification_retries=2
+    ) as store:
+        offender, peer = _reserve(
+            store, (_arrival(0), _arrival(1, hotkey="peer"))
+        )
+        _publish_pair(store, (offender, peer))
+
+        first_failure = "6" * 64
+        first_outcomes = tuple(
+            QualificationIntakeOutcome(
+                row.reservation_id,
+                "3" * 64,
+                "7" * 64,
+                QualificationDecision.NO_DECISION,
+                "candidate_worker",
+                True,
+                failure_digest=first_failure,
+            )
+            for row in (offender, peer)
+        )
+        first_retry = QualificationRetryPlan(
+            "7" * 64,
+            "bisect",
+            ((offender.reservation_id,), (peer.reservation_id,)),
+            first_failure,
+        )
+        store.apply_qualification_batch(
+            QualificationIntakeBatch(
+                "7" * 64, first_outcomes, retry_plan=first_retry
+            ),
+            current_finalized_block=10,
+        )
+
+        # The live claim selector picks the offender's isolated retry first
+        # in finalized order.
+        assert tuple(row.reservation_id for row in store.claimable(limit=1)) == (
+            offender.reservation_id,
+        )
+        _claim(store, offender.reservation_id, "8" * 64)
+        singleton_failure = "9" * 64
+        store.apply_qualification_batch(
+            QualificationIntakeBatch(
+                "8" * 64,
+                (
+                    QualificationIntakeOutcome(
+                        offender.reservation_id,
+                        "3" * 64,
+                        "8" * 64,
+                        QualificationDecision.NO_DECISION,
+                        "candidate_worker",
+                        True,
+                        failure_digest=singleton_failure,
+                    ),
+                ),
+                retry_plan=QualificationRetryPlan(
+                    "8" * 64,
+                    "requeue",
+                    ((offender.reservation_id,),),
+                    singleton_failure,
+                ),
+            ),
+            current_finalized_block=10,
+        )
+
+        held = store.get(offender.reservation_id)
+        assert held.status == "held"
+        assert held.decision == ""  # a hold is not a verdict
+        assert len(store.qualification_dispositions(offender.reservation_id)) == 2
+
+        # Once the bounded offender is held, the peer's isolated group remains
+        # runnable: the live claim selector now picks it, and it can retain an
+        # independently evidenced terminal decision.
+        assert tuple(row.reservation_id for row in store.claimable(limit=1)) == (
+            peer.reservation_id,
+        )
+        _claim(store, peer.reservation_id, "a" * 64)
+        store.apply_qualification_batch(
+            QualificationIntakeBatch(
+                "a" * 64,
+                (
+                    QualificationIntakeOutcome(
+                        peer.reservation_id,
+                        "3" * 64,
+                        "a" * 64,
+                        QualificationDecision.FAIL,
+                        "peer_completed",
+                        False,
+                        attempt_artifact_sha256=ATTEMPT.sha256,
+                        report_digest="4" * 64,
+                    ),
+                ),
+                ATTEMPT,
+            ),
+            current_finalized_block=10,
+        )
+        completed = store.get(peer.reservation_id)
+        assert completed.status == "failed"
+        assert completed.decision == "FAIL"
+        assert completed.reason == "peer_completed"
+
+
+def test_late_earlier_fingerprint_retroactively_identifies_a_qualified_copy(tmp_path):
+    with _store(tmp_path) as store:
+        first, later = _reserve(
+            store, (_arrival(0, hotkey="author"), _arrival(1, hotkey="copycat"))
+        )
+        _publish(
+            store, later.reservation_id, _fingerprint("target.a", "slot.a"),
+            digest="b" * 64, root="/published/later",
+        )
+        _claim(store, later.reservation_id, "5" * 64)
+        store.apply_qualification_batch(
+            QualificationIntakeBatch(
+                "5" * 64,
+                (
+                    QualificationIntakeOutcome(
+                        later.reservation_id,
+                        "3" * 64,
+                        "5" * 64,
+                        QualificationDecision.NO_DECISION,
+                        "not_decided",
+                        True,
+                        failure_digest="4" * 64,
+                    ),
+                ),
+                retry_plan=QualificationRetryPlan(
+                    "5" * 64, "requeue", ((later.reservation_id,),), "4" * 64
+                ),
+            ),
+            current_finalized_block=10,
+        )
+
+        _publish(
+            store, first.reservation_id, _fingerprint("target.a", "slot.a"),
+            digest="a" * 64, root="/published/first",
+        )
+        assert store.reconcile_copies() == (
+            (later.reservation_id, first.reservation_id),
+        )
+        copied = store.get(later.reservation_id)
+        assert copied.status == "failed" and copied.decision == "FAIL"
+
+
+def test_baseline_segments_survive_transition_and_drain_in_order(tmp_path):
+    from goldsplit.chain.baseline_segments import commission_boundary
+
+    path = tmp_path / "private" / "intake.sqlite3"
+    with _store(tmp_path) as store:
+        candidate = _qualified_settlement_candidate(store)
+        old_stack = store.evaluation_stack(candidate.arena_digest)
+        old_rows = _reserve(
+            store,
+            (
+                _arrival(20, hotkey="old-a"),
+                _arrival(21, hotkey="old-b"),
+            ),
+        )
+        for index, row in enumerate(old_rows):
+            _publish(
+                store,
+                row.reservation_id,
+                _fingerprint(f"old.target.{index}", f"old.slot.{index}"),
+                digest=_h(f"old-publication:{index}"),
+                root=f"/published/old-{index}",
+            )
+        assert commission_boundary(store, old_stack.manifest, tree_digest=old_stack.tree_digest) is None
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        new_stack = store.commit_settlement(
+            lease, plan, evidence, current_block=11
+        )
+        assert new_stack.generation == old_stack.generation + 1
+        assert all(
+            store.reservation_baseline_segment(row.reservation_id) == old_stack
+            for row in old_rows
+        )
+
+        new_row = _reserve_one(store, index=22, hotkey="new", block=12)
+        _publish(
+            store,
+            new_row.reservation_id,
+            _fingerprint("new.target", "new.slot"),
+            digest=_h("new-publication"),
+            root="/published/new",
+        )
+        assert commission_boundary(store, old_stack.manifest, tree_digest=old_stack.tree_digest) is None
+        assert store.reservation_baseline_segment(new_row.reservation_id) == old_stack
+
+        # Old backfill used the crown for later arrivals. The sealed dispatcher
+        # repairs those unmeasured labels before it permits a qualification.
+        retry_group = _h("old-retry-group")
+        store._db.executemany(
+            "UPDATE reservations SET retry_group_digest=?,retry_position=? "
+            "WHERE reservation_id=?",
+            (
+                (retry_group, index, row.reservation_id)
+                for index, row in enumerate(old_rows)
+            ),
+        )
+        store._db.execute("DELETE FROM reservation_baseline_segments")
+        for row in old_rows:
+            store._bind_reservation_baseline_segment(row.reservation_id, old_stack, reason="old_backfill")
+        store._bind_reservation_baseline_segment(new_row.reservation_id, new_stack, reason="old_backfill")
+        assert store.reservation_baseline_segment(new_row.reservation_id) == new_stack
+        assert commission_boundary(store, old_stack.manifest, tree_digest=old_stack.tree_digest) is None
+        assert store.reservation_baseline_segment(new_row.reservation_id) == old_stack
+        assert store.qualification_queue_baseline() == old_stack
+        assert store.preview_evaluation_claim(
+            stage="qualification", max_members=8
+        ) == tuple(row.reservation_id for row in old_rows)
+
+        store._db.executemany(
+            "UPDATE reservations SET status='failed',decision='FAIL',reason='test' "
+            "WHERE reservation_id=?",
+            ((row.reservation_id,) for row in old_rows),
+        )
+        assert store.qualification_queue_baseline() == old_stack
+        assert store.preview_evaluation_claim(
+            stage="qualification", max_members=8
+        ) == (new_row.reservation_id,)
+
+    with FinalizedIntakeStore(path, IntakePolicy(), scope=SCOPE) as reopened:
+        assert reopened.reservation_baseline_segment(old_rows[0].reservation_id) == old_stack
+        assert reopened.reservation_baseline_segment(new_row.reservation_id) == old_stack
+        assert reopened.qualification_queue_baseline() == old_stack
+        # Learning the service at claim time, after the transition, cannot
+        # rewrite the durable baseline.
+        _claim(reopened, new_row.reservation_id, service=new_stack.arena_digest)
+        assert reopened.reservation_baseline_segment(new_row.reservation_id) == old_stack
+
+
+def test_pass_projection_settles_atomically_and_recovers_stack_and_claim(tmp_path):
+    with _store(tmp_path) as store:
+        candidate = _qualified_settlement_candidate(store)
+        genesis = store.evaluation_stack(candidate.arena_digest)
+        assert genesis.generation == 0
+        assert genesis.manifest.digest == candidate.incumbent_stack_digest
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None and lease.candidates == (candidate,)
+        plan, evidence = _settlement_plan(store, lease)
+        current = store.commit_settlement(
+            lease, plan, evidence, current_block=11
+        )
+        assert current.generation == 1
+        assert current.manifest.digest == candidate.candidate_stack_digest
+        standing = store.active_reward_claims()
+        assert len(standing) == 1
+        assert standing[0].arena_digest == candidate.arena_digest
+        assert standing[0].retained_evidence_digest == evidence[0].digest
+        assert store.lease_settlement_cohort(current_block=12) is None
+
+    with _store(tmp_path) as reopened:
+        current = reopened.evaluation_stack(candidate.arena_digest)
+        assert current.generation == 1
+        assert current.manifest.digest == candidate.candidate_stack_digest
+        assert reopened.active_reward_claims()[0].hotkey == candidate.hotkey
+
+
+def test_recommission_preserves_current_loser_evidence_without_requeue(tmp_path):
+    with _store(tmp_path) as store:
+        winner = _qualified_settlement_candidate(
+            store,
+            index=0,
+            marker="winner",
+            speedups=("1.07", "1.06"),
+        )
+        loser = _qualified_settlement_candidate(
+            store,
+            index=1,
+            marker="loser",
+            speedups=("1.04", "1.03"),
+            check_single_pass=False,
+        )
+        assert isinstance(winner, SettlementCandidate)
+        assert isinstance(loser, SettlementCandidate)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        assert set(lease.candidates) == {winner, loser}
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+
+        assert plan.winner_candidate_digest == winner.digest
+        assert store.passed_reward_claims()[0].hotkey == winner.hotkey
+
+        retained = store.get(loser.reservation_digest)
+        assert retained.status == "qualified"
+        assert retained.arena_service_digest == loser.arena_digest
+        assert len(store.qualification_dispositions(loser.reservation_digest)) == 1
+        assert store._db.execute(
+            "SELECT COUNT(*) AS n FROM settlement_qualifications "
+            "WHERE reservation_id=?",
+            (loser.reservation_digest,),
+        ).fetchone()["n"] == 1
+        assert store._db.execute(
+            "SELECT status FROM settlement_candidates WHERE reservation_id=?",
+            (loser.reservation_digest,),
+        ).fetchone()["status"] == "held"
+
+        # The crown remains authoritative; settled history is never erased.
+        assert store._db.execute(
+            "SELECT status FROM settlement_candidates WHERE reservation_id=?",
+            (winner.reservation_digest,),
+        ).fetchone()["status"] == "crowned"
+
+
+def test_crown_records_the_target_lineage_tip_and_fences_a_stale_lease(tmp_path):
+    with _store(tmp_path) as store:
+        assert store.target_lineage_tips() == {}
+        winner = _qualified_settlement_candidate(
+            store,
+            index=0,
+            marker="winner",
+            speedups=("1.07", "1.06"),
+        )
+        assert isinstance(winner, SettlementCandidate)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        assert lease.lineage_tips == {}
+        plan, evidence = _settlement_plan(store, lease)
+
+        # The expected plan is recomputed from the lease's own tips, so the
+        # tips have to be rebound to durable state or a caller could simply
+        # present a lease that omits the lineage it is about to fork.
+        forged_tip = TargetLineage(
+            (
+                TargetLineageNode(
+                    _h("forged-tip"), "", "1.01",
+                    _h("forged-transition"),
+                ),
+            )
+        )
+        forged = replace(
+            lease,
+            lineage_tips={"forward_pass": forged_tip},
+        )
+        forged_plan = plan_settlement(
+            forged.candidates,
+            current_manifest=forged.stack.manifest,
+            current_tree_digest=forged.stack.tree_digest,
+            initial_event_sequence=forged.initial_event_sequence,
+            previous_event_digest=forged.previous_event_digest,
+            lineage_tips=forged.lineage_tips,
+        )
+        assert forged_plan.winner_candidate_digest == winner.digest
+        with pytest.raises(IntakeError, match="target lineage advanced"):
+            store.commit_settlement(forged, forged_plan, evidence, current_block=11)
+
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+
+        assert winner.candidate_manifest is not None
+        crowned_artifact = winner.candidate_manifest.entries[
+            "forward_pass"
+        ].artifact_digest
+        tips = store.target_lineage_tips()
+        tip = tips["forward_pass"]
+        assert tip.artifact_digest == crowned_artifact
+        assert tip.parent_artifact_digest == ""
+        assert tip.winner_speedup == winner.speedup
+        row = store._db.execute(
+            "SELECT * FROM target_lineage_tips WHERE target_id=?",
+            ("forward_pass",),
+        ).fetchone()
+        assert row["arena_id"] == winner.arena_digest
+        assert row["stack_digest"] == winner.candidate_stack_digest
+        assert row["crowned_block"] == 11
+        assert store._db.execute(
+            "SELECT 1 FROM target_lineage_pretransition_reservations "
+            "WHERE transition_event_id=? AND reservation_id=?",
+            (tip.transition_event_id, winner.reservation_digest),
+        ).fetchone() is not None
+
+
+def test_faster_pretransition_sibling_replaces_cross_arena_lineage_tip(tmp_path):
+    with _store(tmp_path) as store:
+        first = _qualified_settlement_candidate(
+            store,
+            index=0,
+            marker="first",
+            arena_marker="first",
+            speedups=("1.06", "1.05"),
+        )
+        faster = _qualified_settlement_candidate(
+            store,
+            index=1,
+            marker="faster",
+            arena_marker="faster",
+            speedups=("1.1", "1.09"),
+            check_single_pass=False,
+        )
+        assert isinstance(first, SettlementCandidate)
+        assert isinstance(faster, SettlementCandidate)
+
+        first_lease = store.lease_settlement_cohort(current_block=11)
+        assert first_lease is not None
+        assert first_lease.candidates == (first,)
+        first_plan, first_evidence = _settlement_plan(store, first_lease)
+        store.commit_settlement(
+            first_lease, first_plan, first_evidence, current_block=11
+        )
+        first_tip = store.target_lineage_tips()["forward_pass"]
+        assert first_tip.winner_speedup == first.speedup
+
+        sibling_lease = store.lease_settlement_cohort(current_block=12)
+        assert sibling_lease is not None
+        assert sibling_lease.candidates == (faster,)
+        sibling_plan, sibling_evidence = _settlement_plan(
+            store, sibling_lease
+        )
+        assert sibling_plan.winner_candidate_digest == faster.digest
+        crown = next(
+            event for event in sibling_plan.events
+            if event.event_type is SettlementEventType.CROWN
+        )
+        assert crown.reason == "qualified_ancestor_win"
+        resulting_stack = store.commit_settlement(
+            sibling_lease,
+            sibling_plan,
+            sibling_evidence,
+            current_block=12,
+        )
+
+        assert faster.candidate_manifest is not None
+        faster_artifact = faster.candidate_manifest.entries[
+            "forward_pass"
+        ].artifact_digest
+        new_tip = store.target_lineage_tips()["forward_pass"]
+        assert new_tip.artifact_digest == faster_artifact
+        assert new_tip.parent_artifact_digest == first_tip.parent_artifact_digest
+        assert new_tip.winner_speedup == faster.speedup
+        assert resulting_stack.manifest == faster.candidate_manifest
+
+
+def test_admitted_faster_sibling_is_not_rejected_again_at_settlement(tmp_path):
+    with _store(tmp_path) as store:
+        first = _qualified_settlement_candidate(
+            store,
+            index=0,
+            marker="first",
+            arena_marker="first",
+            speedups=("1.06", "1.05"),
+        )
+        assert isinstance(first, SettlementCandidate)
+        first_lease = store.lease_settlement_cohort(current_block=11)
+        assert first_lease is not None
+        first_plan, first_evidence = _settlement_plan(store, first_lease)
+        store.commit_settlement(
+            first_lease, first_plan, first_evidence, current_block=11
+        )
+
+        # Delayed intake observed a pre-crown commitment after the snapshot.
+        late = _qualified_settlement_candidate(
+            store,
+            index=1,
+            marker="late",
+            submission_block=10, retained_block=12,
+            arena_marker="late",
+            speedups=("1.1", "1.09"),
+        )
+        assert isinstance(late, SettlementCandidate)
+        late_lease = store.lease_settlement_cohort(current_block=12)
+        assert late_lease is not None
+        late_plan, late_evidence = _settlement_plan(store, late_lease)
+        assert late_plan.winner_candidate_digest == late.digest
+        assert late_plan.events[0].reason == "qualified_ancestor_win"
+        store.commit_settlement(
+            late_lease, late_plan, late_evidence, current_block=12
+        )
+        status = store._db.execute(
+            "SELECT status FROM settlement_candidates WHERE reservation_id=?",
+            (late.reservation_digest,),
+        ).fetchone()["status"]
+        assert status == "crowned"
+
+
+def test_recommission_preserves_lost_potential_evidence(tmp_path):
+    with _store(tmp_path) as store:
+        winner = _qualified_settlement_candidate(store, marker="winner")
+        assert isinstance(winner, SettlementCandidate)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+
+        stale = _qualified_settlement_candidate(
+            store,
+            index=1,
+            marker="stale",
+            check_single_pass=False,
+            initialize_stack=False,
+        )
+        assert isinstance(stale, SettlementCandidate)
+        stale_lease = store.lease_settlement_cohort(current_block=12)
+        assert stale_lease is not None
+        stale_plan, stale_evidence = _settlement_plan(store, stale_lease)
+        assert stale_plan.transition is None
+        assert stale_plan.events[-1].reason == "lost_potential"
+        store.commit_settlement(
+            stale_lease, stale_plan, stale_evidence, current_block=12
+        )
+
+        assert store.get(stale.reservation_digest).status == "qualified"
+        assert store._db.execute(
+            "SELECT status FROM settlement_candidates WHERE reservation_id=?",
+            (stale.reservation_digest,),
+        ).fetchone()["status"] == "held"
+        assert store._db.execute(
+            "SELECT COUNT(*) AS n FROM settlement_qualifications "
+            "WHERE reservation_id=?",
+            (stale.reservation_digest,),
+        ).fetchone()["n"] == 1
+
+
+def test_interrupted_settlement_lease_requeues_retained_evidence_without_gpu(tmp_path):
+    with _store(tmp_path) as store:
+        candidate = _qualified_settlement_candidate(store)
+        first = store.lease_settlement_cohort(current_block=11, lease_blocks=10)
+        assert first is not None
+    with _store(tmp_path) as reopened:
+        second = reopened.lease_settlement_cohort(current_block=12, lease_blocks=10)
+        assert second is not None
+        assert second.candidates == (candidate,)
+        assert second.generation > first.generation
+        assert second.lease_id != first.lease_id
+
+
+def test_weight_projection_reopens_every_active_crown_and_holds_on_loss(tmp_path):
+    with _store(tmp_path) as store:
+        _qualified_settlement_candidate(store)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+        context = _context("validator", "miner")
+        assert _policy_metadata(store) is None
+        projection = store.build_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+        )
+        assert projection.crown_count == 1
+        assert projection.weights_ppm == (("miner", 1_000_000),)
+        assert _policy_metadata(store)["value"] == POLICY.digest
+        pending = WeightPublicationRecord(
+            projection.digest,
+            "pending",
+            submit_block=projection.effective_block,
+            retry_after_block=projection.effective_block + 20,
+            reason="sdk_result_unconfirmed",
+        )
+        journal = SQLiteWeightPublicationJournal(store, projection)
+        journal.compare_and_swap(None, pending)
+        standing = store.active_reward_claims()[0]
+        orphan = StandingRewardClaim(
+            _h("orphan-arena"),
+            standing.target_id,
+            standing.target_spec_digest,
+            standing.contribution_digest,
+            standing.hotkey,
+            standing.speedup_ppm,
+            standing.crowned_block,
+            standing.retained_evidence_digest,
+        )
+        store._db.execute(
+            "INSERT INTO standing_reward_claims(arena_id,target_id,claim_digest,"
+            "claim_json,status,event_id) VALUES(?,?,?,?, 'active',?)",
+            (
+                orphan.arena_digest,
+                orphan.target_id,
+                orphan.digest,
+                json.dumps(orphan.to_dict(), separators=(",", ":"), sort_keys=True),
+                _h("orphan-event"),
+            ),
+        )
+        with pytest.raises(IntakeError, match="absent evaluation arena"):
+            store.build_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+            )
+        store._db.execute(
+            "DELETE FROM standing_reward_claims WHERE arena_id=?",
+            (orphan.arena_digest,),
+        )
+        with pytest.raises(IntakeError, match="emissions policy"):
+            store.build_weight_projection(
+                policy=EmissionsPolicyManifest(101),
+                context=context,
+                netuid=SCOPE.netuid,
+            )
+
+        artifact = (
+            store.path.parent
+            / "evidence"
+            / evidence[0].primary_attempt_ref.domain
+            / evidence[0].primary_attempt_ref.sha256[:2]
+            / evidence[0].primary_attempt_ref.sha256
+        )
+        artifact.unlink()
+        with pytest.raises(IntakeError, match="cannot reopen|cannot read retained margin"):
+            store.build_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+            )
+        retained = SQLiteWeightPublicationJournal.reopen_from_head(store)
+        assert retained.projection == projection
+        assert retained.load() == pending
+
+
+def test_uncrowned_arena_is_staging_and_cannot_halt_a_crowned_arena(tmp_path):
+    catalog = default_target_catalog()
+    context = _context("validator", "miner")
+    staging = _staging_manifest("staging", catalog)
+
+    with _store(tmp_path) as store:
+        _qualified_settlement_candidate(store)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+        store.initialize_evaluation_stack(staging, tree_digest=_h("staging-tree"))
+
+        projection = store.build_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+        )
+        assert projection.weights_ppm == (("miner", 1_000_000),)
+        assert projection.crown_count == 1
+        assert len(projection.arena_state_digests) == 1
+        assert store.evaluation_stack(staging.arena_digest).generation == 0
+
+    with _store(tmp_path) as reopened:
+        # A restart must not reactivate a persisted generation-zero arena: it has
+        # no economic authority yet, so it is never projected.
+        projection = reopened.build_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+        )
+        assert projection.weights_ppm == (("miner", 1_000_000),)
+        assert len(projection.arena_state_digests) == 1
+
+
+def test_all_uncrowned_bootstrap_remains_an_explicit_fail_closed_policy(tmp_path):
+    catalog = default_target_catalog()
+    staging = _staging_manifest("bootstrap", catalog)
+    context = _context("validator")
+    with _store(tmp_path) as store:
+        store.initialize_evaluation_stack(staging, tree_digest=_h("bootstrap-tree"))
+        with pytest.raises(EconomicsError, match="typed arena authorities"):
+            store.build_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+            )
+        assert _policy_metadata(store) is None
+
+
+def test_burn_weight_projection_covers_only_the_all_uncrowned_bootstrap(tmp_path):
+    catalog = default_target_catalog()
+    context = _context("owner-burn", "validator")
+    staging = _staging_manifest("bootstrap", catalog)
+    with _store(tmp_path) as store:
+        store.initialize_evaluation_stack(staging, tree_digest=_h("bootstrap-tree"))
+        with pytest.raises(IntakeError, match="not registered"):
+            store.build_burn_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+                burn_hotkey="stranger",
+            )
+        assert _policy_metadata(store) is None
+        projection = store.build_burn_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+            burn_hotkey="owner-burn",
+        )
+        assert projection.weights_ppm == (("owner-burn", 1_000_000),)
+        assert projection.crown_count == 0
+        assert projection.stack_generation == 0
+        assert projection.evidence_digests == ()
+        assert projection.settlement_state_digest == store.settlement_state_digest()
+        again = store.build_burn_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+            burn_hotkey="owner-burn",
+        )
+        assert again.digest == projection.digest
+        journal = SQLiteWeightPublicationJournal(store, projection)
+        pending = WeightPublicationRecord(
+            projection.digest,
+            "pending",
+            submit_block=projection.effective_block,
+            retry_after_block=projection.effective_block + 20,
+            reason="sdk_result_unconfirmed",
+        )
+        journal.compare_and_swap(None, pending)
+
+    with _store(tmp_path) as reopened:
+        head = SQLiteWeightPublicationJournal.reopen_from_head(reopened)
+        assert head.projection.digest == projection.digest
+        assert head.projection.weights == {"owner-burn": 1.0}
+
+
+def test_burn_weight_projection_refuses_any_real_economic_authority(tmp_path):
+    with _store(tmp_path) as store:
+        lease_candidate = _qualified_settlement_candidate(store)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+        assert lease_candidate.arena_digest in {
+            row.arena_digest for row in store.evaluation_stacks()
+        }
+        context = _context("owner-burn", "validator", "miner")
+        with pytest.raises(IntakeError, match="burn weights refused"):
+            store.build_burn_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+                burn_hotkey="owner-burn",
+            )
+        assert _policy_metadata(store) is None
+
+
+def test_subnet_owner_burn_projection_binds_settlement_and_policy(tmp_path):
+    context = _context("owner-burn", "validator")
+    with _store(tmp_path) as store:
+        projection = store.build_subnet_owner_burn_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+            burn_hotkey="owner-burn",
+            owner_coldkey="owner-ck",
+            owner_hotkey="owner-burn",
+            candidate_uids=(0,),
+        )
+        assert projection.weights_ppm == (("owner-burn", 1_000_000),)
+        assert projection.crown_count == 0
+        assert projection.stack_generation == 0
+        assert projection.evidence_digests == ()
+        assert projection.settlement_state_digest == store.settlement_state_digest()
+        assert projection.policy_digest == POLICY.digest
+        again = store.build_subnet_owner_burn_weight_projection(
+            policy=POLICY,
+            context=context,
+            netuid=SCOPE.netuid,
+            burn_hotkey="owner-burn",
+            owner_coldkey="owner-ck",
+            owner_hotkey="owner-burn",
+            candidate_uids=(0,),
+        )
+        assert again.digest == projection.digest
+        bound = _policy_metadata(store)
+        assert bound is not None and bound[0] == POLICY.digest
+
+
+def test_subnet_owner_burn_projection_refuses_any_real_economic_authority(
+    tmp_path,
+):
+    with _store(tmp_path) as store:
+        lease_candidate = _qualified_settlement_candidate(store)
+        lease = store.lease_settlement_cohort(current_block=11)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        store.commit_settlement(lease, plan, evidence, current_block=11)
+        assert lease_candidate.arena_digest in {
+            row.arena_digest for row in store.evaluation_stacks()
+        }
+        context = _context("owner-burn", "validator", "miner")
+        with pytest.raises(IntakeError, match="subnet-owner burn weights refused"):
+            store.build_subnet_owner_burn_weight_projection(
+                policy=POLICY,
+                context=context,
+                netuid=SCOPE.netuid,
+                burn_hotkey="owner-burn",
+                owner_coldkey="owner-ck",
+                owner_hotkey="owner-burn",
+                candidate_uids=(0,),
+            )
+        assert _policy_metadata(store) is None
+
+
+def test_expired_settlement_lease_cannot_commit(tmp_path):
+    with _store(tmp_path) as store:
+        _qualified_settlement_candidate(store)
+        lease = store.lease_settlement_cohort(current_block=11, lease_blocks=2)
+        assert lease is not None
+        plan, evidence = _settlement_plan(store, lease)
+        with pytest.raises(IntakeError, match="deadline"):
+            store.commit_settlement(lease, plan, evidence, current_block=13)
+        assert store.evaluation_stack(lease.stack.arena_digest) == lease.stack
+
+
+def test_pass_without_exact_settlement_projection_is_rejected_atomically(tmp_path):
+    with _store(tmp_path) as store:
+        row = _reserve_one(store)
+        _publish(
+            store, row.reservation_id, _fingerprint("target.a", "slot.a"),
+            digest="d" * 64, root="/published/a",
+        )
+        _claim(store, row.reservation_id)
+        outcome = QualificationIntakeOutcome(
+            row.reservation_id,
+            "3" * 64,
+            "7" * 64,
+            QualificationDecision.PASS,
+            "qualified",
+            False,
+            attempt_artifact_sha256=ATTEMPT.sha256,
+            report_digest="4" * 64,
+        )
+        with pytest.raises(IntakeError, match="settlement projection"):
+            store.apply_qualification_batch(
+                QualificationIntakeBatch("7" * 64, (outcome,), ATTEMPT),
+                current_finalized_block=10,
+            )
+        assert store.get(row.reservation_id).status == "qualifying"
+        assert store.qualification_dispositions(row.reservation_id) == ()
+
+
+def test_sqlite_weight_journal_is_cas_bound_and_restart_reopenable(tmp_path):
+    projection = _journal_projection()
+    intent = WeightPublicationRecord(
+        projection.digest,
+        "intent",
+        submit_block=10,
+        retry_after_block=20,
+        reason="before_sdk_submission",
+    )
+    with _store(tmp_path) as store:
+        journal = SQLiteWeightPublicationJournal(store, projection)
+        assert journal.load() is None
+        journal.compare_and_swap(None, intent)
+        assert journal.load() == intent
+        with pytest.raises(IntakeError, match="compare-and-swap"):
+            journal.compare_and_swap(None, intent)
+
+    with _store(tmp_path) as reopened:
+        journal = SQLiteWeightPublicationJournal.reopen_from_head(reopened)
+        assert journal.projection == projection
+        assert journal.load() == intent
+        assert journal.retained_projection(projection.digest) == projection
+        pending = WeightPublicationRecord(
+            projection.digest,
+            "pending",
+            prior_record_digest=intent.digest,
+            submit_block=10,
+            retry_after_block=20,
+            reason="sdk_result_unconfirmed",
+        )
+        journal.compare_and_swap(intent.digest, pending)
+        assert journal.load() == pending
+        assert reopened._db.execute(
+            "SELECT COUNT(*) AS n FROM weight_publications"
+        ).fetchone()["n"] == 2
+
+
+def test_sqlite_weight_journal_reopen_rejects_corrupt_head_projection(tmp_path):
+    projection = _journal_projection()
+    pending = WeightPublicationRecord(
+        projection.digest,
+        "pending",
+        submit_block=10,
+        retry_after_block=20,
+        reason="sdk_result_unconfirmed",
+    )
+    with _store(tmp_path) as store:
+        journal = SQLiteWeightPublicationJournal(store, projection)
+        journal.compare_and_swap(None, pending)
+        store._db.execute(
+            "UPDATE weight_publications SET projection_json='{}' "
+            "WHERE record_digest=?",
+            (pending.digest,),
+        )
+        with pytest.raises(IntakeError, match="projection is corrupt"):
+            SQLiteWeightPublicationJournal.reopen_from_head(store)
+
+
+def test_a_held_bundle_only_reopens_when_an_operator_releases_it(tmp_path):
+    """A released qualification hold requeues with its claim stamp intact."""
+
+    with _store(tmp_path) as store:
+        row = _reserve_one(store)
+        _publish(
+            store, row.reservation_id, _fingerprint("target.a", "slot.a"),
+            digest="d" * 64, root="/published/a",
+        )
+        _claim(store, row.reservation_id)
+        store.mark_held(
+            row.reservation_id, "remote_qualification_hold:legacy_no_decision"
+        )
+
+        assert not hasattr(store, "auto_requeueable_holds")
+        assert not hasattr(store, "mark_hold_retry_exhausted")
+        assert store.get(row.reservation_id).status == "held"
+
+        released = store.release_hold(
+            row.reservation_id, reason="operator fixed the cause"
+        )
+        assert (
+            released.status, released.arena_service_digest
+        ) == ("published", _h("service"))

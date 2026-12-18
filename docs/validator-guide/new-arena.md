@@ -1,0 +1,301 @@
+# Commissioning a new arena
+
+An arena is one sealed model, worker image, workload and lane width, served by
+one or more commissioned pairs on a node; a pair is the operator's name for one
+worker and the one lane it owns. The repository carries the operator
+that commissions a pair as tracked templates under `scripts/arena/`, with every
+arena-specific value in one local `operator.json` beside the arena's inputs, and the
+tools that produce the arena's own inputs: the prompt pools and authority, the
+retained image proof and the warm runtime seed. Bringing up an arena is
+therefore: write its inputs, build and retain, render the operator, review the
+render against the previous arena's, launch, prove off-chain, and connect. Arenas
+render from the same templates; their rendered operators differ only where their
+`operator.json` files differ.
+
+## 1. Arena inputs
+
+`examples/arena_inputs/<arena>/` holds the development-check inputs and the
+operator parameters:
+
+| file | role |
+|---|---|
+| `Dockerfile` | the base engine image pinned by digest, with goldsplit installed beside it |
+| `engine-config.json` | the sealed flag set the stock arm boots with |
+| `development-requests.json` | the public requests for `goldsplit check` |
+| `README.md` | the model, draft and mount contract, and the measured boot bounds |
+| `operator.json` | the parameters in section 4; ignored by Git, so a new node's pin table is a local edit and a new render (its receipt records the operator), never a commit |
+
+Run `goldsplit check` on the published worker image first: it proves that the
+node seal binds this model under CUDA-graph capture and replay (see
+[Verification and diagnostics](running-evals.md)). It drives SGLang, so a vLLM
+arena (`GOLDSPLIT_ENGINE_BACKEND=vllm` in the sealed `engine_env`) proves the same
+through the off-chain twin of the identity bundle in section 6. Publish the worker image
+and export the runtime source with its metadata; the launcher checks both.
+
+## 2. Build and retain
+
+Four tools produce the inputs the commission binds. Each writes a receipt and
+refuses to overwrite an output.
+
+**Image proof.** On the validator VM, retain the published image by digest and
+write the durable image proof every later step checks:
+
+```bash
+python3 scripts/arena/retain_image.py --published docker.io/<org>/<repo>@sha256:<index> \
+  --repository <repo> --tag <revision prefix> --registry-root /path/to/registry \
+  --engine-image <base image>@sha256:<digest> --source-revision <commit> \
+  --out durable-images.json --manifest-out manifest.json --log retain.log
+```
+
+**Prompt pools and authority.** Inside the worker image, with the model mounted
+read-only and the previous arena's sealed authority as the reference:
+
+```bash
+python3 scripts/arena/build_prompt_pools.py --model /goldsplit/input/model \
+  --source-jsonl /pools/gsm8k_train.jsonl --input-tokens 8192 --pool-size 2400 --out /pools/pool_8192.json
+python3 scripts/arena/build_prompt_pools.py --model /goldsplit/input/model \
+  --source-jsonl /pools/gsm8k_train.jsonl --input-tokens 65536 --pool-size 120 --out /pools/pool_65536.json
+python3 scripts/arena/build_prompt_authority.py --arena-inputs /arena --pools /pools \
+  --reference /packet/prompt-authority.previous.json \
+  --model /goldsplit/input/model --model-receipt /receipts/model-provision-sha256-<digest>.json \
+  --out /packet/prompt-authority.current.json
+```
+
+The authority carries the reference's cell structure (two cells, seven
+batches, 480 prompts) and its selection policy digest. The engine config is laid
+out as the pod's commission rewrites it, so the digest the builder prints is the
+digest the pod seals.
+
+**Runtime seed.** Every qualification lease mounts an empty runtime cache and
+seeds it from a validator-provisioned tree, so a cold boot recompiles every
+runtime artifact and does not fit the per-engine boot bound (the arena README
+records the measured times). On the node, with the arena's lane free:
+
+```bash
+python3 scripts/arena/harvest_runtime_seed.py --arena-inputs examples/arena_inputs/<arena> \
+  --image-proof durable-images.json --model /path/to/model --gpus 0,1,2,3 \
+  --work /path/to/harvest --out /path/to/runtime-seed --verify
+```
+
+The tool boots the stock engine once in the exact image with the sealed flags
+and the production cache environment (`--memory` at least the node's
+`lifetime_memory_gib`, since a host KV tier is pinned inside it), under the interpreter a lease runs
+(`--python`, the deployment's `python_executable`: a kernel cache keyed by
+import path misses under any other), stops it, seals the cache's regular files
+as the seed with the receipt the commissioner recomputes, and with `--verify`
+boots once more from the seed and records both boot times. For a prefill/decode
+pair it boots each role in turn, in its one-engine form (the shared options under
+the role's own), into the same cache, since one seed serves every engine of a
+lease; `--gpus` names the widest role's GPUs, and a narrower role uses the first of them.
+A vLLM engine has no server form in a lease, so its boot builds the engine in
+process through the worker's own adapter and session environment, answers one
+request and exits; the time recorded is the engine's own ready time. Every
+commission takes a seed (`--runtime-seed` is required): the image-shipped
+SGLang cache it once fell back to warmed nothing a lease compiles.
+
+A vLLM engine also compiles CuTe DSL kernels that the DSL never writes to disk
+(Kimi K3.1's specialized decode: 12 of a 20-minute cold boot). The worker points
+`GOLDSPLIT_CUTE_SEED` at `xdg/goldsplit-cute` in the lease's runtime cache, and
+`goldsplit.bootstrap` then loads [`cute_seed`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/cute_seed.py)
+in every engine process: a miss compiles and stores the compiled module, a hit
+reloads it, and a corrupt entry raises. These entries ride in the seed's `xdg`
+family, so a lease reloads them from its own private copy. The kernels are
+specialized to the engine's KV pool, so harvest the seed with the exact engine
+config the lifetimes seal (running requests, memory fraction).
+
+**Deployment-owned packet.** The remaining packet files are sealed outside this
+repository and copied by digest, never fabricated: the fixed qualification
+capabilities (its replay load, per-load decode floors, scored windows and audit
+controls are rewritten to the arena's values), the finalize step, the closed
+adapter, the model provision receipt and the pod transport. One directory holds them:
+
+| path | content |
+|---|---|
+| `packet/qualification_capabilities.py` | the fixed capabilities of the commissioned worker |
+| `packet/finalize-authority.py` | the authority finalize step |
+| `packet/goldsplit_b300_qualification_adapter.py` | the closed adapter the pod transport invokes |
+| `packet/prompt-authority.current.json` | the authority built above |
+| `model-receipts/model-provision-sha256-*.json` | the one provision receipt of the commissioned checkpoint |
+| `pod-remote-worker-service.py` | the pod transport the registration binds |
+
+## 3. The operator parameters
+
+`operator.json` carries schema `goldsplit-arena-operator-v1` and these fields:
+
+| field | meaning |
+|---|---|
+| `arena_id` | the registered arena identity, as sealed in the deployment profile and the manifest |
+| `slug` | the short name in unit names, credential ids, digest domains and rendered file names |
+| `model_profile_key` | the model profile key the deployment profile seals |
+| `target` | optional: `engine_weights` lets entries carry [weights of their own](../reference/target-catalog.md#registered-targets); the prompt authority registers it in place of the default `engine`, so build the authority after setting it |
+| `tensor_parallel_size` | the lane width; one engine at a time owns every GPU of the lane |
+| `replay_load` | the sealed replay session concurrency: one count, or an ascending list (low, mid, high) a PD pair replays in every lifetime, highest first, and scores as a geometric mean |
+| `decode_floors` | required with several loads, else optional: each load's per-user decode floor in tokens/s, keyed by the load as a string, as canonical decimals; written into the packet's goodput policy |
+| `load_margin` | optional, with `decode_floors`: a canonical decimal in (0, 1); a load whose throughput-ratio upper bound is below 1 minus it fails the candidate; written into the packet's goodput policy |
+| `pause_order` | optional, `true`: the replay keeps every session open and gives a freed slot to the turn whose recorded pause ends first ([finite agent replay](qualification.md)); the pressure it puts on the cache grows with the sealed pool over the highest `replay_load` |
+| `bar_futility` | optional, with `decode_floors`: `true` measures the packet's `futility_margin` from the request's payment bar, so a first candidate lifetime reading more than the margin below the bar fails without the second; written into the packet's goodput policy |
+| `steady_span` | optional, with `decode_floors`: a canonical decimal in (0, 1); each load is scored in seconds per warm turn until its active sessions fall below this share of the load, so the drain tail of the longest sessions does not set the window; written into the packet's goodput policy. A stock reference imports into a recommissioned pair across a change of this key, `cold_span` or `decode_floors` |
+| `cold_span` | optional, with `steady_span`: `true` starts each load's scored span when the host releases the cold round, and counts the cold round's turns, instead of starting at the first warm credit, which a candidate sets by when it finishes an opening; written into the packet's goodput policy |
+| `quality_every_load` | optional, `true`: the quality controls draw from every load's first timed window, not only the highest load's. A lower load replays the highest load's first sessions, so without it those turns are never quality-graded; written into the packet's replay settings and part of the workload identity |
+| `load_sessions` | optional, token slices only: each load's resident session count, at least the load. Each load replays its own sessions, consecutive in the sealed order from the highest load down, so the slice holds at least their sum and no conversation opens at two loads; part of the workload identity |
+| `flush_each_load`, `feedback_turns` | optional, `true`: flush device and host caches before every load; feed each turn's generated tokens into the next turn's prompt (token slices only). Both are part of the workload identity |
+| `pause_load` | optional, `true`, with `pause_order` on a token slice whose windows each open more sessions than their load: the requests in flight rise and fall with the trace's recorded pauses around each load instead of holding it, so prefill queues where the trace's turns bunch; part of the workload identity. The render refuses it without `pause_order` or with a `load_sessions` entry not above its load |
+| `service_contract`, `api_prices`, `decode_p10_floors`, `itl_bound_s`, `temperature` | optional, speed policies 24 and 25: the per-turn promise (decode tok/s, TTFT seconds, attainment), the list prices the span is valued at, each load's per-user decode p10 floor, the p99 stall bound in seconds, and the replay's sampling temperature; see [Scoring](scoring.md) |
+| `speed_policy_version` | optional: 24 or 25, written into the packet's speed policy; 24 times one engine that owns the lane and 25 times a prefill/decode pair, both with API list-value scoring and TTFT, tail-decode and stall gates |
+| `replay_windows` | optional: the scored windows per load, replacing the packet's |
+| `replay_warm_windows` | optional: the untimed windows before the scored ones, 0 to 2, replacing the packet's; time one stock lifetime on the node before sealing, since each window lasts as long as the slice's longest session at the model's per-user speed |
+| `replay_max_work_seconds` | optional: the bound on one boot's whole replay, every load's windows together, in seconds (at most 7,200), replacing the packet's; size it above the slowest stock replay measured on the node |
+| `tokens_per_prompt` | the largest recorded output budget of one turn in the sessions the replay serves; the commission refuses any other value |
+| `quality` | optional teacher policy with a selected turn count, severity threshold, paired metric limits and stock drift limits; the operator render requires the measured control receipt. A metric's `added_delta` adds the [tighter limit](fidelity.md#quality-decisions) for entries that keep the current best's weights |
+| `tokenizer_asset` | the tokenizer directory name inside the replay inputs archive |
+| `model_in_ram` | whether the checkpoint is served from a RAM mount or from its storage path |
+| `owner` | the dispatcher owner name of the commissioned pair |
+| `audit_control_delta_digests` | the registered controls' selected delta digests, sorted; a wrong control for this model's node address, so its audit runs after its speed failure |
+| `audit_row_floor_ppm` | optional: the node audit's per-row floor in ppm, absent at the 20000 (2%) default and at most 400000; set from `goldsplit check --audit-row-floor-ppm` runs in which an honest lossy control passes and the wrong control fails |
+| `audit_sample_rate_ppm` | optional: the share of node calls in ppm that the eager audit replays against stock and grades, absent when it grades every call; each graded call replays stock twice and restores the state rows the call writes, so lower it only when the longest audit batch would not finish inside the 30-minute batch bound. Size it from the slot the audit plan calls least: at 25% a slot called 24 times fell under an `audit_minimum_calls` of 4 in 9% of audits and its bundle was held after passing speed (Inkling 2 Mini, 2026-11-30), so that arena grades every call |
+| `node.name` | the host class whose measured scheduler positions follow |
+| `node.architecture` | the GPU's sm target the deployment profile seals: `sm103` on B300, `sm90` on H200 |
+| `node.topology_class` | the GPU interconnect class the deployment profile seals: `nvlink-sxm6` on B300, `nvlink-sxm5` on H200 |
+| `node.scheduler_starts` | one measured-fast vCPU start per GPU of the host, in GPU order |
+| `node.helper_starts` | the measured-fast helper vCPU per GPU, in GPU order, on a different physical core from its scheduler |
+| `node.client_cpus` | the validator client core set per lane, keyed by the lane's device list |
+| `node.engine_cpus` | optional: per engine (each prefill server and the decode engine of a pair), keyed by its first GPU, the data-parallel controller's vCPU and the frontend's vCPU; an engine with DP 1 runs no controller |
+| `node.lifetime_memory_gib` | optional: the host memory cap of one engine lifetime's container in GiB (default 1024), sealed into the runtime resource policy; a host KV tier (`hicache_size`, or vLLM's `cpu_bytes_to_use_per_rank`, per rank) is pinned inside it |
+| `node.init_timeout_seconds`, `node.batch_timeout_seconds` | optional: one engine boot's bound and one request's bound in seconds (default 1,800 each), sealed into the runtime resource policy; the request bound also covers the pristine teacher's single request over every graded turn. Size them from the measured cold-disk boot and teacher request |
+
+The node section is a measured fact of the host, not a tuning knob: scheduler
+pins, engine roles and the client set bind the sealed runtime digest. The
+commission times the table rather than trusting `lscpu` or sysfs, which a guest
+can misreport: Verda's 8x B300 VM listed 240 one-thread sockets while vCPU k and
+k+120 shared a core, and 16 of its 120 cores ran at twice the speed of the rest.
+`goldsplit.eval.oci_cpuset.verify_cpu_plan` times every vCPU alone and every
+relevant pair together. It refuses a scheduler, engine-role or client vCPU
+slower than 0.75x the fastest, a scheduler or engine-role vCPU that shares a
+core with any other named vCPU, and a pool vCPU that shares a core with the
+client. A control's digest is
+what intake computes for it: with the control bundle on disk,
+`inspect_contribution(root, catalog=default_target_catalog()).selected_delta_digest`
+from `goldsplit.engine_tree` and `goldsplit.target_catalog`; the render writes the
+list into the sealed policy of the packet's fixed capabilities, replacing the
+previous arena's controls as it replaces the replay load.
+
+For an arena declaring `quality`, build its control receipt from keyed token logprobs.
+The baseline, independent stock, faithful optimization and damaged control must
+cover the same prompts and token budgets. Fit and validation panels have disjoint
+prompt IDs. The supplied speed witness contributes only its stored stock boots.
+The command exits if either panel fails to distinguish the controls, or if a
+control names a prompt the operator's replay cannot draw from `--manifest`: a
+prompt ID is a digest over the slice, so membership proves which workload the
+controls were measured on. The receipt records that slice's digest.
+
+```bash
+PYTHONPATH=. python scripts/arena/seal_quality_controls.py \
+  --operator examples/arena_inputs/<arena>/operator.json --baseline stock.json \
+  --stock stock-repeat.json --positive faithful.json --negative damaged.json \
+  --manifest /path/to/workload/manifest.json \
+  --speed-witness qualification-attempt.json --out quality-controls.json
+```
+
+Pass `--quality-controls quality-controls.json` to `scripts/arena/render_operator.py`.
+The render refuses a receipt whose slice digest differs from the `--slice-manifest`
+it seals, and the commission refuses a packet whose slice differs from the files on
+disk, so the limits cannot reach a workload they were not measured on. Run the
+commission's off-chain twin before connecting it.
+
+## 4. Render and review
+
+```bash
+python scripts/arena/render_operator.py --arena inkling2mini \
+  --retained-inputs /path/to/retained --slice-manifest /path/to/workload/manifest.json \
+  --out /path/to/operator-inkling2mini
+```
+
+`--slice-manifest` is the manifest the replay inputs archive carries: its
+`sha256_of_named_files` replaces the packet's `slice_digest`, and the
+commission's tokenizer preflight recomputes it from the unpacked slice, so the
+workload is one argument and never a hand edit of the packet.
+
+The output is the task-directory layout the validator VM launches from:
+`operator/` and `cpu-operator-<slug>.tar` (the scripts the pod and the VM run,
+with the off-chain twin; `bootstrap_worker.py` is copied from `scripts/`),
+`inputs/` and `retained-bootstrap-inputs-<slug>.tar` (the commission inputs
+extracted into the pod's shared root), the rendered `launch_stage.py`, a copy
+of `launch_node.py` and `render-receipt.json`, which digests every template,
+retained input and output and records the source commit. Every rendered file
+is parsed in the language it runs as before it is written, and a placeholder
+left unfilled is an error.
+
+Review a new arena's render against the previous arena's with `diff -r` over
+the two output directories: the only differences are the parameters. The same
+command over the retained operator of a commissioned pair proves that a later
+render still produces the bytes that commissioned it.
+
+## 5. Launch
+
+On the validator VM, from a task directory that holds the retained artifacts,
+with the replay inputs archive (`replay-inputs-<slug>.tar`: the sealed workload
+slice and the tokenizer) placed beside the rendered `launch_stage.py`. The
+archive unpacks into the pod's `assets/` directory and must hold
+`workload/manifest.json` with the slice directory it names beside it, plus
+`tokenizer-<asset>/`; the commission's replay-tokenizer preflight loads that
+manifest and checks its digest against the packet's `slice_digest`. The
+`--known-hosts` file holds exactly one line, the pod's active ed25519 key:
+
+```bash
+ssh-keyscan -p <port> -t ed25519 <pod> > known_hosts
+```
+
+```bash
+python3 -B scripts/arena/launch_node.py --operator /path/to/operator-inkling2mini \
+  --task-dir /path/to/task --base /path/to/base --image-proof durable-images.json \
+  --source runtime-source.tar --source-metadata runtime-source.json \
+  --source-revision <commit> --image-digest <sha256 hex> -- \
+  --host <pod> --user root --known-hosts known_hosts --shared /data/<arena> \
+  --tag <node tag> --lane 0,1,2,3 \
+  --model-input model-input.json --model-token /path/to/token \
+  --runtime-seed /path/to/runtime-seed
+```
+
+The launcher independently checks the retained image, exported controller source
+and render receipt, then runs the stage detached with its output in the task directory.
+The stage ships the archives to the pod, bootstraps the worker (environments,
+model receipt re-hash, image pull by digest), binds the recipe to the pod's
+paths, and runs the commission steps: READY receipt, deployment profile,
+declaration, base authority, materialization, registration, calibration seal,
+finalize, final materialization and registration, pod install and the CPU
+handoff archive, followed by the runtime-UID filesystem preflight. READY is an
+environment commission: no engine boots, and the first engine boot is the first
+qualification. The stage ends with `COMMISSIONING_ONLY`.
+
+## 6. Prove, then connect
+
+Before the pair joins an intake, run the off-chain twin on the pod. It is
+rendered into the pod's operator directory as `twin_<slug>.sh` and runs the
+production pod service the way the pair units run it, on the lane's client
+cores, plus the production request driver over a scratch intake:
+
+```bash
+sh /path/to/workers/<tag>/recovery-operator/twin_<slug>.sh /data/<arena> <tag> serve
+sh /path/to/workers/<tag>/recovery-operator/twin_<slug>.sh /data/<arena> <tag> submit /path/to/control identity-aa-1
+sh /path/to/workers/<tag>/recovery-operator/twin_<slug>.sh /data/<arena> <tag> status
+```
+
+For a pair commissioned inside another pair's root, set `ROOT=<root tag>` and
+use the root's copy of the script. A lane measures its stock
+reference on its first twin request, which ends `NO_DECISION`; measure every
+lane's reference this way before the pair connects, because a first claim that
+measures it parks that miner's row.
+
+The identity bundle reads about 1.00 and fails the speed floor, and the
+registered broken and faithful controls grade as documented in
+[Arena service](arena-service.md#deployment-composition). Connecting the
+handoff is a separate, deliberate step; nothing in the launch does it.
+`connect_worker.py` without `--start` fetches the handoff and prepares the
+pair's stage on the validator VM together with the arena's plane: its own
+intake unit and intake database, created by the arena's first pair and
+found by later ones. Nothing is installed or started until `--start` is passed
+explicitly once the commission completes.
+The start step installs and starts the intake unit first, waits up to 120 seconds
+for its first finalized cursor, and checks queued identities before starting
+the worker. A missing cursor stops the start with the intake log as the recovery
+point; an existing plane keeps its database and cursor.

@@ -1,0 +1,639 @@
+"""Sealed config and builder for the CPU side of remote qualification dispatch.
+
+The intake-only validator remains the sole chain reader and durable cursor
+advancer.  The dispatcher built here reopens that cursor read-only for every
+coordinator operation and binds the authenticated spool transport, coordinator,
+and credential that ``goldsplit.chain.recoverable_qualification_dispatcher``
+drives.  Its only production consumer is
+``goldsplit.chain.standing_cpu_supervisor``, which owns the process loop.
+
+There is deliberately no provider import, command, argv, shell, environment,
+or candidate-selected execution surface.  ``ArenaService`` still requires a
+provider object, so the CPU installs a digest-exact remote-only proxy whose
+execution method always fails closed if local code reaches it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, NoReturn
+from urllib.parse import quote
+
+from goldsplit.arena_service import (
+    ArenaCapacityPolicy,
+    ArenaRuntimeIdentity,
+    ArenaService,
+    ArenaServiceManifest,
+    Workload,
+    WorkloadCell,
+)
+from goldsplit.chain.evaluation_coordinator import (
+    EvaluationCoordinator,
+    WorkerReadiness,
+)
+from goldsplit.chain.intake import (
+    FinalizedIntakeStore,
+    IntakeError,
+    IntakePolicy,
+    IntakeScope,
+    is_lock_collision,
+)
+from goldsplit.chain.publication import reopen_worker_bundle
+from goldsplit.chain.remote_evaluation_dispatcher import (
+    RemoteEvaluationDispatcherError,
+    RemoteEvaluationRequest,
+)
+from goldsplit.chain.remote_worker_registration import verify_registration
+from goldsplit.chain.remote_worker_spool import (
+    MAX_JOB_SECONDS,
+    load_json,
+)
+from goldsplit.chain.ssh_worker_transport import (
+    DurableSpoolAuthenticatedWorkerTransport,
+)
+from goldsplit.stack_identity import canonical_digest, require_sha256_hex
+from functools import partial
+from goldsplit.chain import sealed_config
+
+CONFIG_SCHEMA = "goldsplit-mainnet-screen-dispatcher-config-v1"
+CONFIG_DOMAIN = "goldsplit.chain.mainnet-screen-dispatcher-config.v1"
+_BLOCK_HASH = re.compile(r"0x[0-9a-f]{64}\Z")
+_OWNER_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+_CONFIG_FIELDS = frozenset(
+    {
+        "arena_service_manifest",
+        "credential_digest",
+        "credential_path",
+        "heartbeat_interval_ms",
+        "heartbeat_join_timeout_ms",
+        "intake_db",
+        "intake_policy",
+        "intake_scope",
+        "lease_blocks",
+        "lock_attempts",
+        "lock_retry_delay_ms",
+        "owner",
+        "registration_digest",
+        "registration_path",
+        "response_timeout_seconds",
+        "schema",
+        "spool_root",
+        "transport_identity_digest",
+        "transport_poll_seconds",
+        "worker_readiness",
+    }
+)
+_RUNTIME_FIELDS = frozenset(ArenaRuntimeIdentity.__dataclass_fields__)
+_CAPACITY_FIELDS = frozenset(ArenaCapacityPolicy.__dataclass_fields__)
+_POLICY_FIELDS = frozenset(IntakePolicy.__dataclass_fields__)
+_SCOPE_FIELDS = frozenset(IntakeScope.__dataclass_fields__)
+_READINESS_FIELDS = frozenset(WorkerReadiness.__dataclass_fields__)
+_MANIFEST_FIELDS = frozenset(ArenaServiceManifest.__dataclass_fields__)
+_WORKLOAD_FIELDS = frozenset(
+    {"cells", "prompt_corpus_digest", "prompt_seed_scheme"}
+)
+_CELL_FIELDS = frozenset(WorkloadCell.__dataclass_fields__)
+
+
+class MainnetScreenDispatcherError(RuntimeError):
+    """The standing dispatcher cannot preserve its closed authority."""
+
+
+def _closed(value: object, fields: frozenset[str], label: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != fields:
+        raise MainnetScreenDispatcherError(f"{label} fields are not closed")
+    return value
+
+
+_absolute_path = partial(sealed_config.absolute_path, error=MainnetScreenDispatcherError)
+_authority_file = partial(sealed_config.authority_file, error=MainnetScreenDispatcherError)
+_private_directory = partial(sealed_config.private_directory, error=MainnetScreenDispatcherError)
+_positive_int = partial(sealed_config.positive_int, error=MainnetScreenDispatcherError)
+
+
+def _digest(value: object, label: str) -> str:
+    try:
+        return require_sha256_hex(value, field=label)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise MainnetScreenDispatcherError(str(exc)) from None
+
+
+def _manifest_from_dict(value: object) -> ArenaServiceManifest:
+    row = _closed(value, _MANIFEST_FIELDS, "arena service manifest")
+    runtime = ArenaRuntimeIdentity(
+        **_closed(row["runtime"], _RUNTIME_FIELDS, "arena runtime")
+    )
+
+    workload_row = _closed(row["workload"], _WORKLOAD_FIELDS, "arena workload")
+    cells_raw = workload_row["cells"]
+    if type(cells_raw) is not list:
+        raise MainnetScreenDispatcherError("arena workload cells are not a list")
+    workload = Workload(
+        workload_row["prompt_corpus_digest"],
+        workload_row["prompt_seed_scheme"],
+        tuple(
+            WorkloadCell(**_closed(cell, _CELL_FIELDS, f"arena workload cell {index}"))
+            for index, cell in enumerate(cells_raw)
+        ),
+    )
+
+    capacity = ArenaCapacityPolicy(
+        **_closed(row["capacity"], _CAPACITY_FIELDS, "arena capacity")
+    )
+    closed_targets_raw = row["closed_targets"]
+    if type(closed_targets_raw) is not list:
+        raise MainnetScreenDispatcherError("arena closed targets are not a list")
+    manifest = ArenaServiceManifest(
+        runtime=runtime,
+        workload=workload,
+        capacity=capacity,
+        qualification_policy_digest=row["qualification_policy_digest"],
+        provider_digest=row["provider_digest"],
+        closed_targets=tuple(closed_targets_raw),
+        schema_version=row["schema_version"],
+    )
+    if manifest.to_dict() != row:
+        raise MainnetScreenDispatcherError(
+            "arena service manifest did not reopen byte-semantically"
+        )
+    return manifest
+
+
+class RemoteOnlyArenaProvider:
+    """Digest-exact ArenaService proxy with no local execution authority."""
+
+    def __init__(self, provider_digest: str):
+        self.provider_digest = _digest(provider_digest, "provider_digest")
+
+    def build_qualification(self, _request, state=None) -> NoReturn:
+        del state
+        raise MainnetScreenDispatcherError(
+            "local arena provider execution is disabled; only authenticated "
+            "remote qualification is allowed"
+        )
+
+
+@dataclass(frozen=True)
+class DispatcherConfig:
+    raw: dict[str, Any]
+    intake_db: Path
+    spool_root: Path
+    registration_path: Path
+    credential_path: Path
+    scope: IntakeScope
+    policy: IntakePolicy
+    manifest: ArenaServiceManifest
+    readiness: WorkerReadiness
+    owner: str
+    lease_blocks: int
+    heartbeat_interval_s: float
+    heartbeat_join_timeout_s: float
+    lock_attempts: int
+    lock_retry_delay_s: float
+    response_timeout_seconds: int
+    transport_poll_seconds: int
+    registration_digest: str
+    transport_identity_digest: str
+    credential_digest: str
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest(CONFIG_DOMAIN, self.raw)
+
+
+def load_config(path: str | os.PathLike[str]) -> DispatcherConfig:
+    """Strictly reopen one immutable deployment authority file."""
+
+    config_path = _absolute_path(os.fspath(path), "config path")
+    _authority_file(config_path, "config")
+    try:
+        raw = load_json(config_path)
+    except Exception as exc:
+        raise MainnetScreenDispatcherError(f"config cannot reopen: {exc}") from None
+    row = _closed(raw, _CONFIG_FIELDS, "dispatcher config")
+    if row["schema"] != CONFIG_SCHEMA:
+        raise MainnetScreenDispatcherError("dispatcher config schema is unsupported")
+
+    intake_db = _absolute_path(row["intake_db"], "intake_db")
+    spool_root = _absolute_path(row["spool_root"], "spool_root")
+    registration_path = _absolute_path(
+        row["registration_path"], "registration_path"
+    )
+    credential_path = _absolute_path(row["credential_path"], "credential_path")
+    _authority_file(registration_path, "registration")
+    _authority_file(credential_path, "credential", secret=True)
+    _private_directory(spool_root, "spool_root")
+
+    scope_raw = _closed(row["intake_scope"], _SCOPE_FIELDS, "intake scope")
+    scope = IntakeScope(**scope_raw)
+    if scope.to_dict() != scope_raw:
+        raise MainnetScreenDispatcherError("intake scope did not reopen exactly")
+    policy_raw = _closed(row["intake_policy"], _POLICY_FIELDS, "intake policy")
+    policy = IntakePolicy(**policy_raw)
+    if {name: getattr(policy, name) for name in policy.__dataclass_fields__} != policy_raw:
+        raise MainnetScreenDispatcherError("intake policy did not reopen exactly")
+
+    manifest = _manifest_from_dict(row["arena_service_manifest"])
+    readiness_raw = _closed(
+        row["worker_readiness"], _READINESS_FIELDS, "worker readiness"
+    )
+    readiness = WorkerReadiness(**readiness_raw)
+    if readiness.to_dict() != readiness_raw:
+        raise MainnetScreenDispatcherError("worker readiness did not reopen exactly")
+
+    owner = row["owner"]
+    if (
+        not isinstance(owner, str)
+        or not owner
+        or len(owner) > 256
+        or owner.strip() != owner
+        or _OWNER_CONTROL.search(owner) is not None
+    ):
+        raise MainnetScreenDispatcherError("evaluation owner is malformed")
+
+    lease_blocks = _positive_int(row["lease_blocks"], "lease_blocks")
+    if lease_blocks > policy.expiry_blocks:
+        raise MainnetScreenDispatcherError("lease exceeds the intake expiry policy")
+    heartbeat_interval_ms = _positive_int(
+        row["heartbeat_interval_ms"], "heartbeat_interval_ms", maximum=3_600_000
+    )
+    heartbeat_join_timeout_ms = _positive_int(
+        row["heartbeat_join_timeout_ms"],
+        "heartbeat_join_timeout_ms",
+        maximum=3_600_000,
+    )
+    lock_attempts = _positive_int(row["lock_attempts"], "lock_attempts", maximum=1000)
+    lock_retry_delay_ms = _positive_int(
+        row["lock_retry_delay_ms"], "lock_retry_delay_ms", maximum=60_000
+    )
+    response_timeout_seconds = _positive_int(
+        row["response_timeout_seconds"],
+        "response_timeout_seconds",
+        maximum=MAX_JOB_SECONDS,
+    )
+    transport_poll_seconds = _positive_int(
+        row["transport_poll_seconds"], "transport_poll_seconds", maximum=30
+    )
+
+    return DispatcherConfig(
+        raw=dict(row),
+        intake_db=intake_db,
+        spool_root=spool_root,
+        registration_path=registration_path,
+        credential_path=credential_path,
+        scope=scope,
+        policy=policy,
+        manifest=manifest,
+        readiness=readiness,
+        owner=owner,
+        lease_blocks=lease_blocks,
+        heartbeat_interval_s=heartbeat_interval_ms / 1000.0,
+        heartbeat_join_timeout_s=heartbeat_join_timeout_ms / 1000.0,
+        lock_attempts=lock_attempts,
+        lock_retry_delay_s=lock_retry_delay_ms / 1000.0,
+        response_timeout_seconds=response_timeout_seconds,
+        transport_poll_seconds=transport_poll_seconds,
+        registration_digest=_digest(
+            row["registration_digest"], "registration_digest"
+        ),
+        transport_identity_digest=_digest(
+            row["transport_identity_digest"], "transport_identity_digest"
+        ),
+        credential_digest=_digest(row["credential_digest"], "credential_digest"),
+    )
+
+
+class LiveFinalizedCursor:
+    """Read the intake-only daemon's durable cursor without taking its flock."""
+
+    def __init__(self, intake_db: Path, scope: IntakeScope):
+        self.intake_db = intake_db
+        self.scope = scope
+        self._last: tuple[int, str] | None = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _metadata_value(value: object, label: str) -> object:
+        if not isinstance(value, str):
+            raise MainnetScreenDispatcherError(f"durable {label} is not JSON text")
+
+        def reject_constant(raw: str) -> NoReturn:
+            raise MainnetScreenDispatcherError(
+                f"durable {label} contains non-integer number {raw}"
+            )
+
+        def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, child in pairs:
+                if key in result:
+                    raise MainnetScreenDispatcherError(
+                        f"durable {label} contains duplicate key {key}"
+                    )
+                result[key] = child
+            return result
+
+        try:
+            return json.loads(
+                value,
+                object_pairs_hook=reject_duplicates,
+                parse_float=reject_constant,
+                parse_constant=reject_constant,
+            )
+        except MainnetScreenDispatcherError:
+            raise
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise MainnetScreenDispatcherError(
+                f"durable {label} is malformed: {exc}"
+            ) from None
+
+    def _read(self) -> tuple[int, str]:
+        _authority_file(self.intake_db, "intake database", secret=True)
+        uri = f"file:{quote(str(self.intake_db), safe='/')}?mode=ro"
+        try:
+            database = sqlite3.connect(
+                uri,
+                uri=True,
+                isolation_level=None,
+                timeout=5.0,
+            )
+            database.execute("PRAGMA query_only=ON")
+            database.execute("PRAGMA busy_timeout=5000")
+            database.execute("BEGIN")
+            rows = dict(
+                database.execute(
+                    "SELECT key,value FROM metadata WHERE key IN "
+                    "('finalized_cursor','intake_scope')"
+                ).fetchall()
+            )
+            database.execute("COMMIT")
+        except sqlite3.Error as exc:
+            raise MainnetScreenDispatcherError(
+                f"live finalized cursor cannot reopen read-only: {exc}"
+            ) from None
+        finally:
+            if "database" in locals():
+                database.close()
+        if set(rows) != {"finalized_cursor", "intake_scope"}:
+            raise MainnetScreenDispatcherError(
+                "live finalized cursor or intake scope is missing"
+            )
+        scope = self._metadata_value(rows["intake_scope"], "intake scope")
+        if scope != self.scope.to_dict():
+            raise MainnetScreenDispatcherError(
+                "live intake database differs from the configured chain scope"
+            )
+        cursor = self._metadata_value(rows["finalized_cursor"], "finalized cursor")
+        if (
+            type(cursor) is not list
+            or len(cursor) != 2
+            or type(cursor[0]) is not int
+            or cursor[0] < 0
+            or not isinstance(cursor[1], str)
+            or _BLOCK_HASH.fullmatch(cursor[1]) is None
+        ):
+            raise MainnetScreenDispatcherError("live finalized cursor is malformed")
+        return cursor[0], cursor[1]
+
+    def __call__(self) -> tuple[int, str]:
+        with self._lock:
+            current = self._read()
+            previous = self._last
+            if previous is not None and (
+                current[0] < previous[0]
+                or (current[0] == previous[0] and current[1] != previous[1])
+            ):
+                raise MainnetScreenDispatcherError(
+                    "live finalized cursor regressed or changed hash"
+                )
+            self._last = current
+            return current
+
+
+def _registration(config: DispatcherConfig) -> dict[str, Any]:
+    try:
+        registration = verify_registration(load_json(config.registration_path))
+    except Exception as exc:
+        raise MainnetScreenDispatcherError(
+            f"worker registration cannot reopen: {exc}"
+        ) from None
+    expected = {
+        "credential_digest": config.credential_digest,
+        "registration_digest": config.registration_digest,
+        "transport_identity_digest": config.transport_identity_digest,
+        "worker_readiness_digest": config.readiness.digest,
+    }
+    for field, value in expected.items():
+        if registration[field] != value:
+            raise MainnetScreenDispatcherError(
+                f"worker registration {field} differs from dispatcher config"
+            )
+    if (
+        registration["worker_readiness"] != config.readiness.to_dict()
+        or registration["service_identity"] != config.manifest.service_id
+        or registration["credential_path"] != str(config.credential_path)
+    ):
+        raise MainnetScreenDispatcherError(
+            "worker registration differs from configured readiness/service/credential"
+        )
+    return registration
+
+
+def make_qualification_publication_resolver(
+    *,
+    intake_db: Path,
+    policy: IntakePolicy,
+    scope: IntakeScope,
+    store_factory: Callable[..., Any],
+    lock_attempts: int,
+    lock_retry_delay_s: float,
+) -> Callable[[object], tuple[Any, ...]]:
+    """Reopen intake-backed publications for one sealed qualification request.
+
+    Mirrors recoverable qualification claim reopen: briefly open the same store
+    factory/policy/scope, reopen each candidate publication from the durable
+    intake row, and require an exact match against the authenticated wire
+    publication. Never invents a publication.
+    """
+
+    if not callable(store_factory):
+        raise MainnetScreenDispatcherError("store_factory is not callable")
+
+    def open_store() -> Any:
+        # Another pair, arena, settlement or intake pass may hold the shared store's flock. A bare
+        # open failed a concurrent pair closed (CI, 2026-11-05); wait within the coordinator's bound.
+        for attempt in range(lock_attempts):
+            try:
+                return store_factory(intake_db, policy, scope=scope)
+            except IntakeError as exc:
+                if not is_lock_collision(exc) or attempt + 1 == lock_attempts:
+                    raise
+            time.sleep(lock_retry_delay_s)
+        raise MainnetScreenDispatcherError("lock_attempts is not positive")
+
+    def resolve(request: object) -> tuple[Any, ...]:
+        if type(request) is not RemoteEvaluationRequest or request.stage != "qualification":
+            raise RemoteEvaluationDispatcherError(
+                "qualification publication resolver requires an exact qualification request"
+            )
+        candidates = request.body.get("candidates")
+        if type(candidates) is not list or not candidates:
+            raise RemoteEvaluationDispatcherError(
+                "qualification publication resolver candidates are malformed"
+            )
+        snapshots: list[tuple[object, str, str, dict[str, object]]] = []
+        store = open_store()
+        try:
+            for candidate in candidates:
+                if type(candidate) is not dict:
+                    raise RemoteEvaluationDispatcherError(
+                        "qualification publication resolver candidate is malformed"
+                    )
+                reservation_value = candidate.get("reservation")
+                wire_publication = candidate.get("publication")
+                if (
+                    type(reservation_value) is not dict
+                    or "reservation_digest" not in reservation_value
+                    or type(wire_publication) is not dict
+                ):
+                    raise RemoteEvaluationDispatcherError(
+                        "qualification publication resolver candidate authority is malformed"
+                    )
+                try:
+                    reservation_digest = require_sha256_hex(
+                        reservation_value["reservation_digest"],
+                        field="reservation_digest",
+                    )
+                    row = store.get(reservation_digest)
+                    snapshots.append(
+                        (
+                            row.publication_root,
+                            row.arrival.content_hash,
+                            row.publication_digest,
+                            wire_publication,
+                        )
+                    )
+                except RemoteEvaluationDispatcherError:
+                    raise
+                except Exception as exc:
+                    raise RemoteEvaluationDispatcherError(
+                        "qualification publication authority could not be read from intake"
+                    ) from exc
+        finally:
+            store.close()
+
+        publications = []
+        for root, content_hash, publication_digest, wire_publication in snapshots:
+            try:
+                publication = reopen_worker_bundle(
+                    root,
+                    content_hash,
+                    expected_receipt_digest=publication_digest,
+                )
+            except Exception as exc:
+                raise RemoteEvaluationDispatcherError(
+                    "qualification publication could not be reopened from intake"
+                ) from exc
+            if publication.to_dict() != wire_publication:
+                raise RemoteEvaluationDispatcherError(
+                    "resolved qualification publication differs from authenticated work"
+                )
+            publications.append(publication)
+        return tuple(publications)
+
+    return resolve
+
+
+def build_coordinator_and_transport(
+    config: DispatcherConfig,
+    *,
+    store_factory: Callable[..., Any] | None = None,
+) -> tuple[EvaluationCoordinator, DurableSpoolAuthenticatedWorkerTransport]:
+    """Construct the exact CPU coordinator and durable spool adapter.
+
+    ``RecoverableQualificationDispatcher`` binds the pair and checks that the
+    transport identity, readiness digest, and credential agree with the
+    coordinator's sealed service.
+
+    The default is the recovery-capable finalized intake store because recovery
+    triggers are durable while their authorizing SQLite function is
+    connection-local. Reopening a commissioned database with the base store can
+    therefore fail even during a plain lease mutation. Tests may inject
+    another exact factory explicitly.
+    """
+
+    registration = _registration(config)
+    provider = RemoteOnlyArenaProvider(config.manifest.provider_digest)
+    service = ArenaService(config.manifest, provider)
+    config.readiness.validate(service)
+    cursor = LiveFinalizedCursor(config.intake_db, config.scope)
+    # Do not advertise a reconstructed dispatcher until the independently
+    # advancing intake authority has a present, correctly scoped live cursor.
+    cursor()
+    resolved_store_factory: Callable[..., Any] = (
+        FinalizedIntakeStore
+        if store_factory is None
+        else store_factory
+    )
+    if not callable(resolved_store_factory):
+        raise MainnetScreenDispatcherError("store_factory is not callable")
+    coordinator_kwargs: dict[str, Any] = {
+        "intake_db": config.intake_db,
+        "policy": config.policy,
+        "scope": config.scope,
+        "service": service,
+        "readiness": config.readiness,
+        "owner": config.owner,
+        "advance_finalized_cursor": cursor,
+        "lease_blocks": config.lease_blocks,
+        # The v3 execution core is a one-candidate contract: the deployment
+        # factory refuses multi-candidate requests (B300QualificationCohort,
+        # "resident v3 qualification requires one submitted bundle") while the
+        # arena manifest still advertises capacity.max_cohort_size > 1. Claim
+        # singletons until the cohort fan-out exists at that boundary; retire
+        # this pin in the same change that implements it.
+        "qualification_max_members": 1,
+        "heartbeat_interval_s": config.heartbeat_interval_s,
+        "heartbeat_join_timeout_s": config.heartbeat_join_timeout_s,
+        "lock_attempts": config.lock_attempts,
+        "lock_retry_delay_s": config.lock_retry_delay_s,
+        "store_factory": resolved_store_factory,
+    }
+    coordinator = EvaluationCoordinator(**coordinator_kwargs)
+    qualification_publication_resolver = make_qualification_publication_resolver(
+        intake_db=config.intake_db,
+        policy=config.policy,
+        scope=config.scope,
+        store_factory=resolved_store_factory,
+        lock_attempts=config.lock_attempts,
+        lock_retry_delay_s=config.lock_retry_delay_s,
+    )
+    try:
+        transport = DurableSpoolAuthenticatedWorkerTransport(
+            registration_path=config.registration_path,
+            spool_root=config.spool_root,
+            credential_path=config.credential_path,
+            qualification_publication_resolver=qualification_publication_resolver,
+            response_timeout_seconds=config.response_timeout_seconds,
+            poll_seconds=config.transport_poll_seconds,
+        )
+    except Exception as exc:
+        raise MainnetScreenDispatcherError(
+            f"durable spool transport cannot reopen: {exc}"
+        ) from None
+    if (
+        transport.registration != registration
+        or transport.identity.digest != config.transport_identity_digest
+        or transport.credential.digest != config.credential_digest
+    ):
+        raise MainnetScreenDispatcherError(
+            "durable spool transport differs from pinned registration authority"
+        )
+    return coordinator, transport

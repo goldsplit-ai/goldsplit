@@ -1,0 +1,2195 @@
+"""Goldsplit validator CLI — drives the submission pipeline end to end.
+
+    python -m goldsplit.cli scan      <bundle>
+    python -m goldsplit.cli verify    <bundle>
+    python -m goldsplit.cli check     --help
+
+Pipeline (mirrors the validator flow):
+
+    manifest -> static scan -> node interface smoke -> chain intake
+             -> qualification (paired replay windows + audit) -> settlement
+
+``verify`` never imports miner code in this process: the interface smoke runs
+in a spawned child, and numerical node checks run in the arena image through
+``check``. See ``goldsplit/sandbox.py``.
+"""
+
+from __future__ import annotations
+
+from goldsplit.chain.publish import cmd_chain_package, cmd_chain_publish
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from goldsplit.manifest import declared_files, load_manifest, resolve_source
+from goldsplit.sandbox import scan_path
+
+
+def _wallet_from_args(args: argparse.Namespace):
+    """Construct a Bittensor wallet, honoring an optional ``--wallet-path``."""
+
+    import bittensor as bt
+
+    kwargs = {"name": args.wallet, "hotkey": args.hotkey}
+    path = getattr(args, "wallet_path", "") or ""
+    if path:
+        kwargs["path"] = path
+    return bt.Wallet(**kwargs)
+
+
+def cmd_compat(args: argparse.Namespace) -> int:
+    from goldsplit.compat import PINNED_SGLANG, format_checks, run_checks
+
+    checks = run_checks(args.sglang_version or PINNED_SGLANG)
+    print(format_checks(checks))
+    return 0 if all(c.ok for c in checks) else 2
+
+
+def cmd_chain_compat(_: argparse.Namespace) -> int:
+    from goldsplit.chain_canary import format_checks, run_checks
+
+    checks = run_checks()
+    print("bittensor chain-SDK canary (introspects the installed SDK; no network):")
+    print(format_checks(checks))
+    return 0 if all(c.ok for c in checks) else 2
+
+
+def cmd_model_provision(args: argparse.Namespace) -> int:
+    from goldsplit.model_provision import provision_model
+
+    result = provision_model(
+        args.model_root,
+        args.publication_root,
+        expected_content_digest=args.expected_content_digest,
+        workers=args.workers,
+    )
+    print(json.dumps(
+        {
+            "content_digest": result.receipt.content_digest,
+            "receipt_digest": result.receipt.receipt_digest,
+            "receipt_path": str(result.receipt_path),
+        },
+        sort_keys=True,
+    ))
+    return 0
+
+
+def _cmd_burn_to_subnet_owner_once(args: argparse.Namespace) -> int:
+    """Operator bootstrap: journaled full-pool publication to the owner burn sink."""
+
+    import sys
+
+    from goldsplit import chain
+    from goldsplit.chain.intake import (
+        FinalizedIntakeStore,
+        IntakeError,
+        IntakeScope,
+        SQLiteWeightPublicationJournal,
+    )
+    from goldsplit.chain.weights import (
+        WeightPublicationError,
+        reconcile_weight_publication,
+        resume_weight_projection,
+    )
+    from goldsplit.economics import (
+        EmissionsPolicyManifest,
+        GlobalRewardProjectionContext,
+        MetagraphMember,
+    )
+
+    if getattr(args, "burn_hotkey", ""):
+        raise SystemExit(
+            "--burn-to-subnet-owner cannot be combined with --burn-hotkey"
+        )
+    if args.reconcile_only or args.release_hold:
+        raise SystemExit(
+            "--burn-to-subnet-owner cannot be combined with "
+            "--reconcile-only or --release-hold"
+        )
+    if getattr(args, "weight_offer_path", ""):
+        raise SystemExit(
+            "--burn-to-subnet-owner cannot be combined with --weight-offer-path"
+        )
+    provider = (getattr(args, "object_store_provider", "") or "").strip().lower()
+    if provider and provider != "none":
+        raise SystemExit(
+            "--burn-to-subnet-owner cannot be combined with an object-store provider"
+        )
+    for name, label in (
+        ("half_life_blocks", "--half-life-blocks"),
+        ("refresh_blocks", "--refresh-blocks"),
+    ):
+        if getattr(args, name, None) is None:
+            raise SystemExit(f"{label} is required with --burn-to-subnet-owner")
+
+    public_wallet = _wallet_from_args(args)
+    validator_hotkey = public_wallet.hotkey.ss58_address
+    wallet = None if args.dry_run else public_wallet
+
+    try:
+        subtensor = _connect_chain_from_args(args)
+        target = chain.resolve_subnet_owner_burn_target(subtensor, args.netuid)
+    except chain.ChainWeightStateError:
+        raise
+    except Exception as exc:
+        raise chain.ChainWeightStateRetryableError(
+            f"subnet-owner burn chain connect failed: {exc}"
+        ) from None
+
+    print(
+        "NOTICE: --burn-to-subnet-owner publishes the full pool to the "
+        "subnet-owner burn sink while nothing is crowned; it refuses the "
+        "moment any crown, active claim, or activated composition exists "
+        "in the intake database",
+        file=sys.stderr,
+    )
+    print(
+        "subnet-owner burn: "
+        f"owner_coldkey={target.owner_coldkey} "
+        f"owner_hotkey={target.owner_hotkey or '(unset)'} "
+        f"candidates={list(target.candidate_uids)} "
+        f"-> uid {target.uid} hotkey {target.hotkey} "
+        f"(block={target.block})"
+    )
+
+    scope = IntakeScope(str(subtensor.get_block_hash(0)).lower(), args.netuid)
+    metagraph = target.metagraph
+    if validator_hotkey not in set(metagraph.hotkeys):
+        raise WeightPublicationError(
+            "signer hotkey is not registered on the burn projection metagraph"
+        )
+    policy = EmissionsPolicyManifest(args.half_life_blocks)
+    context = GlobalRewardProjectionContext(
+        scope.digest,
+        validator_hotkey,
+        metagraph.block,
+        metagraph.block_hash.lower(),
+        tuple(
+            MetagraphMember(uid, hotkey)
+            for uid, hotkey in zip(metagraph.uids, metagraph.hotkeys, strict=True)
+        ),
+    )
+    with FinalizedIntakeStore(args.intake_db, scope=scope) as store:
+        try:
+            projection = store.build_subnet_owner_burn_weight_projection(
+                policy=policy,
+                context=context,
+                netuid=args.netuid,
+                burn_hotkey=target.hotkey,
+                owner_coldkey=target.owner_coldkey,
+                owner_hotkey=target.owner_hotkey,
+                candidate_uids=target.candidate_uids,
+            )
+        except IntakeError as exc:
+            # Settlement-state refusals must stop a --watch loop, not spin
+            # behind it: surface them as the non-retryable publication fault.
+            raise WeightPublicationError(str(exc)) from exc
+        if projection.crown_count != 0 or projection.evidence_digests:
+            raise WeightPublicationError(
+                "subnet-owner burn projection must be crownless"
+            )
+        journal = SQLiteWeightPublicationJournal(store, projection)
+        # The reconcile machinery resumes in-flight heads. With
+        # require_current_crown=False that must not silently continue a
+        # foreign settlement/bootstrap vector under the burn banner. The burn
+        # projection digest is block-bound, so the watch's own in-flight head
+        # from an earlier tick always re-resolves under a fresh digest; adopt
+        # it through the same resume machinery as the real path and refuse
+        # only when the retained publication identity actually differs.
+        if not args.dry_run:
+            resumed = resume_weight_projection(projection, journal)
+            if resumed is not projection:
+                if (
+                    resumed.crown_count != 0
+                    or resumed.evidence_digests
+                    or resumed.policy_digest != projection.policy_digest
+                    or resumed.weights_ppm != projection.weights_ppm
+                ):
+                    raise WeightPublicationError(
+                        "in-flight weight publication differs from the resolved "
+                        "subnet-owner burn projection; finish or release it before "
+                        "--burn-to-subnet-owner"
+                    )
+                projection = resumed
+                journal = SQLiteWeightPublicationJournal(store, projection)
+        result = reconcile_weight_publication(
+            subtensor,
+            wallet,
+            projection,
+            journal,
+            refresh_blocks=args.refresh_blocks,
+            dry_run=args.dry_run,
+            reconcile_only=False,
+            allow_stale_initial=True,
+            require_current_crown=False,
+        )
+    print(
+        f"weight projection={projection.digest} status={result.status} "
+        f"chain_matches={result.chain_matches} submitted={result.submitted} "
+        f"refresh_due={result.refresh_due}"
+    )
+    if result.refresh_due:
+        return 3
+    return 0 if result.status in {"dry_run", "confirmed", "pending"} else 2
+
+
+def _connect_chain_from_args(args: argparse.Namespace):
+    """Connect with optional backup endpoints for failover and historical reads."""
+
+    from goldsplit import chain
+
+    fallbacks = [
+        item.strip()
+        for item in (getattr(args, "fallback_endpoints", None) or ())
+        if isinstance(item, str) and item.strip()
+    ]
+    network = args.network
+    archives = list(fallbacks)
+    if isinstance(network, str) and network.startswith("wss://") and network not in archives:
+        archives.insert(0, network)
+    # Pass only non-default options so chain.connect keeps its plain
+    # single-argument contract for callers (and test doubles) without them.
+    options: dict[str, object] = {}
+    if fallbacks:
+        options["fallback_endpoints"] = fallbacks
+    if archives:
+        options["archive_endpoints"] = archives
+    if bool(getattr(args, "watch", False)):
+        options["retry_forever"] = True
+    return chain.connect(network, **options)
+
+
+def _cmd_set_weights_once(args: argparse.Namespace) -> int:
+    from goldsplit import chain
+    from goldsplit.chain.intake import (
+        FinalizedIntakeStore,
+        IntakeScope,
+        SQLiteWeightPublicationJournal,
+    )
+    from goldsplit.chain.weights import (
+        WeightPublicationError,
+        reconcile_weight_publication,
+        release_weight_publication_hold,
+        resume_weight_projection,
+    )
+    from goldsplit.economics import (
+        EmissionsPolicyManifest,
+        GlobalRewardProjectionContext,
+        MetagraphMember,
+    )
+
+    if bool(getattr(args, "burn_to_subnet_owner", False)):
+        return _cmd_burn_to_subnet_owner_once(args)
+
+    if args.reconcile_only and args.dry_run:
+        raise SystemExit("--reconcile-only cannot be combined with --dry-run")
+    if args.reconcile_only and args.release_hold:
+        raise SystemExit("--reconcile-only cannot be combined with --release-hold")
+    if args.release_hold and args.dry_run:
+        raise SystemExit("--release-hold cannot be combined with --dry-run")
+    if args.burn_hotkey and (args.reconcile_only or args.release_hold):
+        raise SystemExit(
+            "--burn-hotkey cannot be combined with --reconcile-only or --release-hold"
+        )
+    for name, label in (
+        ("half_life_blocks", "--half-life-blocks"),
+        ("refresh_blocks", "--refresh-blocks"),
+    ):
+        if getattr(args, name, None) is None:
+            raise SystemExit(f"{label} is required")
+    head_only = args.reconcile_only or bool(args.release_hold)
+    if head_only and args.validator_hotkey:
+        validator_hotkey = args.validator_hotkey
+        wallet = None
+    elif args.reconcile_only:
+        raise SystemExit("--reconcile-only requires --validator-hotkey")
+    else:
+        public_wallet = _wallet_from_args(args)
+        validator_hotkey = public_wallet.hotkey.ss58_address
+        # A hold release needs only the local journal plus public authority
+        # identity.  Do not retain a signer-capable object on that path.
+        wallet = None if args.release_hold else public_wallet
+    subtensor = _connect_chain_from_args(args)
+    scope = IntakeScope(str(subtensor.get_block_hash(0)).lower(), args.netuid)
+    policy = EmissionsPolicyManifest(args.half_life_blocks)
+    with FinalizedIntakeStore(args.intake_db, scope=scope) as store:
+        if head_only:
+            journal = SQLiteWeightPublicationJournal.reopen_from_head(store)
+            projection = journal.projection
+            if projection.chain_scope_digest != scope.digest:
+                raise WeightPublicationError(
+                    "retained projection differs from the requested chain scope"
+                )
+            if projection.netuid != args.netuid:
+                raise WeightPublicationError(
+                    "retained projection differs from the requested netuid"
+                )
+            if projection.validator_hotkey != validator_hotkey:
+                raise WeightPublicationError(
+                    "retained projection differs from the public validator hotkey"
+                )
+            if projection.policy_digest != policy.digest:
+                raise WeightPublicationError(
+                    "retained projection differs from the supplied emissions policy"
+                )
+        else:
+            metagraph = chain.fetch_metagraph(subtensor, args.netuid)
+            context = GlobalRewardProjectionContext(
+                scope.digest,
+                validator_hotkey,
+                metagraph.block,
+                metagraph.block_hash.lower(),
+                tuple(
+                    MetagraphMember(uid, hotkey)
+                    for uid, hotkey in zip(
+                        metagraph.uids, metagraph.hotkeys, strict=True
+                    )
+                ),
+            )
+            if args.burn_hotkey:
+                projection = store.build_burn_weight_projection(
+                    policy=policy,
+                    context=context,
+                    netuid=args.netuid,
+                    burn_hotkey=args.burn_hotkey,
+                )
+                burn_uid = dict(
+                    zip(metagraph.hotkeys, metagraph.uids, strict=True)
+                )[args.burn_hotkey]
+                print(
+                    f"burn projection: full pool -> uid {burn_uid} "
+                    f"hotkey {args.burn_hotkey} (all-uncrowned bootstrap)"
+                )
+            else:
+                projection = store.build_weight_projection(
+                    policy=policy,
+                    context=context,
+                    netuid=args.netuid,
+                )
+            journal = SQLiteWeightPublicationJournal(store, projection)
+        if args.release_hold:
+            released = release_weight_publication_hold(
+                journal, reason=args.release_hold
+            )
+            print(
+                f"released held weight publication {released.projection_digest}; "
+                "run set-weights again to refresh and reconcile"
+            )
+            return 0
+        if not args.dry_run and not args.reconcile_only:
+            projection = resume_weight_projection(projection, journal)
+            journal = SQLiteWeightPublicationJournal(store, projection)
+        result = reconcile_weight_publication(
+            subtensor,
+            None if args.dry_run else wallet,
+            projection,
+            journal,
+            refresh_blocks=args.refresh_blocks,
+            dry_run=args.dry_run,
+            reconcile_only=args.reconcile_only,
+            allow_stale_initial=True,
+            # The burn projection is crownless BY CONSTRUCTION (its store-side
+            # builder already refused every real-economic-authority state), so
+            # the pre-crown submission gate must not veto exactly the vector
+            # that exists for the pre-crown world.
+            require_current_crown=not bool(args.burn_hotkey),
+        )
+        if (
+            not args.dry_run
+            and not args.reconcile_only
+            and result.status in {"pending", "confirmed"}
+        ):
+            from goldsplit.chain.weight_share import (
+                CurrentWeightOffer,
+                default_offer_path,
+                publish_current_weight_offer,
+            )
+
+            offer_path = (
+                args.weight_offer_path
+                if getattr(args, "weight_offer_path", "")
+                else default_offer_path(args.intake_db)
+            )
+            remote_store, remote_key = _object_store_from_args(args)
+            publish_current_weight_offer(
+                CurrentWeightOffer(projection),
+                local_path=offer_path,
+                remote_store=remote_store,
+                remote_key=remote_key or "current_weights.json",
+                # Keep the remote current pointer inside this store's exclusive
+                # controller lifetime.  An async writer could outlive the
+                # SQLite lock and overwrite a newer publication from the next
+                # controller process.
+                async_remote=False,
+            )
+    print(
+        f"weight projection={projection.digest} status={result.status} "
+        f"chain_matches={result.chain_matches} submitted={result.submitted} "
+        f"refresh_due={result.refresh_due}"
+    )
+    if result.refresh_due:
+        return 3
+    return 0 if result.status in {"dry_run", "confirmed", "pending"} else 2
+
+
+def _build_object_store_config(
+    args: argparse.Namespace,
+    *,
+    default_provider: str = "",
+    default_prefix: str = "",
+    prefix_env: str = "GOLDSPLIT_OBJECT_STORE_KEY_PREFIX",
+    require_s3: bool = False,
+):
+    from goldsplit.object_store import ObjectStoreConfig
+
+    provider = (
+        getattr(args, "object_store_provider", "")
+        or os.environ.get("GOLDSPLIT_OBJECT_STORE_PROVIDER", "")
+        or default_provider
+    ).strip().lower()
+    if not require_s3 and (not provider or provider == "none"):
+        return None
+    bucket = (
+        getattr(args, "object_store_bucket", "")
+        or os.environ.get("GOLDSPLIT_OBJECT_STORE_BUCKET", "")
+    )
+    root = (
+        ""
+        if require_s3
+        else (
+            getattr(args, "object_store_root", "")
+            or os.environ.get("GOLDSPLIT_OBJECT_STORE_ROOT_DIR", "")
+        )
+    )
+    if (require_s3 or provider in {"hippius", "s3", "minio"}) and not bucket:
+        suffix = "" if require_s3 else f" for provider={provider}"
+        raise SystemExit(
+            f"--object-store-bucket or GOLDSPLIT_OBJECT_STORE_BUCKET is required{suffix}"
+        )
+    if not require_s3 and provider == "local" and not root:
+        raise SystemExit(
+            "--object-store-root or GOLDSPLIT_OBJECT_STORE_ROOT_DIR is required "
+            "for provider=local"
+        )
+
+    def _opt(name: str, env_name: str) -> str | None:
+        return (getattr(args, name, "") or os.environ.get(env_name, "")) or None
+
+    endpoint_url = _opt(
+        "object_store_endpoint", "GOLDSPLIT_OBJECT_STORE_ENDPOINT_URL"
+    )
+    addressing_style = _opt(
+        "object_store_addressing", "GOLDSPLIT_OBJECT_STORE_ADDRESSING_STYLE"
+    )
+    # A custom endpoint selects the S3-compatible service without requiring a
+    # provider label; path style is the interoperable default unless overridden.
+    if (
+        require_s3
+        and provider == "s3"
+        and endpoint_url is not None
+        and addressing_style is None
+    ):
+        addressing_style = "path"
+
+    config = ObjectStoreConfig(
+        provider=provider,
+        bucket=bucket,
+        key_prefix=(
+            getattr(args, "object_store_prefix", "")
+            or os.environ.get(prefix_env, "")
+            or default_prefix
+        ),
+        endpoint_url=endpoint_url,
+        region_name=_opt("object_store_region", "GOLDSPLIT_OBJECT_STORE_REGION"),
+        access_key_id=_opt(
+            "object_store_access_key", "GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID"
+        ),
+        secret_access_key=_opt(
+            "object_store_secret_key", "GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY"
+        ),
+        addressing_style=addressing_style,
+        root_dir=root or None,
+    )
+    if require_s3 and config.backend_kind() != "s3":
+        raise SystemExit(
+            "this command requires an S3-compatible object-store backend"
+        )
+    return config
+
+
+def _object_store_from_args(args: argparse.Namespace):
+    """Build a swappable ObjectStore from CLI flags + GOLDSPLIT_OBJECT_STORE_* env."""
+
+    from goldsplit.object_store import open_configured_object_store
+
+    cfg = _build_object_store_config(args)
+    if cfg is None:
+        return None, ""
+    key = (
+        getattr(args, "object_store_key", "")
+        or os.environ.get("GOLDSPLIT_OBJECT_STORE_KEY", "")
+        or "current_weights.json"
+    )
+    return open_configured_object_store(cfg), key
+
+
+def _bundle_store_config_from_args(args: argparse.Namespace):
+    """Build miner-owned public bundle storage config from flags + environment."""
+
+    from goldsplit.chain.publish import DEFAULT_BUNDLE_KEY_PREFIX
+
+    return _build_object_store_config(
+        args,
+        default_provider="s3",
+        default_prefix=DEFAULT_BUNDLE_KEY_PREFIX,
+        prefix_env="GOLDSPLIT_OBJECT_STORE_KEY_PREFIX",
+        require_s3=True,
+    )
+
+
+def _validator_archive_store_from_args(args: argparse.Namespace):
+    """Open the private validator archive store from flags plus environment."""
+
+    from goldsplit.chain.archive import DEFAULT_VALIDATOR_ARCHIVE_PREFIX
+    from goldsplit.object_store import open_configured_object_store
+
+    config = _build_object_store_config(
+        args,
+        default_provider="s3",
+        default_prefix=DEFAULT_VALIDATOR_ARCHIVE_PREFIX,
+        prefix_env="GOLDSPLIT_VALIDATOR_ARCHIVE_PREFIX",
+        require_s3=True,
+    )
+    return open_configured_object_store(config)
+
+
+def _add_object_store_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_offer_opts: bool = True,
+    bucket_help: str = "bucket name",
+    prefix_help: str = "optional key prefix inside the bucket",
+) -> None:
+    parser.add_argument(
+        "--object-store-provider",
+        default="",
+        help=(
+            "swappable object-store backend: hippius | s3 | minio | local | none "
+            "(default: none; env GOLDSPLIT_OBJECT_STORE_PROVIDER)"
+            if include_offer_opts
+            else "S3 backend/preset: s3 | hippius | minio (default: generic s3)"
+        ),
+    )
+    parser.add_argument("--object-store-bucket", default="", help=bucket_help)
+    parser.add_argument("--object-store-prefix", default="", help=prefix_help)
+    if include_offer_opts:
+        parser.add_argument(
+            "--object-store-key",
+            default="",
+            help="object key for the current weights offer (default: current_weights.json)",
+        )
+    parser.add_argument(
+        "--object-store-endpoint",
+        default="",
+        help="override S3-compatible API endpoint URL",
+    )
+    parser.add_argument("--object-store-region", default="", help="override region")
+    parser.add_argument(
+        "--object-store-access-key",
+        default="",
+        help="access key (or GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)",
+    )
+    parser.add_argument(
+        "--object-store-secret-key",
+        default="",
+        help="secret key (or GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)",
+    )
+    parser.add_argument(
+        "--object-store-addressing",
+        default="",
+        help="S3 addressing style: path | virtual | auto",
+    )
+    if include_offer_opts:
+        parser.add_argument(
+            "--object-store-root",
+            default="",
+            help="filesystem root for provider=local",
+        )
+
+
+def cmd_serve_weights(args: argparse.Namespace) -> int:
+    """Serve the current weight offer from object storage to permitted validators.
+
+    Intended to run on cheap compute separate from eval: it only reads/writes the
+    offer via a swappable object store and never opens the intake DB or signs
+    chain weights. Eval pushes with rotatable credentials; validators GET with
+    hotkey+permit signatures.
+    """
+
+    from goldsplit import chain
+    from goldsplit.chain.weight_push_auth import resolve_push_credentials
+    from goldsplit.chain.weight_share import (
+        DEFAULT_MAX_SKEW_SECONDS,
+        default_offer_path,
+        local_offer_loader,
+        object_store_offer_loader,
+        object_store_offer_sink,
+        serve_current_weights,
+        AuthenticatedWeightOffer,
+        write_authenticated_weight_offer,
+        write_current_weight_offer,
+    )
+
+    skew = int(getattr(args, "max_skew_seconds", DEFAULT_MAX_SKEW_SECONDS))
+    if not 1 <= skew <= 600:
+        raise SystemExit("--max-skew-seconds must be between 1 and 600")
+    remote_store, remote_key = _object_store_from_args(args)
+    push_credentials = resolve_push_credentials(
+        getattr(args, "push_credentials", "") or None
+    )
+    if remote_store is not None:
+        key = remote_key or "current_weights.json"
+        load_offer = object_store_offer_loader(remote_store, key=key)
+        save_offer = object_store_offer_sink(remote_store, key=key)
+        source = (
+            f"object-store[{getattr(args, 'object_store_provider', '')}] "
+            f"key={key}"
+        )
+    else:
+        offer_path = args.weight_offer_path or default_offer_path(
+            getattr(args, "intake_db", None) or "chain_intake/intake.sqlite3"
+        )
+        load_offer = local_offer_loader(offer_path)
+
+        def save_offer(offer):
+            if type(offer) is AuthenticatedWeightOffer:
+                write_authenticated_weight_offer(offer_path, offer)
+            else:
+                write_current_weight_offer(offer_path, offer)
+
+        source = str(offer_path)
+    wallet = _wallet_from_args(args)
+    subtensor = chain.connect(args.network)
+    server = serve_current_weights(
+        host=args.host,
+        port=args.port,
+        load_offer=load_offer,
+        save_offer=save_offer,
+        push_credentials=push_credentials,
+        authority=wallet.hotkey,
+        subtensor=subtensor,
+        netuid=args.netuid,
+        max_skew_seconds=skew,
+    )
+    push_note = (
+        f" push=enabled({len(push_credentials.active())} active)"
+        if push_credentials is not None
+        else " push=disabled"
+    )
+    print(
+        f"serving current weights from {source} on "
+        f"http://{args.host}:{args.port}/v1/current-weights "
+        f"(authority={wallet.hotkey.ss58_address}{push_note})"
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("weight-share server stopped")
+    finally:
+        server.server_close()
+    return 0
+
+
+def _watch_interval(args: argparse.Namespace) -> float:
+    interval = getattr(args, "interval", 60.0)
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not 1 <= float(interval) <= 86_400
+    ):
+        raise SystemExit("--interval must be between 1 and 86400 seconds")
+    return float(interval)
+
+
+def _watch(run_pass, *, interval: float, logger, what: str, on_failure=None) -> int:
+    """Repeat ``run_pass`` until it returns a terminal status, backing off on failures."""
+
+    import time
+
+    failures = 0
+    while True:
+        try:
+            status = run_pass()
+        except Exception as exc:
+            if on_failure is not None:
+                on_failure()
+            if getattr(exc, "retryable", True) is False:
+                raise
+            failures += 1
+            logger.exception("%s pass failed (%d consecutive)", what, failures)
+            if failures >= 10:
+                raise
+        else:
+            failures = 0
+            if status not in {0, 3}:
+                return status
+        time.sleep(interval * (1 + min(failures, 5)))
+
+
+# Confirmed follow-weights passes between chain-client re-dials. The client's per-block
+# caches grew about 6 MB per pass (2026-09-04: 1 GB RSS after three hours on mainnet).
+_FOLLOW_WEIGHTS_CLIENT_PASSES = 30
+
+
+def _close_chain_quietly(subtensor: object) -> None:
+    """Best-effort close of a subtensor client whose connection may be dead."""
+
+    close = getattr(subtensor, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - the socket is already gone
+            pass
+
+
+def _cmd_follow_weights_once(
+    args: argparse.Namespace, subtensor: object | None = None
+) -> int:
+    from goldsplit import chain
+    from goldsplit.chain.intake import (
+        FinalizedIntakeStore,
+        IntakeScope,
+    )
+    from goldsplit.chain.weight_share import DEFAULT_MAX_SKEW_SECONDS
+    from goldsplit.chain.follower_fallback import follow_with_fallback
+
+    skew = int(getattr(args, "max_skew_seconds", DEFAULT_MAX_SKEW_SECONDS))
+    if not 1 <= skew <= 600:
+        raise SystemExit("--max-skew-seconds must be between 1 and 600")
+    wallet = _wallet_from_args(args)
+    if subtensor is None:
+        subtensor = _connect_chain_from_args(args)
+    expected_authority = (args.expected_authority or "").strip()
+    if not expected_authority:
+        owner = chain.resolve_subnet_owner_burn_target(subtensor, args.netuid)
+        expected_authority = owner.hotkey
+        print(
+            "follow-weights: --expected-authority unset; "
+            f"pinning subnet-owner hotkey {expected_authority} "
+            f"(uid {owner.uid}, block={owner.block})"
+        )
+    scope = IntakeScope(str(subtensor.get_block_hash(0)).lower(), args.netuid)
+    with FinalizedIntakeStore(args.journal_db, scope=scope) as store:
+        result, mode = follow_with_fallback(
+            store=store, subtensor=subtensor, wallet=wallet, url=args.url,
+            expected_authority=expected_authority, max_skew_seconds=skew,
+            refresh_blocks=args.refresh_blocks, dry_run=args.dry_run,
+        )
+    print(
+        f"follow-weights mode={mode} projection={result.projection_digest} "
+        f"status={'committed' if result.status == 'confirmed' else result.status} "
+        f"submitted={result.submitted}"
+    )
+    if result.refresh_due:
+        return 3
+    return 0 if result.status in {"dry_run", "confirmed", "released"} else 2
+
+
+def cmd_follow_weights(args: argparse.Namespace) -> int:
+    """Pull shared weights and publish them on-chain (eval never does this)."""
+
+    if not bool(getattr(args, "watch", False)):
+        return _cmd_follow_weights_once(args)
+    if args.dry_run:
+        raise SystemExit("--watch cannot be combined with --dry-run")
+    interval = _watch_interval(args)
+
+    import logging
+
+    # One chain client across passes: dialing a fresh one per pass leaked a websocket
+    # and its keepalive thread every interval (2026-08-19: 96 keepalive tracebacks in
+    # three minutes on mainnet). Re-dial after a failed pass, when the connection is
+    # the likeliest casualty, and every _FOLLOW_WEIGHTS_CLIENT_PASSES confirmed passes.
+    subtensor = None
+    passes = 0
+
+    def drop_client() -> None:
+        nonlocal subtensor
+        _close_chain_quietly(subtensor)
+        subtensor = None
+
+    def run_pass() -> int:
+        nonlocal subtensor, passes
+        if subtensor is None:
+            subtensor = _connect_chain_from_args(args)
+        status = _cmd_follow_weights_once(args, subtensor)
+        passes += 1
+        if status not in {0, 3} or passes % _FOLLOW_WEIGHTS_CLIENT_PASSES == 0:
+            drop_client()
+        return status
+
+    return _watch(
+        run_pass,
+        interval=interval,
+        logger=logging.getLogger("goldsplit.chain.weight_share"),
+        what="follow-weights",
+        on_failure=drop_client,
+    )
+
+
+def cmd_mint_push_credentials(args: argparse.Namespace) -> int:
+    """Create or rotate HMAC credentials for eval → serve-weights push."""
+
+    import dataclasses
+    import time
+    from pathlib import Path
+
+    from goldsplit.chain.weight_push_auth import (
+        PushCredentialSet,
+        load_push_credentials,
+        mint_push_credential,
+        write_push_credentials,
+    )
+
+    path = Path(args.path)
+    credential_id = args.credential_id or f"push-{int(time.time())}"
+    minted = mint_push_credential(credential_id=credential_id)
+    if path.exists():
+        existing = load_push_credentials(path)
+        if any(row.credential_id == minted.credential_id for row in existing.credentials):
+            raise SystemExit(f"credential id already exists: {minted.credential_id}")
+        rows = list(existing.credentials)
+        if args.retire_active:
+            rows = [
+                (
+                    dataclasses.replace(row, status="retired")
+                    if row.status == "active"
+                    else row
+                )
+                for row in rows
+            ]
+        rows.append(minted)
+        credentials = PushCredentialSet(tuple(rows))
+    else:
+        credentials = PushCredentialSet((minted,))
+    write_push_credentials(path, credentials)
+    print(
+        f"wrote push credentials to {path} "
+        f"(active_id={minted.credential_id}; keep this file secret)"
+    )
+    return 0
+
+
+def _atomic_json_write(path, payload: dict) -> None:
+    """Write JSON with mode 0600 via tmp+replace (no umask-readable window)."""
+
+    import json
+    import os
+    from pathlib import Path
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+    os.chmod(target, 0o600)
+
+
+def _resolve_wallet_stack():
+    """Return (Wallet, Keypair) from the installed Bittensor/wallet stack."""
+
+    try:
+        import bittensor as bt
+    except ImportError as exc:
+        raise SystemExit(
+            "bittensor is required for mint-weight-gateway"
+        ) from exc
+    wallet_cls = getattr(bt, "Wallet", None)
+    keypair_cls = getattr(bt, "Keypair", None)
+    if keypair_cls is None:
+        wallet_mod = getattr(bt, "wallet", None)
+        keypair_cls = getattr(wallet_mod, "Keypair", None) if wallet_mod else None
+    if wallet_cls is None or keypair_cls is None:
+        try:
+            from bittensor_wallet import Keypair as keypair_cls  # type: ignore
+            from bittensor_wallet import Wallet as wallet_cls  # type: ignore
+        except ImportError as exc:
+            raise SystemExit(
+                "no Wallet/Keypair implementation is available for mint-weight-gateway"
+            ) from exc
+    return wallet_cls, keypair_cls
+
+
+def cmd_mint_weight_gateway(args: argparse.Namespace) -> int:
+    """Provision a dedicated serve-weights HTTP authority (not a chain signer).
+
+    Creates a wallet used only to sign GET responses. Followers pin that ss58
+    with ``--expected-authority`` (or omit it to pin the on-chain subnet owner).
+    Optionally mints push credentials for eval. Hotkey mnemonic is written to a
+    mode-0600 secrets file and is not printed.
+    """
+
+    import os
+    import stat as stat_mod
+    import time
+    from pathlib import Path
+
+    from goldsplit.chain.weight_push_auth import (
+        PushCredentialSet,
+        load_push_credentials,
+        mint_push_credential,
+        write_push_credentials,
+    )
+
+    wallet_cls, keypair_cls = _resolve_wallet_stack()
+    wallet_path = Path(args.wallet_path).expanduser().resolve()
+    wallet_name = args.wallet
+    hotkey_name = args.hotkey
+    wallet_dir = wallet_path / wallet_name
+    secrets_path = Path(args.secrets_out).expanduser().resolve() if args.secrets_out else (
+        wallet_dir / f"{hotkey_name}.mnemonics.json"
+    )
+    manifest_path = Path(args.manifest_out).expanduser().resolve() if args.manifest_out else (
+        wallet_dir / "AUTHORITY.json"
+    )
+
+    hotkey_file = wallet_dir / "hotkeys" / hotkey_name
+    if hotkey_file.exists() and not args.force:
+        raise SystemExit(
+            f"gateway hotkey already exists at {hotkey_file}; pass --force to recreate"
+        )
+
+    wallet_path.mkdir(parents=True, exist_ok=True)
+    wallet_dir.mkdir(parents=True, exist_ok=True)
+    # Only tighten the gateway wallet directory — never chmod a shared wallets root.
+    os.chmod(wallet_dir, stat_mod.S_IRWXU)
+
+    cold_mnemonic = keypair_cls.generate_mnemonic(n_words=12)
+    hot_mnemonic = keypair_cls.generate_mnemonic(n_words=12)
+    wallet = wallet_cls(name=wallet_name, hotkey=hotkey_name, path=str(wallet_path))
+    wallet.set_coldkey(
+        keypair_cls.create_from_mnemonic(cold_mnemonic),
+        encrypt=False,
+        overwrite=True,
+    )
+    wallet.set_hotkey(
+        keypair_cls.create_from_mnemonic(hot_mnemonic),
+        encrypt=False,
+        overwrite=True,
+    )
+    authority_ss58 = wallet.hotkey.ss58_address
+
+    secrets_payload = {
+        "schema": "goldsplit.weight-gateway-secrets.v1",
+        "wallet_path": str(wallet_path),
+        "wallet": wallet_name,
+        "hotkey": hotkey_name,
+        "authority_ss58": authority_ss58,
+        "hotkey_mnemonic": hot_mnemonic,
+        "created_unix": int(time.time()),
+        "note": (
+            "HTTP response authority for serve-weights only. "
+            "Do not use this hotkey for follow-weights / set_weights. "
+            "Coldkey is disposable scaffolding and is not retained here."
+        ),
+    }
+    _atomic_json_write(secrets_path, secrets_payload)
+
+    push_path = ""
+    push_id = ""
+    if args.push_credentials:
+        push_file = Path(args.push_credentials).expanduser().resolve()
+        push_path = str(push_file)
+        push_id = args.credential_id or f"push-{int(time.time())}"
+        minted = mint_push_credential(credential_id=push_id)
+        if push_file.exists():
+            existing = load_push_credentials(push_file)
+            if any(row.credential_id == minted.credential_id for row in existing.credentials):
+                raise SystemExit(
+                    f"push credential id already exists: {minted.credential_id}"
+                )
+            if not args.force:
+                raise SystemExit(
+                    f"push credentials already exist at {push_file}; "
+                    "pass --force to append a new active secret, or use "
+                    "mint-push-credentials"
+                )
+            import dataclasses
+
+            rows = list(existing.credentials)
+            rows = [
+                (
+                    dataclasses.replace(row, status="retired")
+                    if row.status == "active"
+                    else row
+                )
+                for row in rows
+            ]
+            rows.append(minted)
+            write_push_credentials(push_file, PushCredentialSet(tuple(rows)))
+        else:
+            write_push_credentials(push_file, PushCredentialSet((minted,)))
+        push_id = minted.credential_id
+
+    manifest = {
+        "schema": "goldsplit.weight-gateway-authority.v1",
+        "role": "serve-weights-http-authority",
+        "wallet_path": str(wallet_path),
+        "wallet": wallet_name,
+        "hotkey": hotkey_name,
+        "authority_ss58": authority_ss58,
+        "secrets_path": str(secrets_path),
+        "push_credentials": push_path or None,
+        "push_credential_id": push_id or None,
+        "serve_example": (
+            f"goldsplit serve-weights --wallet {wallet_name} --hotkey {hotkey_name} "
+            f"--wallet-path {wallet_path} --netuid <NETUID> --network <NETWORK> "
+            f"--host 0.0.0.0 --port 8080"
+            + (f" --push-credentials {push_path}" if push_path else "")
+        ),
+        "follow_pin_example": (
+            f"goldsplit follow-weights --url http://<gateway-host>:8080 "
+            f"--expected-authority {authority_ss58} "
+            f"--wallet <follower> --hotkey <follower-hotkey> "
+            f"--netuid <NETUID> --network <NETWORK> --refresh-blocks <BLOCKS> --watch"
+        ),
+    }
+    _atomic_json_write(manifest_path, manifest)
+
+    print(f"authority_ss58={authority_ss58}")
+    print(f"wallet_path={wallet_path}")
+    print(f"wallet={wallet_name}")
+    print(f"hotkey={hotkey_name}")
+    print(f"secrets={secrets_path} (mode 0600; keep offline)")
+    print(f"manifest={manifest_path}")
+    if push_path:
+        print(f"push_credentials={push_path} (active_id={push_id})")
+    print()
+    print("# serve (HTTP authority only; does not submit chain weights)")
+    print(manifest["serve_example"])
+    print()
+    print("# followers pin this ss58 (use a different wallet for chain publish)")
+    print(manifest["follow_pin_example"])
+    return 0
+
+
+def cmd_set_weights(args: argparse.Namespace) -> int:
+    """Publish once, or keep the separate signer control plane reconciled."""
+
+    if not bool(getattr(args, "watch", False)):
+        return _cmd_set_weights_once(args)
+    if args.dry_run or args.reconcile_only or args.release_hold:
+        raise SystemExit(
+            "--watch requires the signer path and cannot be combined with "
+            "--dry-run, --reconcile-only, or --release-hold"
+        )
+    interval = _watch_interval(args)
+
+    import logging
+
+    return _watch(
+        lambda: _cmd_set_weights_once(args),
+        interval=interval,
+        logger=logging.getLogger("goldsplit.chain.weights"),
+        what="weight publication",
+    )
+
+
+def cmd_chain_submit(args: argparse.Namespace) -> int:
+    from goldsplit.chain.payload import PayloadError
+    from goldsplit.chain.submit import submit_bundle
+
+    from goldsplit import chain
+
+    subtensor = wallet = None
+    if not args.dry_run:
+        import bittensor as bt
+
+        subtensor = chain.connect(args.network)
+        wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey)
+    try:
+        res = submit_bundle(
+            subtensor,
+            wallet,
+            args.netuid,
+            args.bundle,
+            args.url,
+            blocks_until_reveal=args.blocks_until_reveal,
+            dry_run=args.dry_run,
+        )
+    except PayloadError as e:
+        print(f"REFUSED before signing: {e}")
+        return 2
+    print(f"content_hash: {res['content_hash']}")
+    print(f"payload:      {res['payload']}")
+    if args.dry_run:
+        print("DRY RUN — nothing sent. The payload above is what would be committed "
+              f"(timelock, reveals after {args.blocks_until_reveal} blocks).")
+        return 0
+    ok = bool(res.get("submitted"))
+    print(f"set_reveal_commitment submitted={ok} "
+          f"(reveals after {args.blocks_until_reveal} blocks; the validator picks it "
+          "up on its next pass after the reveal)")
+    return 0 if ok else 1
+
+
+def cmd_chain_status(args: argparse.Namespace) -> int:
+    from goldsplit import chain
+    from goldsplit.chain.payload import decode_payload
+
+    subtensor = chain.connect(args.network)
+    block = int(subtensor.get_current_block())
+    print(f"network: {args.network}  netuid: {args.netuid}  block: {block}")
+    mg = chain.fetch_metagraph(subtensor, args.netuid)
+    print(f"neurons: {len(mg.uids)}  permits: {sum(mg.validator_permit)}")
+    if args.wallet:
+        import bittensor as bt
+
+        wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey)
+        hk = wallet.hotkey.ss58_address
+        uid = mg.uid_of(hk)
+        permit = bool(uid is not None and uid < len(mg.validator_permit)
+                      and mg.validator_permit[uid])
+        print(f"our hotkey {hk}: uid={uid} permit={permit}")
+    revealed = chain.read_revealed_commitments(subtensor, args.netuid)
+    print(f"revealed commitments: {len(revealed)}")
+    for hk, rc in sorted(revealed.items(), key=lambda kv: kv[1].block):
+        ref = decode_payload(hk, rc.block, rc.data)
+        if ref is None:
+            print(f"  block {rc.block}  {hk}  (unparseable payload)")
+        else:
+            print(f"  block {rc.block}  {hk}  {ref.content_hash[:16]}…  {ref.url}")
+    return 0
+
+
+def cmd_chain_reservation_status(args: argparse.Namespace) -> int:
+    """Inspect one retained reservation without acquiring validator write authority."""
+
+    import json
+
+    from goldsplit.chain.operator_status import (
+        OperatorStatusError,
+        format_reservation_status,
+        reservation_status,
+    )
+
+    try:
+        value = reservation_status(
+            args.intake_db,
+            reservation_id=args.reservation_id or None,
+            content_hash=args.content_hash or None,
+            hotkey=args.miner_hotkey or None,
+            audit_log=args.audit_log or None,
+        )
+    except OperatorStatusError as exc:
+        print(f"RESERVATION STATUS REFUSED: {exc}")
+        return 2
+    if args.json:
+        print(json.dumps(value, separators=(",", ":"), sort_keys=True))
+    else:
+        print(format_reservation_status(value))
+    return 0
+
+
+def cmd_chain_miner_report(args: argparse.Namespace) -> int:
+    """Report every retained submission for one hotkey with a stated cause."""
+
+    import json
+    from pathlib import Path
+
+    from goldsplit.chain.miner_feedback import (
+        format_miner_submissions,
+        miner_submissions,
+    )
+    from goldsplit.chain.operator_status import OperatorStatusError
+
+    try:
+        value = miner_submissions(
+            args.intake_db,
+            hotkey=args.miner_hotkey,
+            evidence_roots=tuple(Path(root) for root in args.evidence_root),
+            spool_roots=tuple(Path(root) for root in args.remote_spool_root),
+        )
+    except OperatorStatusError as exc:
+        print(f"MINER REPORT REFUSED: {exc}")
+        return 2
+    if args.json:
+        print(json.dumps(value, separators=(",", ":"), sort_keys=True))
+    else:
+        print(format_miner_submissions(value))
+    return 0
+
+
+def cmd_chain_validate(args: argparse.Namespace) -> int:
+    import logging
+
+    from goldsplit import chain
+    from goldsplit.chain.validator_loop import run_validator
+
+    subtensor = chain.connect(args.network, retry_forever=not args.once)
+    # Daemon-mode observability: between passes the loop reports only through the
+    # "goldsplit.chain.*" loggers (--once prints its own summary below). This must run
+    # AFTER connect(): the bittensor import reconfigures global logging — it sets
+    # every pre-existing third-party logger's level to CRITICAL. Own the subtree
+    # outright: reset levels to inherit, dedicated handler, no propagation upward.
+    for _name, _lg in list(logging.root.manager.loggerDict.items()):
+        if _name.startswith("goldsplit.") and isinstance(_lg, logging.Logger):
+            _lg.disabled = False
+            _lg.setLevel(logging.NOTSET)
+    _chain_lg = logging.getLogger("goldsplit.chain")
+    _chain_lg.setLevel(logging.INFO)
+    _chain_lg.propagate = False
+    if not _chain_lg.handlers:
+        _handler = logging.StreamHandler()
+        _handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        _chain_lg.addHandler(_handler)
+    res = run_validator(
+        subtensor,
+        args.netuid,
+        intake_db=args.intake_db,
+        private_root=args.private_root,
+        publication_root=args.publication_root,
+        interval_s=args.interval,
+        once=args.once,
+        audit_log=args.audit_log,
+    )
+    if args.once and res is not None:
+        print(
+            f"intake @finalized {res.finalized_block}: seen={res.seen} "
+            f"reserved={len(res.reserved)} published={len(res.published)} "
+            f"copies={len(res.copies)} rejected={len(res.rejected)} "
+            f"held={len(res.held)}"
+        )
+        for reservation, why in res.rejected.items():
+            print(f"  rejected {reservation[:16]}… {why}")
+    return 0
+
+
+def cmd_chain_snapshot(args: argparse.Namespace) -> int:
+    """Publish one private, digest-verified validator recovery snapshot."""
+
+    from goldsplit.chain.archive import (
+        ValidatorArchiveError,
+        create_validator_archive,
+        parse_named_roots,
+    )
+    from goldsplit.object_store import ObjectStoreError
+
+    try:
+        store = _validator_archive_store_from_args(args)
+        publication = create_validator_archive(
+            args.intake_db,
+            store,
+            audit_log=args.audit_log or None,
+            sealed_inputs=parse_named_roots(args.sealed_input),
+        )
+    except (ObjectStoreError, ValidatorArchiveError) as exc:
+        print(f"SNAPSHOT REFUSED: {exc}")
+        return 2
+    manifest = publication.manifest
+    print(f"manifest_key:   {publication.manifest_key}")
+    print(f"manifest_hash:  {manifest.digest}")
+    print(f"scope_hash:     {manifest.scope.digest}")
+    print(
+        "finalized:      "
+        + (
+            "none"
+            if manifest.finalized_cursor is None
+            else f"{manifest.finalized_cursor[0]} {manifest.finalized_cursor[1]}"
+        )
+    )
+    print(f"database_hash:  {manifest.database.sha256}")
+    print(f"bundles:        {len(manifest.admitted_bundles)}")
+    print(f"evidence:       {len(manifest.qualification_evidence)}")
+    print(f"sealed_inputs:  {len(manifest.sealed_inputs)}")
+    print(f"uploaded_blobs: {publication.uploaded_blobs}")
+    print(f"reused_blobs:   {publication.reused_blobs}")
+    print(f"source_bytes:   {publication.stored_bytes}")
+    print("private archive reopen: verified")
+    return 0
+
+
+def cmd_chain_snapshot_verify(args: argparse.Namespace) -> int:
+    """Verify or stage one private validator recovery snapshot."""
+
+    from goldsplit.chain.archive import (
+        ValidatorArchiveError,
+        restore_validator_archive,
+        verify_validator_archive,
+    )
+    from goldsplit.object_store import ObjectStoreError
+
+    try:
+        store = _validator_archive_store_from_args(args)
+        if args.restore_root:
+            restored = restore_validator_archive(
+                store,
+                args.manifest_key,
+                args.restore_root,
+            )
+            manifest = restored.manifest
+        else:
+            restored = None
+            manifest = verify_validator_archive(store, args.manifest_key)
+    except (ObjectStoreError, ValidatorArchiveError) as exc:
+        print(f"SNAPSHOT VERIFY REFUSED: {exc}")
+        return 2
+    print(f"manifest_hash: {manifest.digest}")
+    print(f"scope_hash:    {manifest.scope.digest}")
+    print(f"database_hash: {manifest.database.sha256}")
+    print(f"bundles:       {len(manifest.admitted_bundles)}")
+    print(f"evidence:      {len(manifest.qualification_evidence)}")
+    print(f"sealed_inputs: {len(manifest.sealed_inputs)}")
+    if restored is not None:
+        print(f"restore_root:  {restored.restore_root}")
+        print(f"restore_map:   {restored.restore_map_path}")
+    print("private archive semantic reopen: verified")
+    return 0
+
+
+def cmd_chain_release_hold(args: argparse.Namespace) -> int:
+    """Return one held reservation to its queue under a stated operator reason."""
+
+    from goldsplit import chain
+    from goldsplit.chain.intake import FinalizedIntakeStore, IntakeScope
+
+    subtensor = chain.connect(args.network)
+    scope = IntakeScope(str(subtensor.get_block_hash(0)).lower(), args.netuid)
+    with FinalizedIntakeStore(args.intake_db, scope=scope) as store:
+        released = store.release_hold(args.reservation_id, reason=args.reason)
+    print(
+        f"released hold {released.reservation_id}: status={released.status} "
+        f"reason={released.reason}"
+    )
+    return 0
+
+
+def cmd_chain_evaluation_lease(args: argparse.Namespace) -> int:
+    """Run one sealed evaluation-lease store operation."""
+
+    from goldsplit.chain.evaluation_lease_operator import (
+        FifoLeaseError,
+        canonical_json,
+        load_config,
+        operate,
+    )
+    from goldsplit.chain.intake import IntakeError
+
+    try:
+        result = operate(
+            load_config(args.config),
+            args.lease_operation,
+            authority_path=getattr(args, "authority", None),
+        )
+    except (FifoLeaseError, IntakeError, OSError) as exc:
+        print(f"chain-evaluation-lease: {exc}", file=sys.stderr)
+        return 2
+    print(canonical_json(result))
+    return 0
+
+
+def cmd_chain_register(args: argparse.Namespace) -> int:
+    import bittensor as bt
+
+    from goldsplit import chain
+
+    subtensor = chain.connect(args.network)
+    wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey)
+    hk = wallet.hotkey.ss58_address
+    if subtensor.is_hotkey_registered(hotkey_ss58=hk, netuid=args.netuid):
+        print(f"already registered: {hk}")
+    else:
+        cost = subtensor.recycle(args.netuid)
+        print(f"registering {hk} on netuid {args.netuid} (burn ≈ {cost}) …")
+        resp = subtensor.burned_register(wallet, args.netuid)
+        ok = bool(getattr(resp, "success", resp))
+        print(f"burned_register success={ok} {getattr(resp, 'message', '')}")
+        if not ok:
+            return 1
+    for check in chain.preflight(subtensor, wallet, args.netuid):
+        print(f"  [{'ok' if check.ok else 'MISSING'}] {check.name}: {check.detail}")
+    return 0
+
+
+def _find_product(value: object, depth: int = 0) -> dict | None:
+    """Locate the evaluation product inside whatever wrapper it arrived in.
+
+    Operators publish the bare product; validators keep collections that embed it
+    under transport envelopes. Searching for the shape rather than the path means
+    a new wrapper does not need a new branch here.
+    """
+
+    if depth > 6:
+        return None
+    if isinstance(value, dict):
+        if "evidence" in value and ("batch" in value or "authority_manifest" in value):
+            return value
+        for nested in value.values():
+            found = _find_product(nested, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for nested in value[:16]:
+            found = _find_product(nested, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    from goldsplit.eval.explain import explain
+
+    product = {"evidence": []}
+    if args.product:
+        with open(args.product, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        product = _find_product(raw)
+        if product is None:
+            print(f"{args.product}: no evaluation product found in this file")
+            return 2
+    elif not args.evidence_dir and not args.log:
+        print("explain requires a product JSON, --log, or --evidence-dir")
+        return 2
+    logs: list[bytes] = []
+    if args.log:
+        with open(args.log, "rb") as handle:
+            logs.append(handle.read())
+    if args.evidence_dir:
+        root = Path(args.evidence_dir)
+        if not root.is_dir():
+            print(f"{root}: evidence directory not found")
+            return 2
+        paths = sorted(root.rglob("*.stderr"))
+        receipted = [
+            path for path in paths if path.with_name(path.name + ".json").is_file()
+        ]
+        logs.extend(path.read_bytes() for path in (receipted or paths))
+    for line in explain(product, stderr=b"\n".join(logs) if logs else None):
+        print(line)
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    from goldsplit import entry_weights
+    from goldsplit.sandbox import scan_compilability_path, scan_tree
+
+    m = load_manifest(args.bundle)
+    print(f"bundle: {m.bundle_id}  abi: {m.abi_version}  ops: {len(m.ops)}")
+    rc = 0
+    for op in m.ops:
+        src = resolve_source(args.bundle, op)
+        if op.slot == entry_weights.ADDRESS:
+            try:
+                print(f"  [clean] {op.slot} <- {op.source}: {len(entry_weights.check(src))} tensors")
+            except entry_weights.EntryWeightsError as exc:
+                print(f"  [VIOLATIONS] {op.slot} <- {op.source}\n      {exc}")
+                rc = 2
+            continue
+        result = scan_path(src)
+        # Reported separately from the policy scan: a compilability defect means
+        # the bundle is broken, not that it is hostile. Both are fatal to the
+        # submission, and catching the second here saves a miner a full
+        # evaluation cycle that could only ever have ended in FAIL.
+        build = scan_compilability_path(src)
+        if result.ok and build.ok:
+            status = "clean"
+        elif not result.ok:
+            status = "VIOLATIONS"
+        else:
+            status = "BROKEN KERNEL"
+        print(f"  [{status}] {op.slot} <- {op.source}")
+        for v in result.violations:
+            print(f"      {v}")
+            rc = 2
+        for v in build.violations:
+            print(f"      {v}")
+            rc = 2
+    # Recursive guard: catch a vendored/extra .py the per-op (entry-only) scan misses, and
+    # (fail-closed, manifest now loaded) any file that's neither a scanned .py, a declared
+    # file, nor benign metadata — e.g. an undeclared .cu or a stray .so.
+    # Exact file match, not startswith: a prefix filter would also drop violations in
+    # e.g. "kernels/silu.py_evil.py" because it string-prefixes "kernels/silu.py".
+    op_sources = {op.source for op in m.ops}
+    extra = [v for v in scan_tree(args.bundle, declared=declared_files(args.bundle, m)).violations
+             if v.split(":", 1)[0] not in op_sources]
+    if extra:
+        print("  [VIOLATIONS] vendored/extra/undeclared files (recursive scan):")
+        for v in extra:
+            print(f"      {v}")
+        rc = 2
+    return rc
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from goldsplit.miner_check import verify_nodes
+
+    return verify_nodes(args.bundle)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from goldsplit.chain.archive import DEFAULT_VALIDATOR_ARCHIVE_PREFIX
+    from goldsplit.chain.publish import DEFAULT_BUNDLE_KEY_PREFIX
+
+    p = argparse.ArgumentParser(
+        prog="goldsplit",
+        description=(
+            "Goldsplit validator harness.\n"
+            "\n"
+            "Commands by workflow:\n"
+            "  develop a bundle (miner) ... scan, verify, check\n"
+            "  submit on-chain (miner) .... chain-register, chain-package,\n"
+            "                               chain-publish, chain-submit, chain-status\n"
+            "  referee + settlement ....... chain-validate, chain-snapshot\n"
+            "  environment checks ......... compat, chain-compat\n"
+            "\n"
+            "New to Goldsplit? Start with docs/miner-guide/overview.md."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("compat", help="check our sglang integration points survived an upgrade")
+    sp.add_argument("--sglang-version", help="exact version from the arena's runtime authority")
+    sp.set_defaults(func=cmd_compat)
+
+    sp = sub.add_parser("chain-compat",
+                        help="check the installed bittensor SDK exposes the chain API we use")
+    sp.set_defaults(func=cmd_chain_compat)
+
+    sp = sub.add_parser(
+        "model-provision",
+        help=(
+            "seal a clean exact model tree into a content-addressed external receipt "
+            "(transient cache paths are rejected)"
+        ),
+    )
+    sp.add_argument("model_root")
+    sp.add_argument("publication_root")
+    sp.add_argument("--expected-content-digest")
+    sp.add_argument("--workers", type=int, default=4)
+    sp.set_defaults(func=cmd_model_provision)
+
+    sp = sub.add_parser(
+        "set-weights",
+        help="control-plane reconcile of the transactional global reward projection",
+    )
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", default="finney",
+                    help="named network or an explicit wss:// endpoint URL")
+    sp.add_argument(
+        "--fallback-endpoint",
+        action="append",
+        default=None,
+        dest="fallback_endpoints",
+        help=(
+            "backup wss:// endpoint if --network is unavailable or has discarded "
+            "historical state; repeatable"
+        ),
+    )
+    sp.add_argument("--wallet", default="default")
+    sp.add_argument("--hotkey", default="default")
+    sp.add_argument(
+        "--wallet-path",
+        default="",
+        help=(
+            "optional Bittensor wallets root (passed to bt.Wallet path=); "
+            "omit to use the SDK default wallet directory"
+        ),
+    )
+    sp.add_argument(
+        "--half-life-blocks",
+        type=int,
+        default=None,
+        help="emissions half-life in blocks (required)",
+    )
+    sp.add_argument(
+        "--refresh-blocks",
+        type=int,
+        default=None,
+        help="publication refresh cadence in blocks (required)",
+    )
+    sp.add_argument(
+        "--reconcile-only",
+        action="store_true",
+        help=(
+            "confirm only from exact authoritative readback; never construct or invoke "
+            "a signer; a stale historical pending confirmation exits 3 with "
+            "refresh_due=True, while other submission/refresh cases fail"
+        ),
+    )
+    sp.add_argument(
+        "--validator-hotkey",
+        default="",
+        help=(
+            "public validator hotkey required by --reconcile-only and usable for a "
+            "signer-free --release-hold"
+        ),
+    )
+    sp.add_argument(
+        "--release-hold",
+        default="",
+        metavar="REASON",
+        help="append an audited release of the current held publication; does not submit",
+    )
+    sp.add_argument(
+        "--burn-hotkey",
+        default="",
+        help=(
+            "all-uncrowned bootstrap only: project the full pool to this registered "
+            "hotkey (the subnet owner's burn registration) instead of failing closed; "
+            "refused the moment any crown or active reward claim exists"
+        ),
+    )
+    sp.add_argument(
+        "--burn-to-subnet-owner",
+        action="store_true",
+        help=(
+            "all-uncrowned bootstrap: resolve the subnet-owner burn sink from "
+            "chain and publish the full pool to it through the durable "
+            "intent/pending/confirmed journal with require_current_crown=False; "
+            "refuses the moment any crown, active claim, or activated "
+            "composition exists in the intake DB, and refuses a foreign "
+            "in-flight journal head; does not publish shared weight offers; "
+            "usable with --dry-run or --watch"
+        ),
+    )
+    sp.add_argument(
+        "--watch",
+        action="store_true",
+        help=(
+            "keep the signer process reconciling and refreshing this policy; "
+            "with --burn-to-subnet-owner or --burn-hotkey the loop stops with a "
+            "typed refusal once settlement authority exists — restart without "
+            "the burn flag after the first CROWN"
+        ),
+    )
+    sp.add_argument(
+        "--interval",
+        type=float,
+        default=60.0,
+        help="seconds between --watch passes (default: 60)",
+    )
+    sp.add_argument(
+        "--weight-offer-path",
+        default="",
+        help=(
+            "local atomic JSON path for the current publishable WeightProjection "
+            "(default: <intake-db>.current_weights.json); also published to the "
+            "configured object store for the separate serve-weights process"
+        ),
+    )
+    _add_object_store_args(sp)
+    sp.add_argument("--dry-run", action="store_true",
+                    help="build + print the (uids, weights) payload, do NOT submit")
+    sp.set_defaults(func=cmd_set_weights)
+
+    sp = sub.add_parser(
+        "serve-weights",
+        help=(
+            "serve the current weight offer (from a swappable object store) to "
+            "validators that currently hold validator_permit; run on cheap "
+            "compute separate from eval"
+        ),
+    )
+    sp.add_argument(
+        "--intake-db",
+        default="",
+        help="only used for the local-file fallback path when no object store is set",
+    )
+    sp.add_argument(
+        "--weight-offer-path",
+        default="",
+        help="local-file fallback when --object-store-provider is unset",
+    )
+    _add_object_store_args(sp)
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument(
+        "--network",
+        default="finney",
+        help="named network or an explicit wss:// endpoint URL",
+    )
+    sp.add_argument("--wallet", default="default")
+    sp.add_argument("--hotkey", default="default")
+    sp.add_argument(
+        "--wallet-path",
+        default="",
+        help=(
+            "optional Bittensor wallets root for the HTTP authority hotkey "
+            "(omit for the SDK default directory)"
+        ),
+    )
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8080)
+    sp.add_argument(
+        "--max-skew-seconds",
+        type=int,
+        default=60,
+        help="accepted timestamp skew for signed requests (default: 60)",
+    )
+    sp.add_argument(
+        "--push-credentials",
+        default="",
+        help=(
+            "path to rotatable HMAC credentials enabling PUT /v1/current-weights "
+            "from the eval host (or GOLDSPLIT_WEIGHT_PUSH_CREDENTIALS / "
+            "GOLDSPLIT_WEIGHT_PUSH_KEY); omit to disable push"
+        ),
+    )
+    sp.set_defaults(func=cmd_serve_weights)
+
+    sp = sub.add_parser(
+        "mint-push-credentials",
+        help="create or rotate HMAC credentials for eval → serve-weights push",
+    )
+    sp.add_argument(
+        "--path",
+        required=True,
+        help="credentials JSON path (mode 0600); share only with eval + serve host",
+    )
+    sp.add_argument(
+        "--credential-id",
+        default="",
+        help="optional stable id for the new secret (default: push-<unix-ts>)",
+    )
+    sp.add_argument(
+        "--retire-active",
+        action="store_true",
+        help="when rotating into an existing file, retire every currently active secret",
+    )
+    sp.set_defaults(func=cmd_mint_push_credentials)
+
+    sp = sub.add_parser(
+        "mint-weight-gateway",
+        help=(
+            "create a dedicated serve-weights HTTP authority wallet (separate "
+            "from follower/chain signers) and optionally mint push credentials"
+        ),
+    )
+    sp.add_argument(
+        "--wallet-path",
+        required=True,
+        help="Bittensor wallets root to create (e.g. /var/lib/goldsplit/wallets)",
+    )
+    sp.add_argument("--wallet", default="gateway", help="wallet name (default: gateway)")
+    sp.add_argument(
+        "--hotkey",
+        default="authority",
+        help="hotkey name used only to sign HTTP responses (default: authority)",
+    )
+    sp.add_argument(
+        "--secrets-out",
+        default="",
+        help=(
+            "mode-0600 JSON path for cold/hot mnemonics "
+            "(default: <wallet-path>/<wallet>/<hotkey>.mnemonics.json)"
+        ),
+    )
+    sp.add_argument(
+        "--manifest-out",
+        default="",
+        help=(
+            "mode-0600 JSON path for the public authority ss58 + deploy hints "
+            "(default: <wallet-path>/<wallet>/AUTHORITY.json)"
+        ),
+    )
+    sp.add_argument(
+        "--push-credentials",
+        default="",
+        help="optional path to also mint eval→serve HMAC push credentials",
+    )
+    sp.add_argument(
+        "--credential-id",
+        default="",
+        help="optional push credential id (default: push-<unix-ts>)",
+    )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "overwrite an existing gateway hotkey; when --push-credentials "
+            "points at an existing file, retire active secrets and append a new one"
+        ),
+    )
+    sp.set_defaults(func=cmd_mint_weight_gateway)
+
+    sp = sub.add_parser(
+        "follow-weights",
+        help=(
+            "fetch the shared current weights and publish them on-chain via the "
+            "commit-reveal reconciler (signer role; not the eval host)"
+        ),
+    )
+    sp.add_argument(
+        "--url",
+        required=True,
+        help="base URL of the authority serve-weights endpoint (no path suffix)",
+    )
+    sp.add_argument(
+        "--journal-db",
+        default="chain_intake/follow_weights.sqlite3",
+        help="local exclusive journal DB for this follower's publication state",
+    )
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument(
+        "--network",
+        default="finney",
+        help="named network or an explicit wss:// endpoint URL",
+    )
+    sp.add_argument(
+        "--fallback-endpoint",
+        action="append",
+        default=None,
+        dest="fallback_endpoints",
+        help=(
+            "backup wss:// endpoint if --network is unavailable or has discarded "
+            "historical state; repeatable"
+        ),
+    )
+    sp.add_argument("--wallet", default="default")
+    sp.add_argument("--hotkey", default="default")
+    sp.add_argument(
+        "--wallet-path",
+        default="",
+        help=(
+            "optional Bittensor wallets root for the follower signer "
+            "(omit for the SDK default directory)"
+        ),
+    )
+    sp.add_argument("--refresh-blocks", type=int, required=True)
+    sp.add_argument(
+        "--expected-authority",
+        default="",
+        help=(
+            "hotkey that must sign serve-weights responses; when empty, resolve "
+            "and pin the current subnet-owner burn hotkey from chain"
+        ),
+    )
+    sp.add_argument(
+        "--max-skew-seconds",
+        type=int,
+        default=60,
+        help="accepted timestamp skew for signed responses (default: 60)",
+    )
+    sp.add_argument(
+        "--watch",
+        action="store_true",
+        help="keep fetching and reconciling on --interval",
+    )
+    sp.add_argument(
+        "--interval",
+        type=float,
+        default=60.0,
+        help="seconds between --watch passes (default: 60)",
+    )
+    sp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="fetch + exercise reconciler dry-run; do not submit",
+    )
+    sp.set_defaults(func=cmd_follow_weights)
+
+    # ---- chain: miner submission + the validator loop ----
+    sp = sub.add_parser("chain-package",
+                        help="encrypt a bundle for hosting; prints the content hash to commit")
+    sp.add_argument("bundle")
+    sp.add_argument("--out", default=None, help="archive path (default <bundle>.tar.gz)")
+    sp.add_argument("--encrypt-for", default=None, help="validator public key (default: published key)")
+    sp.set_defaults(func=cmd_chain_package)
+
+    sp = sub.add_parser(
+        "chain-publish",
+        help=(
+            "miner: package a bundle, publish it from the miner's S3-compatible "
+            "bucket, and verify the encrypted download"
+        ),
+    )
+    sp.add_argument("bundle")
+    sp.add_argument("--encrypt-for", default=None, help="validator public key (default: published key)")
+    sp.add_argument("--out", default=None, help="archive path (default <bundle>.tar.gz)")
+    _add_object_store_args(
+        sp,
+        include_offer_opts=False,
+        bucket_help="miner-owned bucket (or GOLDSPLIT_OBJECT_STORE_BUCKET)",
+        prefix_help=f"content-addressed key prefix (default {DEFAULT_BUNDLE_KEY_PREFIX})",
+    )
+    sp.add_argument(
+        "--public-base-url",
+        default="",
+        help=(
+            "optional HTTPS bucket/CDN base; the content-addressed key is appended"
+        ),
+    )
+    sp.add_argument(
+        "--create-bucket",
+        action="store_true",
+        help="create the named miner bucket if it does not exist",
+    )
+    sp.add_argument(
+        "--verify-timeout",
+        type=float,
+        default=60.0,
+        help="absolute anonymous validator-fetch verification timeout (default: 60)",
+    )
+    sp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="package and print the planned object/URL without remote changes",
+    )
+    sp.set_defaults(func=cmd_chain_publish)
+
+    sp = sub.add_parser("chain-submit",
+                        help="miner: commit a bundle (hash + fetch URL) on-chain via "
+                             "timelock commit-reveal")
+    sp.add_argument("bundle")
+    sp.add_argument("--url", required=True, help="where the validator fetches the tar.gz")
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", required=True,
+                    help="named network or an explicit wss:// endpoint URL")
+    sp.add_argument("--wallet", default="default")
+    sp.add_argument("--hotkey", default="default", help="the MINER hotkey name")
+    sp.add_argument("--blocks-until-reveal", type=int, default=10,
+                    help="timelock length; the payload is unreadable until then")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="build + print the payload, do NOT sign or submit")
+    sp.set_defaults(func=cmd_chain_submit)
+
+    sp = sub.add_parser("chain-status",
+                        help="subnet snapshot: block, neurons, permits, revealed submissions")
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", required=True)
+    sp.add_argument("--wallet", default=None, help="also report this wallet's uid/permit")
+    sp.add_argument("--hotkey", default="default")
+    sp.set_defaults(func=cmd_chain_status)
+
+    sp = sub.add_parser(
+        "chain-reservation-status",
+        help=(
+            "operator: read one durable reservation, queue position, typed outcome, "
+            "and retained evidence without taking the validator write lock"
+        ),
+    )
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    selectors = sp.add_mutually_exclusive_group(required=True)
+    selectors.add_argument("--reservation-id", default="")
+    selectors.add_argument("--content-hash", default="")
+    selectors.add_argument(
+        "--miner-hotkey",
+        default="",
+        help="exact miner hotkey; refuses when it matches more than one reservation",
+    )
+    sp.add_argument(
+        "--audit-log",
+        default="",
+        help="optional redacted chain-audit JSONL to attach matching UTC chronology",
+    )
+    sp.add_argument("--json", action="store_true", help="emit canonical compact JSON")
+    sp.set_defaults(func=cmd_chain_reservation_status)
+
+    sp = sub.add_parser(
+        "chain-miner-report",
+        help=(
+            "every retained submission for one miner hotkey, each with its typed "
+            "outcome, stated cause, and next step"
+        ),
+    )
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    sp.add_argument("--miner-hotkey", required=True)
+    sp.add_argument(
+        "--evidence-root",
+        action="append",
+        default=[],
+        help=(
+            "a retained qualification evidence store to reopen; repeatable, one "
+            "per worker generation. Renders what each attempt measured and what "
+            "every GPU did with the kernel, from the bytes the verdict rests on"
+        ),
+    )
+    sp.add_argument(
+        "--remote-spool-root",
+        action="append",
+        default=[],
+        help="retained VM remote-worker spool; repeat for preserved worker epochs",
+    )
+    sp.add_argument("--json", action="store_true", help="emit canonical compact JSON")
+    sp.set_defaults(func=cmd_chain_miner_report)
+
+    sp = sub.add_parser(
+        "chain-evaluation-lease",
+        help="run one sealed, one-shot evaluation-lease store operation",
+    )
+    sp.add_argument("--config", required=True, help="absolute sealed config JSON path")
+    lease_ops = sp.add_subparsers(dest="lease_operation", required=True)
+    lease_ops.add_parser("preview", help="read the next canonical FIFO member IDs")
+    lease_ops.add_parser("claim", help="claim the next canonical FIFO lease")
+    requeue_expired = lease_ops.add_parser(
+        "requeue-expired",
+        help="readmit one sealed validator-downtime cohort with a fresh SLA window",
+    )
+    requeue_expired.add_argument("--authority", required=True)
+    sp.set_defaults(func=cmd_chain_evaluation_lease)
+
+    sp = sub.add_parser("chain-validate",
+                        help="finalized reveal -> private fetch -> immutable worker publication")
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", required=True)
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    sp.add_argument("--private-root", default="chain_intake/private",
+                    help="validator-private 0700/0600 fetch storage")
+    sp.add_argument("--publication-root", default="chain_intake/worker",
+                    help="immutable 0555/0444 worker-readable publication storage")
+    sp.add_argument(
+        "--audit-log",
+        default="chain_intake/chain-audit.jsonl",
+        help=(
+            "redacted append-only pass journal "
+            "(default chain_intake/chain-audit.jsonl)"
+        ),
+    )
+    sp.add_argument("--interval", type=float, default=60.0, help="seconds between passes")
+    sp.add_argument("--once", action="store_true", help="single pass, then exit")
+    sp.set_defaults(func=cmd_chain_validate)
+
+    sp = sub.add_parser(
+        "chain-snapshot",
+        help=(
+            "validator: publish a private online SQLite/evidence/bundle recovery "
+            "snapshot to S3-compatible storage"
+        ),
+    )
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    sp.add_argument(
+        "--audit-log",
+        default="chain_intake/chain-audit.jsonl",
+        help="redacted chain audit journal to include when present",
+    )
+    sp.add_argument(
+        "--sealed-input",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help=(
+            "explicit validator-owned sealed-input root to include; repeatable "
+            "(models/images are never discovered automatically)"
+        ),
+    )
+    _add_object_store_args(
+        sp,
+        include_offer_opts=False,
+        bucket_help="private validator bucket (or GOLDSPLIT_OBJECT_STORE_BUCKET)",
+        prefix_help=(
+            f"private archive key prefix (default {DEFAULT_VALIDATOR_ARCHIVE_PREFIX}; "
+            "env GOLDSPLIT_VALIDATOR_ARCHIVE_PREFIX)"
+        ),
+    )
+    sp.set_defaults(func=cmd_chain_snapshot)
+
+    sp = sub.add_parser(
+        "chain-snapshot-verify",
+        help=(
+            "validator: download and semantically reopen one private recovery "
+            "snapshot"
+        ),
+    )
+    sp.add_argument("--manifest-key", required=True)
+    sp.add_argument(
+        "--restore-root",
+        default="",
+        help="optional fresh private staging path; omitted means temporary verification",
+    )
+    _add_object_store_args(
+        sp,
+        include_offer_opts=False,
+        bucket_help="private validator bucket (or GOLDSPLIT_OBJECT_STORE_BUCKET)",
+        prefix_help=(
+            f"private archive key prefix (default {DEFAULT_VALIDATOR_ARCHIVE_PREFIX}; "
+            "env GOLDSPLIT_VALIDATOR_ARCHIVE_PREFIX)"
+        ),
+    )
+    sp.set_defaults(func=cmd_chain_snapshot_verify)
+
+    sp = sub.add_parser(
+        "chain-release-hold",
+        help=(
+            "operator: return one held or no-decision reservation to its queue "
+            "with a stated reason; never signs, settles, or crowns"
+        ),
+    )
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", required=True)
+    sp.add_argument("--intake-db", default="chain_intake/intake.sqlite3")
+    sp.add_argument("--reservation-id", required=True)
+    sp.add_argument("--reason", required=True, help="bounded operator audit reason")
+    sp.set_defaults(func=cmd_chain_release_hold)
+
+    sp = sub.add_parser("chain-register",
+                        help="register this hotkey on a subnet (burned_register; needs "
+                             "the coldkey password) + preflight")
+    sp.add_argument("--netuid", type=int, required=True)
+    sp.add_argument("--network", required=True)
+    sp.add_argument("--wallet", default="default")
+    sp.add_argument("--hotkey", default="default")
+    sp.set_defaults(func=cmd_chain_register)
+
+    sp = sub.add_parser("scan", help="static policy scan of a bundle")
+    sp.add_argument("bundle")
+    sp.set_defaults(func=cmd_scan)
+
+    sp = sub.add_parser(
+        "explain", help="say in plain language what happened to an evaluated bundle",
+        epilog=("examples:\n"
+                "  # the product an operator publishes for one evaluation\n"
+                "  goldsplit explain qualification-product.json\n"
+                "  # or the collection a validator kept, which embeds the product\n"
+                "  goldsplit explain collected-result.json\n"
+                "  # a failed run that produced no product\n"
+                "  goldsplit explain --evidence-dir retained-run/"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("product", nargs="?", help="path to an evaluation product JSON")
+    sp.add_argument("--log", default=None,
+                    help="retained worker stderr for this run; adds what each rank "
+                         "actually did (loaded, ran, how often, in a captured graph, "
+                         "or why the call routed to stock instead)")
+    sp.add_argument("--evidence-dir", default=None,
+                    help="retained run directory; reads worker *.stderr artifacts, "
+                         "including failures that produced no product")
+    sp.set_defaults(func=cmd_explain)
+
+    sp = sub.add_parser(
+        "verify", help="static scan and interface smoke for a node bundle",
+        epilog=("examples:\n"
+                "  goldsplit verify examples/miner_node_identity\n"
+                "  # node numerical checks need the published image and model\n"
+                "  goldsplit check --help"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("bundle")
+    sp.set_defaults(func=cmd_verify)
+
+    from goldsplit.miner_check import add_parser
+
+    add_parser(sub)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

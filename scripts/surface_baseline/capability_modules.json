@@ -1,0 +1,3 @@
+{
+ "modules": ["goldsplit.eval.b300_qualification_capabilities","goldsplit.eval.tokenizer_identity"]
+}

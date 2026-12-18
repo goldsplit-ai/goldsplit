@@ -1,0 +1,102 @@
+{
+  "_meta": {
+    "generated_at_commit": "ad36a75",
+    "purpose": "Refactor D durable-format goldens (synthetic inputs)",
+    "python": "3.12.11"
+  },
+  "families": {
+    "request_plan": {
+      "primary": {
+        "canonical": "{\"artifacts\":[{\"role\":\"qualification_payload\",\"sha256\":\"239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5\",\"size\":10},{\"role\":\"candidate_publication\",\"sha256\":\"62453d6b464fa8149789710c6fbd132b6aaf54648fdc0f1201b372d2ab69674c\",\"size\":20}],\"created_at_unix\":1700000000,\"credential_digest\":\"d38a0274032394aebf5bff4cbe17247db0c1d0d55ed2b24813751db05d8fe952\",\"deadline_unix\":1700003600,\"lease\":{\"claimed_block\":0,\"expires_block\":1,\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"}],\"owner\":\"validator\",\"stage\":\"qualification\"},\"plan_digest\":\"69363b769cf3bee5febfac21de5ce00aefca7a4e844915cbceb0fc5af6d8fd89\",\"queued_at_unix_ns\":1700000000000000000,\"registration_digest\":\"29c9c30e0604515ced98b3d14fd88751a8f8e4b9bc69d483a67a257c14ab79fb\",\"remote_request\":{\"auth_tag\":\"b178c92487b4c1977ffb7409a21a58a184e529c81a831bc9b9197db88d148fae\",\"body\":{\"candidates\":[{\"attempt\":1,\"candidate_digest\":\"e1c8e86389b85c0c9dbed86038e64da0c379e4bebd43c4ae179c5f0f1dc0a9fc\",\"publication\":{\"address_digest\":\"6caabefc19f92a841fa07d33ae6297c3d6ab4248d21202f8f0c270e8d3201ab9\",\"content_hash\":\"f5f407039a541f436b458d62e94a5ccf2991e23e1b71dc40663bbd2e2cc463ed\",\"directories\":[],\"files\":[{\"path\":\"bundle.bin\",\"sha256\":\"410f42c9402902a8eb753df4f40666527297f82ba9f09891f750625ac3032b33\",\"size\":1}],\"publication_digest\":\"43d850a42b88f28a6234bb73d2adb4defd461afce876b92ee2e5766a483049ff\",\"schema\":\"goldsplit.worker-bundle-publication.v1\"},\"reservation\":{\"arrival_order\":0,\"finalized_block\":1,\"finalized_event_index\":0,\"finalized_event_subindex\":0,\"hotkey\":\"golden-hotkey-0\",\"reservation_digest\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\",\"selected_delta_digest\":\"6181c64eaac8e7d5835182c507fff31ab5b70897f29360f6a850c4dd0af9e97d\",\"submission_digest\":\"02aa023f56745435117081e0cbd16803e84a5ba01f479406e5ef38d3236468a8\",\"target_id\":\"target-a\",\"target_members\":[\"component\"]}}],\"incumbent_stack_digest\":\"b21f7e04be5b6f854b9286a3fc6f776a97b4f97f4abdcd0d29fd5b1021218714\",\"incumbent_tree_digest\":\"cc100248b9c447a91e703b06dc7c704bad14a3798369961992c25559bba7cbaf\",\"kind\":\"qualification_work\",\"qualification_policy_digest\":\"e192462f9022f2b477f73cdbe9e6c9f891ebcfdc2b4ed4f8ddd7b1ff107ee6a6\",\"schema_version\":2,\"screen_lane\":\"primary\",\"service_digest\":\"9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\"},\"body_kind\":\"qualification_work\",\"body_sha256\":\"a385f5a8f9ac61aa0c47646ccd7bf716cf2b7c28df2fe6b518be0134cdd41192\",\"claimed_block\":0,\"credential_id\":\"golden-credential\",\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"}],\"owner\":\"validator\",\"ready_epoch\":0,\"ready_receipt_digest\":\"91e9c1f32bec3747f898cc62ad2e27042e3fb2fc6311dc75d77e62cdc9f77b5e\",\"request_digest\":\"755e2128ea75f3cdb131850ef561cbd22dbd9243b654bbda8dc946071a49c45e\",\"schema_version\":2,\"service_identity\":\"golden-arena@9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\",\"stage\":\"qualification\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_readiness_digest\":\"fe452423fc2d6d9bc4fef68666931fbc439467fc93a08db51c3ea3964e7e77ed\"},\"request_id\":\"31717b5775a20b3b97d78fca0547ae4ff5c94872e9bd055ad7c34d849fbff518\",\"schema\":\"goldsplit-qualification-request-plan-v1\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_epoch\":\"11111111111111111111111111111111\"}",
+        "digest": "69363b769cf3bee5febfac21de5ce00aefca7a4e844915cbceb0fc5af6d8fd89",
+        "extras": {
+          "lease": {
+            "claimed_block": 0,
+            "expires_block": 1,
+            "generation": 1,
+            "initial_expires_block": 1,
+            "lease_id": "b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37",
+            "members": [
+              {
+                "prior_status": "published",
+                "reservation_id": "45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de"
+              }
+            ],
+            "owner": "validator",
+            "stage": "qualification"
+          },
+          "remote_request_digest": "755e2128ea75f3cdb131850ef561cbd22dbd9243b654bbda8dc946071a49c45e",
+          "request_id": "31717b5775a20b3b97d78fca0547ae4ff5c94872e9bd055ad7c34d849fbff518",
+          "sqlite_blob_sha256": "a6ee48cfc7fbcde47be386c2928cbdb4e8475f760f618d432b08640573f4c111"
+        },
+        "inputs": {
+          "candidates": 1,
+          "expires_block": 1,
+          "screen_lane": "primary"
+        }
+      },
+      "renewed_lease": {
+        "canonical": "{\"artifacts\":[{\"role\":\"qualification_payload\",\"sha256\":\"239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5\",\"size\":10},{\"role\":\"candidate_publication\",\"sha256\":\"62453d6b464fa8149789710c6fbd132b6aaf54648fdc0f1201b372d2ab69674c\",\"size\":20}],\"created_at_unix\":1700000000,\"credential_digest\":\"d38a0274032394aebf5bff4cbe17247db0c1d0d55ed2b24813751db05d8fe952\",\"deadline_unix\":1700003600,\"lease\":{\"claimed_block\":0,\"expires_block\":9,\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"}],\"owner\":\"validator\",\"stage\":\"qualification\"},\"plan_digest\":\"ef1f19bef2401b2878a5ad21a4a8323d5d0d03cd02bdfbdf355e36fb7b5a6255\",\"queued_at_unix_ns\":1700000000000000000,\"registration_digest\":\"29c9c30e0604515ced98b3d14fd88751a8f8e4b9bc69d483a67a257c14ab79fb\",\"remote_request\":{\"auth_tag\":\"b178c92487b4c1977ffb7409a21a58a184e529c81a831bc9b9197db88d148fae\",\"body\":{\"candidates\":[{\"attempt\":1,\"candidate_digest\":\"e1c8e86389b85c0c9dbed86038e64da0c379e4bebd43c4ae179c5f0f1dc0a9fc\",\"publication\":{\"address_digest\":\"6caabefc19f92a841fa07d33ae6297c3d6ab4248d21202f8f0c270e8d3201ab9\",\"content_hash\":\"f5f407039a541f436b458d62e94a5ccf2991e23e1b71dc40663bbd2e2cc463ed\",\"directories\":[],\"files\":[{\"path\":\"bundle.bin\",\"sha256\":\"410f42c9402902a8eb753df4f40666527297f82ba9f09891f750625ac3032b33\",\"size\":1}],\"publication_digest\":\"43d850a42b88f28a6234bb73d2adb4defd461afce876b92ee2e5766a483049ff\",\"schema\":\"goldsplit.worker-bundle-publication.v1\"},\"reservation\":{\"arrival_order\":0,\"finalized_block\":1,\"finalized_event_index\":0,\"finalized_event_subindex\":0,\"hotkey\":\"golden-hotkey-0\",\"reservation_digest\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\",\"selected_delta_digest\":\"6181c64eaac8e7d5835182c507fff31ab5b70897f29360f6a850c4dd0af9e97d\",\"submission_digest\":\"02aa023f56745435117081e0cbd16803e84a5ba01f479406e5ef38d3236468a8\",\"target_id\":\"target-a\",\"target_members\":[\"component\"]}}],\"incumbent_stack_digest\":\"b21f7e04be5b6f854b9286a3fc6f776a97b4f97f4abdcd0d29fd5b1021218714\",\"incumbent_tree_digest\":\"cc100248b9c447a91e703b06dc7c704bad14a3798369961992c25559bba7cbaf\",\"kind\":\"qualification_work\",\"qualification_policy_digest\":\"e192462f9022f2b477f73cdbe9e6c9f891ebcfdc2b4ed4f8ddd7b1ff107ee6a6\",\"schema_version\":2,\"screen_lane\":\"primary\",\"service_digest\":\"9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\"},\"body_kind\":\"qualification_work\",\"body_sha256\":\"a385f5a8f9ac61aa0c47646ccd7bf716cf2b7c28df2fe6b518be0134cdd41192\",\"claimed_block\":0,\"credential_id\":\"golden-credential\",\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"}],\"owner\":\"validator\",\"ready_epoch\":0,\"ready_receipt_digest\":\"91e9c1f32bec3747f898cc62ad2e27042e3fb2fc6311dc75d77e62cdc9f77b5e\",\"request_digest\":\"755e2128ea75f3cdb131850ef561cbd22dbd9243b654bbda8dc946071a49c45e\",\"schema_version\":2,\"service_identity\":\"golden-arena@9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\",\"stage\":\"qualification\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_readiness_digest\":\"fe452423fc2d6d9bc4fef68666931fbc439467fc93a08db51c3ea3964e7e77ed\"},\"request_id\":\"11eab504bd26c333465c90233f7f5cff4634a3564ed149e5ad1e39e607b45a69\",\"schema\":\"goldsplit-qualification-request-plan-v1\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_epoch\":\"11111111111111111111111111111111\"}",
+        "digest": "ef1f19bef2401b2878a5ad21a4a8323d5d0d03cd02bdfbdf355e36fb7b5a6255",
+        "extras": {
+          "lease": {
+            "claimed_block": 0,
+            "expires_block": 9,
+            "generation": 1,
+            "initial_expires_block": 1,
+            "lease_id": "b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37",
+            "members": [
+              {
+                "prior_status": "published",
+                "reservation_id": "45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de"
+              }
+            ],
+            "owner": "validator",
+            "stage": "qualification"
+          },
+          "remote_request_digest": "755e2128ea75f3cdb131850ef561cbd22dbd9243b654bbda8dc946071a49c45e",
+          "request_id": "11eab504bd26c333465c90233f7f5cff4634a3564ed149e5ad1e39e607b45a69",
+          "sqlite_blob_sha256": "5e465339b417f7bb67bd82890d13582959e879d2869761cfcca399e16cce9a22"
+        },
+        "inputs": {
+          "candidates": 1,
+          "expires_block": 9,
+          "screen_lane": "primary"
+        }
+      },
+      "two_member": {
+        "canonical": "{\"artifacts\":[{\"role\":\"qualification_payload\",\"sha256\":\"239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5\",\"size\":10},{\"role\":\"candidate_publication\",\"sha256\":\"62453d6b464fa8149789710c6fbd132b6aaf54648fdc0f1201b372d2ab69674c\",\"size\":20},{\"role\":\"candidate_publication\",\"sha256\":\"99ba975b0a78b5445405c92a93a47e017b62fd9f30ecdc068a88a7fa71b70788\",\"size\":21}],\"created_at_unix\":1700000000,\"credential_digest\":\"d38a0274032394aebf5bff4cbe17247db0c1d0d55ed2b24813751db05d8fe952\",\"deadline_unix\":1700003600,\"lease\":{\"claimed_block\":0,\"expires_block\":1,\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"},{\"prior_status\":\"published\",\"reservation_id\":\"ad328029ab6ebb75f5726a6276406d7e9db2c5936819ddb9157d03ff1c9ab223\"}],\"owner\":\"validator\",\"stage\":\"qualification\"},\"plan_digest\":\"9faeefbf6c5f1b7f82277ea009712e7bd5bf1aeb2861a8cda86a6d42f4732bff\",\"queued_at_unix_ns\":1700000000000000000,\"registration_digest\":\"29c9c30e0604515ced98b3d14fd88751a8f8e4b9bc69d483a67a257c14ab79fb\",\"remote_request\":{\"auth_tag\":\"86720c4814c8888824c2ad4a78ebcd8154ca84bbad77a2ec4af49cc3932141f0\",\"body\":{\"candidates\":[{\"attempt\":1,\"candidate_digest\":\"e1c8e86389b85c0c9dbed86038e64da0c379e4bebd43c4ae179c5f0f1dc0a9fc\",\"publication\":{\"address_digest\":\"6caabefc19f92a841fa07d33ae6297c3d6ab4248d21202f8f0c270e8d3201ab9\",\"content_hash\":\"f5f407039a541f436b458d62e94a5ccf2991e23e1b71dc40663bbd2e2cc463ed\",\"directories\":[],\"files\":[{\"path\":\"bundle.bin\",\"sha256\":\"410f42c9402902a8eb753df4f40666527297f82ba9f09891f750625ac3032b33\",\"size\":1}],\"publication_digest\":\"43d850a42b88f28a6234bb73d2adb4defd461afce876b92ee2e5766a483049ff\",\"schema\":\"goldsplit.worker-bundle-publication.v1\"},\"reservation\":{\"arrival_order\":0,\"finalized_block\":1,\"finalized_event_index\":0,\"finalized_event_subindex\":0,\"hotkey\":\"golden-hotkey-0\",\"reservation_digest\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\",\"selected_delta_digest\":\"6181c64eaac8e7d5835182c507fff31ab5b70897f29360f6a850c4dd0af9e97d\",\"submission_digest\":\"02aa023f56745435117081e0cbd16803e84a5ba01f479406e5ef38d3236468a8\",\"target_id\":\"target-a\",\"target_members\":[\"component\"]}},{\"attempt\":1,\"candidate_digest\":\"75fe67e12b67c9808cf626592d1421f6f6d5abc1203c2d8e3cdbb47061e4755d\",\"publication\":{\"address_digest\":\"e5d8a9d96019c1f15e89df098ec0c06de8fcacafca7cda8d1e9b91e7601cba1b\",\"content_hash\":\"b2ec5e56fec140d3e70928024416d4c3017cc2af1a89beae512805f2ac10685a\",\"directories\":[],\"files\":[{\"path\":\"bundle.bin\",\"sha256\":\"f28db616a65659106863747701bf9ab987f4a2dc2bc7c0b1d65dcc2a23e9a742\",\"size\":1}],\"publication_digest\":\"5a7d0cb7a242c17148f4a5b57771101c8fc5348d32f3facc6d7eb004d7857853\",\"schema\":\"goldsplit.worker-bundle-publication.v1\"},\"reservation\":{\"arrival_order\":1,\"finalized_block\":2,\"finalized_event_index\":1,\"finalized_event_subindex\":0,\"hotkey\":\"golden-hotkey-1\",\"reservation_digest\":\"ad328029ab6ebb75f5726a6276406d7e9db2c5936819ddb9157d03ff1c9ab223\",\"selected_delta_digest\":\"76414e139af72d0af453a3daece867dfb9d80f1b181e40bbcf6d827638093094\",\"submission_digest\":\"dcb83442c9f7063303544bf2959a878dedc4be9cbe66c18fe0407d1b85e91921\",\"target_id\":\"target-a\",\"target_members\":[\"component\"]}}],\"incumbent_stack_digest\":\"b21f7e04be5b6f854b9286a3fc6f776a97b4f97f4abdcd0d29fd5b1021218714\",\"incumbent_tree_digest\":\"cc100248b9c447a91e703b06dc7c704bad14a3798369961992c25559bba7cbaf\",\"kind\":\"qualification_work\",\"qualification_policy_digest\":\"e192462f9022f2b477f73cdbe9e6c9f891ebcfdc2b4ed4f8ddd7b1ff107ee6a6\",\"schema_version\":2,\"screen_lane\":\"primary\",\"service_digest\":\"9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\"},\"body_kind\":\"qualification_work\",\"body_sha256\":\"2e5dd5df88beb6cb8e5620dc94e84f48c13ac6a732aafb27b3f6105270bcedd5\",\"claimed_block\":0,\"credential_id\":\"golden-credential\",\"generation\":1,\"initial_expires_block\":1,\"lease_id\":\"b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37\",\"members\":[{\"prior_status\":\"published\",\"reservation_id\":\"45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de\"},{\"prior_status\":\"published\",\"reservation_id\":\"ad328029ab6ebb75f5726a6276406d7e9db2c5936819ddb9157d03ff1c9ab223\"}],\"owner\":\"validator\",\"ready_epoch\":0,\"ready_receipt_digest\":\"91e9c1f32bec3747f898cc62ad2e27042e3fb2fc6311dc75d77e62cdc9f77b5e\",\"request_digest\":\"b255c9b04cb5bdc57922ebe81d79060960d7f8d721e185bfd174139992555eb6\",\"schema_version\":2,\"service_identity\":\"golden-arena@9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280\",\"stage\":\"qualification\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_readiness_digest\":\"fe452423fc2d6d9bc4fef68666931fbc439467fc93a08db51c3ea3964e7e77ed\"},\"request_id\":\"82b1bfe8f7c3617706e19337d20b3d4f5c7ba598d2ee35cf1917343317ce2e5f\",\"schema\":\"goldsplit-qualification-request-plan-v1\",\"transport_identity_digest\":\"433e36c88ad1b665d4d5b037c4c5d8ab7bdef28f82248fdea23b332d5d8a615c\",\"worker_epoch\":\"11111111111111111111111111111111\"}",
+        "digest": "9faeefbf6c5f1b7f82277ea009712e7bd5bf1aeb2861a8cda86a6d42f4732bff",
+        "extras": {
+          "lease": {
+            "claimed_block": 0,
+            "expires_block": 1,
+            "generation": 1,
+            "initial_expires_block": 1,
+            "lease_id": "b544a7686d1186680a9d8f24ff542b00d8ae60da4dd2613a38f6292a8337cc37",
+            "members": [
+              {
+                "prior_status": "published",
+                "reservation_id": "45c33a0d3e0165b5eeb8302a5f17289076756fad7f40dfe9fc3b5d7b1a1b69de"
+              },
+              {
+                "prior_status": "published",
+                "reservation_id": "ad328029ab6ebb75f5726a6276406d7e9db2c5936819ddb9157d03ff1c9ab223"
+              }
+            ],
+            "owner": "validator",
+            "stage": "qualification"
+          },
+          "remote_request_digest": "b255c9b04cb5bdc57922ebe81d79060960d7f8d721e185bfd174139992555eb6",
+          "request_id": "82b1bfe8f7c3617706e19337d20b3d4f5c7ba598d2ee35cf1917343317ce2e5f",
+          "sqlite_blob_sha256": "49009d58cfa7563a1c0987c4eb92d83d34cb8e393cf2aebf95ec00d73de57b07"
+        },
+        "inputs": {
+          "candidates": 2,
+          "expires_block": 1,
+          "screen_lane": "primary"
+        }
+      }
+    }
+  }
+}

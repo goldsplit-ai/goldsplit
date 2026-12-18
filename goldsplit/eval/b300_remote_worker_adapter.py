@@ -1,0 +1,743 @@
+"""Fixed authenticated evaluation codec for the Goldsplit B300 worker service.
+
+The pod service supervises exactly one instance of this adapter per
+commissioned epoch.  The adapter authenticates the path-free
+``RemoteEvaluationRequest``, reconstructs the immutable candidate publication
+under a content-addressed pod root, invokes the commissioned B300 worker, and
+emits one canonical authenticated ``response.json``.  The CPU independently
+reopens the typed product before committing the durable lease.
+
+Qualification is the only stage.  It executes only when construction receives
+the reviewed qualification capabilities or one exact
+``B300RemoteQualificationCommission`` carrying the sealed deployment
+authorities; each authenticated request materializes its leased cohort's
+publications and derives one ``B300RemoteQualificationAdapter`` from that
+fixed commission.
+
+No request field can select a command, module, executable, environment,
+source, or output path.  All filesystem coordinates come from one closed
+:class:`AdapterPaths`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from goldsplit.chain.evaluation_coordinator import WorkerReadiness
+    from goldsplit.chain.publication import WorkerBundlePublication
+    from goldsplit.eval.b300_mainnet_worker import B300MainnetWorker
+    from goldsplit.eval.b300_qualification_deployment import (
+        B300QualificationConstructionAuthority,
+        B300QualificationDeployment,
+    )
+    from goldsplit.eval.b300_remote_qualification_adapter import (
+        B300RemoteQualificationAdapter,
+    )
+
+from goldsplit.chain.remote_worker_registration import (
+    registration_credential,
+    registration_transport_identity,
+    verify_ready_receipt,
+    verify_registration,
+)
+from goldsplit.chain.remote_worker_execution_marker import publish_resident_entry
+from goldsplit.chain.remote_worker_spool import (
+    SCHEMA_ADAPTER_COMMAND,
+    SCHEMA_ADAPTER_CONTROL,
+    artifact_for_role,
+    load_json,
+    spool_canonical_json,
+    strict_json_object,
+    verify_request,
+    RemoteWorkerError,
+)
+from goldsplit.eval.b300_publication_intake import (
+    resolve_cohort_publications,
+)
+from goldsplit.eval.remote_run_forensics import (
+    JOURNAL_NAME,
+    append_event as append_run_event,
+    bind_request,
+    exception_record,
+    journal_path,
+)
+
+
+class AdapterError(RuntimeError):
+    """The fixed adapter could not authenticate or execute evaluation work."""
+
+
+class AdapterRequestFailed(AdapterError):
+    """One authenticated request failed before it could touch the resident lane."""
+
+    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+        super().__init__(message)
+        self.request_id = request_id
+
+
+class AdapterEpochFailed(AdapterError):
+    """The commissioned runtime can no longer safely accept another request."""
+
+
+@dataclass(frozen=True)
+class AdapterPaths:
+    """Closed filesystem contract for one installed adapter epoch."""
+
+    registration: Path
+    ready_receipt: Path
+    credential: Path
+    publication_root: Path
+    processing_root: Path
+    results_root: Path
+    continuation_root: Path
+    commissioned_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if name == "commissioned_root" and value is None:
+                continue
+            if not isinstance(value, Path) or not value.is_absolute():
+                raise AdapterError(f"adapter {name} path must be an absolute Path")
+
+
+@dataclass(frozen=True)
+class B300RemoteQualificationCommission:
+    """Fixed authorities which derive one candidate-local adapter per request."""
+
+    deployment: B300QualificationDeployment
+    construction: B300QualificationConstructionAuthority
+    readiness: WorkerReadiness
+
+    def __post_init__(self) -> None:
+        from goldsplit.chain.evaluation_coordinator import WorkerReadiness
+        from goldsplit.eval.b300_qualification_deployment import (
+            B300QualificationConstructionAuthority,
+            B300QualificationDeployment,
+        )
+
+        if (
+            type(self.deployment) is not B300QualificationDeployment
+            or type(self.construction)
+            is not B300QualificationConstructionAuthority
+            or type(self.readiness) is not WorkerReadiness
+        ):
+            raise AdapterError(
+                "qualification commission authorities are not exactly typed"
+            )
+
+    def adapter_for(
+        self,
+        publications: tuple[WorkerBundlePublication, ...],
+        continuation_store,
+        *,
+        worker: B300MainnetWorker | None = None,
+    ) -> B300RemoteQualificationAdapter:
+        from goldsplit.chain.publication import WorkerBundlePublication
+        from goldsplit.eval.b300_remote_qualification_adapter import (
+            B300RemoteQualificationAdapter,
+            B300WorkerBundleResolver,
+        )
+        from goldsplit.eval.qualification_continuation import (
+            QualificationContinuationStore,
+        )
+
+        if (
+            type(publications) is not tuple
+            or not publications
+            or any(
+                type(row) is not WorkerBundlePublication for row in publications
+            )
+            or type(continuation_store) is not QualificationContinuationStore
+        ):
+            raise AdapterError(
+                "qualification publications or continuation store is not exactly typed"
+            )
+        arguments = (
+            self.deployment,
+            self.construction,
+            self.readiness,
+            # The resolver's contract is one canonical digest-sorted mapping;
+            # cohort wire order is arrival order and must be canonicalized here.
+            B300WorkerBundleResolver(
+                tuple(sorted(publications, key=lambda row: row.digest))
+            ),
+            continuation_store,
+        )
+        if worker is None:
+            return B300RemoteQualificationAdapter(*arguments)
+        return B300RemoteQualificationAdapter(*arguments, worker)
+
+
+def _closed_path(raw: object, root: Path, label: str, *, temporary: bool) -> Path:
+    if not isinstance(raw, str):
+        raise AdapterError(f"{label} is not a path string")
+    path = Path(raw)
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_parent = path.parent.resolve(strict=True)
+    except OSError as exc:
+        raise AdapterError(f"{label} parent is unavailable: {exc}") from None
+    if (
+        not path.is_absolute()
+        or resolved_parent != resolved_root
+        or (
+            temporary
+            and not (
+                path.name.startswith(".")
+                and len(path.name.split(".")) == 3
+                and len(path.name.split(".")[1]) == 64
+                and all(
+                    character in "0123456789abcdef"
+                    for character in path.name.split(".")[1]
+                )
+                and path.name.split(".")[2].isdigit()
+            )
+        )
+        or (
+            not temporary
+            and (
+                len(path.name) != 64
+                or any(
+                    character not in "0123456789abcdef" for character in path.name
+                )
+            )
+        )
+    ):
+        raise AdapterError(f"{label} is outside its fixed content-addressed root")
+    return path
+
+
+class AdapterRuntime:
+    """One commissioned worker process retained across sequential requests."""
+
+    def __init__(
+        self,
+        paths: AdapterPaths,
+        qualification_commission: B300RemoteQualificationCommission | None = None,
+        *,
+        qualification_capabilities: object | None = None,
+    ) -> None:
+        if type(paths) is not AdapterPaths:
+            raise AdapterError("adapter paths are not exactly typed")
+        if (
+            qualification_commission is not None
+            and type(qualification_commission)
+            is not B300RemoteQualificationCommission
+        ):
+            raise AdapterError("qualification commission is not exactly typed")
+        if (
+            qualification_commission is not None
+            and qualification_capabilities is not None
+        ):
+            raise AdapterError(
+                "qualification commission and capabilities are mutually exclusive"
+            )
+        if qualification_capabilities is not None:
+            from goldsplit.eval.b300_qualification_commission import (
+                B300QualificationCapabilities,
+            )
+
+            if type(qualification_capabilities) is not B300QualificationCapabilities:
+                raise AdapterError(
+                    "qualification capabilities are not exactly typed"
+                )
+        if qualification_commission is None and qualification_capabilities is None:
+            raise AdapterError(
+                "qualification authority is required: supply reviewed"
+                " qualification capabilities or one injected commission"
+            )
+        from goldsplit.eval.qualification_continuation import (
+            QualificationContinuationStore,
+        )
+
+        qualification_continuation_store = QualificationContinuationStore(
+            paths.continuation_root
+        )
+        qualification_continuation_store.checkpoint_root = paths.results_root.parent / "checkpoints"
+        registration = verify_registration(load_json(paths.registration))
+        ready = verify_ready_receipt(load_json(paths.ready_receipt))
+        if ready["receipt_digest"] != registration["ready_receipt_digest"]:
+            raise AdapterError("READY receipt differs from registration")
+
+        self.paths = paths
+        self.registration = registration
+        self.ready = ready
+        self.credential = registration_credential(registration, paths.credential)
+        self.identity = registration_transport_identity(registration)
+        self._commissioned_service = None
+        if qualification_capabilities is not None:
+            from goldsplit.eval.b300_qualification_commission import (
+                build_commissioned_b300_qualification_service,
+            )
+
+            service = build_commissioned_b300_qualification_service(
+                registration, ready, qualification_capabilities, commissioned_root=paths.commissioned_root
+            )
+            self._commissioned_service = service
+            self.worker = service.worker
+            self.qualification_commission = service.commission
+        elif qualification_commission is not None:
+            from goldsplit.eval.b300_mainnet_worker import B300MainnetWorker
+
+            commission_readiness = qualification_commission.readiness
+            worker_epoch = registration.get("worker_epoch")
+            if (
+                registration.get("worker_readiness")
+                != commission_readiness.to_dict()
+                or registration.get("worker_readiness_digest")
+                != commission_readiness.digest
+                or ready.get("receipt_digest")
+                != commission_readiness.ready_receipt_digest
+                or type(worker_epoch) is not str
+                or len(worker_epoch) != 32
+                or any(char not in "0123456789abcdef" for char in worker_epoch)
+                or int(worker_epoch, 16) != commission_readiness.ready_epoch
+            ):
+                raise AdapterError(
+                    "injected qualification commission differs from registered READY"
+                )
+            self.worker = B300MainnetWorker(
+                qualification_commission.deployment.manifest,
+                qualification_commission.deployment.authorities,
+                qualification_commission.readiness,
+            )
+            self.qualification_commission = qualification_commission
+        self.qualification_continuation_store = qualification_continuation_store
+        self.closed = False
+
+    def verify_current(self) -> None:
+        registration = verify_registration(load_json(self.paths.registration))
+        ready = verify_ready_receipt(load_json(self.paths.ready_receipt))
+        if registration != self.registration or ready != self.ready:
+            raise AdapterError("commissioned registration or READY authority changed")
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._commissioned_service is not None:
+            self._commissioned_service.close()
+        else:
+            self.worker.close()
+
+    def qualification_adapter_for(
+        self,
+        publications: tuple[WorkerBundlePublication, ...],
+        screen_lane: str,
+    ) -> B300RemoteQualificationAdapter:
+        """Bind one request cohort to its exact commissioned lane orientation."""
+
+        commission = self.qualification_commission
+        continuation_store = self.qualification_continuation_store
+        service = self._commissioned_service
+        if service is not None:
+            return service.adapter_for(
+                publications,
+                continuation_store,
+                screen_lane,
+            )
+        if commission.deployment.screen_lane != screen_lane:
+            raise AdapterError(
+                "qualification request differs from injected commission stage"
+            )
+        return commission.adapter_for(
+            publications,
+            continuation_store,
+            worker=self.worker,
+        )
+
+
+def run_with_runtime(
+    request_dir: Path,
+    result_dir: Path,
+    runtime: AdapterRuntime,
+) -> None:
+    request_id = request_dir.name.rsplit("-", 1)[-1]
+    journal = journal_path(result_dir)
+    append_run_event(journal, request_id, "adapter.runtime", "started")
+    if type(runtime) is not AdapterRuntime or runtime.closed:
+        raise AdapterEpochFailed("persistent adapter runtime is unavailable")
+    append_run_event(journal, request_id, "adapter.request", "started")
+    try:
+        runtime.verify_current()
+    except Exception as exc:
+        raise AdapterEpochFailed(
+            "commissioned adapter authority is no longer current"
+        ) from exc
+
+    from goldsplit.chain.remote_evaluation_dispatcher import seal_remote_response
+
+    # Everything in this block consumes only the per-request carrier.  It has
+    # not called the commissioned worker and therefore cannot have mutated the
+    # standing model.  Reject that request without sacrificing residency.
+    try:
+        outer = verify_request(
+            load_json(request_dir / "request.json"),
+            request_dir,
+            runtime.registration,
+            identity=runtime.identity,
+            credential=runtime.credential,
+        )
+        from goldsplit.chain.remote_evaluation_dispatcher import (
+            RemoteEvaluationRequest,
+            verify_remote_request,
+        )
+
+        stage = outer["lease"]["stage"]
+        if stage != "qualification":
+            raise AdapterError("adapter serves only qualification leases")
+        wire_value = load_json(
+            artifact_for_role(outer, request_dir, f"{stage}_payload"),
+            maximum=64 << 20,
+        )
+        wire = RemoteEvaluationRequest.from_dict(wire_value)
+        verify_remote_request(wire, runtime.identity, runtime.credential)
+        from goldsplit.chain.remote_worker_checkpoints import install_checkpoint
+
+        install_checkpoint(runtime, outer, request_dir, wire)
+        qualification_commission = runtime.qualification_commission
+        body = wire.body
+        from goldsplit.chain.qualification_request import require_commissioned_incumbent
+
+        require_commissioned_incumbent(body, qualification_commission.construction)
+        candidates = body["candidates"]
+        # Cohort size is enforced against the sealed manifest capacity by
+        # B300RemoteQualificationAdapter.run before any resident work.
+        publications = resolve_cohort_publications(
+            outer,
+            request_dir,
+            candidates,
+            runtime.paths.publication_root,
+        )
+        qualification_adapter = runtime.qualification_adapter_for(
+            publications,
+            body["screen_lane"],
+        )
+    except Exception as exc:
+        raise AdapterRequestFailed(
+            "request carrier/authentication/staging failed before resident work"
+        ) from exc
+    append_run_event(
+        journal, request_id, "adapter.request", "completed", evaluation_stage=stage
+    )
+
+    append_run_event(journal, request_id, "adapter.resident_entry", "started")
+    try:
+        publish_resident_entry(result_dir, outer)
+    except Exception as exc:
+        raise AdapterRequestFailed(
+            "resident-entry marker failed before resident work"
+        ) from exc
+    append_run_event(journal, request_id, "adapter.resident_entry", "completed")
+
+    # Once the worker is called, an exception is conservatively epoch-fatal:
+    # it may have followed resident mutation.  Typed result products, including
+    # NO_DECISION outcomes, complete normally through this path.
+    append_run_event(journal, request_id, f"adapter.{stage}", "started")
+    try:
+        try:
+            payload = qualification_adapter.run(wire)
+        finally:
+            qualification_adapter.close()
+        response = seal_remote_response(
+            wire, payload, runtime.identity, runtime.credential
+        )
+        output = result_dir / "response.json"
+        with output.open("xb") as handle:
+            handle.write(spool_canonical_json(response.to_dict()) + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(output, 0o400)
+    except Exception as exc:
+        raise AdapterEpochFailed(
+            "resident evaluation failed after entering commissioned worker"
+        ) from exc
+    append_run_event(journal, request_id, f"adapter.{stage}", "completed")
+    append_run_event(journal, request_id, "adapter.response", "completed")
+
+
+def _decode_command(raw: bytes) -> dict[str, object]:
+    if not raw or len(raw) > 64 * 1024 or not raw.endswith(b"\n"):
+        raise AdapterError("adapter command frame is malformed")
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise AdapterError(f"adapter command is invalid JSON: {exc}") from None
+    try:
+        value = strict_json_object(decoded)
+    except RemoteWorkerError as exc:
+        raise AdapterError(f"adapter command is invalid JSON: {exc}") from None
+    if raw != spool_canonical_json(value) + b"\n":
+        raise AdapterError("adapter command is not canonical JSON")
+    return value
+
+
+def _emit_control(
+    state: str,
+    request_id: str | None = None,
+    *,
+    output=None,
+    retired: bool = False,
+) -> None:
+    value: dict[str, object] = {
+        "schema": SCHEMA_ADAPTER_CONTROL,
+        "state": state,
+    }
+    if request_id is not None:
+        value["request_id"] = request_id
+    if retired:
+        value["retired"] = True
+    stream = sys.stdout.buffer if output is None else output
+    stream.write(spool_canonical_json(value) + b"\n")
+    stream.flush()
+
+
+def validated_command_paths(
+    raw: bytes, paths: AdapterPaths
+) -> tuple[str, Path, Path]:
+    command = _decode_command(raw)
+    if set(command) != {
+        "operation",
+        "request_dir",
+        "request_id",
+        "result_dir",
+        "schema",
+    } or command.get("schema") != SCHEMA_ADAPTER_COMMAND:
+        raise AdapterEpochFailed("adapter command fields are not closed")
+    if command.get("operation") != "evaluate":
+        raise AdapterEpochFailed("adapter command operation is unsupported")
+    request_id = command.get("request_id")
+    if (
+        not isinstance(request_id, str)
+        or len(request_id) != 64
+        or any(character not in "0123456789abcdef" for character in request_id)
+    ):
+        raise AdapterEpochFailed("adapter command request ID is malformed")
+    request_dir = _closed_path(
+        command.get("request_dir"),
+        paths.processing_root,
+        "request directory",
+        temporary=False,
+    )
+    result_dir = _closed_path(
+        command.get("result_dir"),
+        paths.results_root,
+        "result directory",
+        temporary=True,
+    )
+    if request_dir.name != request_id:
+        raise AdapterEpochFailed("adapter command names another request")
+    if (
+        request_dir.is_symlink()
+        or not request_dir.is_dir()
+        or result_dir.is_symlink()
+        or not result_dir.is_dir()
+        # The pod runner journals its own lifecycle rows into the shared
+        # per-request journal before handing the carrier over; anything else
+        # in the result dir is a stale collision.
+        or any(entry.name != JOURNAL_NAME for entry in result_dir.iterdir())
+    ):
+        raise AdapterRequestFailed(
+            "request/result carrier state is invalid", request_id=request_id
+        )
+    return request_id, request_dir, result_dir
+
+
+def serve_runtime(
+    runtime, paths: AdapterPaths, input_stream, control_output
+) -> int:
+    """Serve frames on exactly one runtime; never replace it in-process."""
+
+    _emit_control("ready", output=control_output)
+    for raw in input_stream:
+        request_id: str | None = None
+        result_dir: Path | None = None
+        try:
+            request_id, request_dir, result_dir = validated_command_paths(raw, paths)
+            with bind_request(result_dir, request_id):
+                try:
+                    run_with_runtime(request_dir, result_dir, runtime)
+                except BaseException as exc:
+                    append_run_event(
+                        journal_path(result_dir),
+                        request_id,
+                        "adapter.terminal",
+                        "failed",
+                        failure=exception_record(exc),
+                    )
+                    raise
+                append_run_event(
+                    journal_path(result_dir),
+                    request_id,
+                    "adapter.terminal",
+                    "completed",
+                )
+        except AdapterRequestFailed as exc:
+            request_id = request_id or exc.request_id
+            print(
+                "GOLDSPLIT-B300-ADAPTER-REQUEST-FAILED: "
+                f"request={request_id or 'unknown'} "
+                f"type={type(exc.__cause__ or exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _emit_control("request_failed", request_id, output=control_output)
+            continue
+        except Exception as exc:
+            traceback.print_exception(exc, file=sys.stderr)
+            print(
+                "GOLDSPLIT-B300-ADAPTER-EPOCH-FAILED: "
+                f"request={request_id or 'unknown'} "
+                f"type={type(exc.__cause__ or exc).__name__} "
+                f"detail={str(exc.__cause__ or exc)[:400]!r}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _emit_control("epoch_failed", request_id, output=control_output)
+            return 2
+        # The qualification's lane containers keep the GPUs after the
+        # verdict, so the next request's idle-envelope drain times out
+        # (2026-09-02/03: one ~5-minute infrastructure release per
+        # qualification transition).  Retire behind the durable result; the
+        # next request boots a fresh adapter on idle GPUs.
+        print(
+            "GOLDSPLIT-B300-ADAPTER-RETIRED: "
+            f"request={request_id} reason=qualification_completed",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            runtime.close()
+        except Exception as exc:
+            traceback.print_exception(exc, file=sys.stderr)
+            print(
+                "GOLDSPLIT-B300-ADAPTER-RETIRE-TEARDOWN-FAILED: "
+                f"request={request_id} "
+                f"type={type(exc.__cause__ or exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+        _emit_control(
+            "completed", request_id, output=control_output, retired=True
+        )
+        return 0
+    return 0
+
+
+def _load_qualification_capabilities(specifier: str, source_sha256: str):
+    """Load one private factory only after its exact source bytes verify."""
+
+    from goldsplit.eval.qualification_capability_loader import (
+        QualificationCapabilityLoadError,
+        load_qualification_capabilities,
+    )
+
+    try:
+        return load_qualification_capabilities(specifier, source_sha256)
+    except QualificationCapabilityLoadError as exc:
+        raise AdapterError(str(exc)) from None
+
+
+def _isolate_control_output():
+    """Keep native child stdout out of the adapter control protocol."""
+
+    control_fd = os.dup(sys.stdout.fileno())
+    os.set_inheritable(control_fd, False)
+    control_output = os.fdopen(control_fd, "wb", buffering=0)
+    try:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    except BaseException:
+        control_output.close()
+        raise
+    sys.stdout = sys.stderr
+    return control_output
+
+
+def _serve(paths: AdapterPaths, qualification_capabilities=None) -> int:
+    # Python-level redirection alone leaves fd 1 inherited by native children.
+    # Preserve a private control fd, then redirect fd 1 itself to diagnostics.
+    control_output = _isolate_control_output()
+    try:
+        runtime = AdapterRuntime(
+            paths, qualification_capabilities=qualification_capabilities
+        )
+        try:
+            return serve_runtime(runtime, paths, sys.stdin.buffer, control_output)
+        finally:
+            runtime.close()
+    finally:
+        control_output.close()
+
+
+def _adapter_paths(args: argparse.Namespace) -> AdapterPaths:
+    return AdapterPaths(**{
+        name: Path(value) if (value := getattr(args, name)) is not None else None
+        for name in AdapterPaths.__dataclass_fields__
+    })
+
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        required=True,
+        help="serve authenticated qualification requests from stdin (the only mode)",
+    )
+    parser.add_argument("--registration", required=True)
+    parser.add_argument("--ready-receipt", required=True)
+    parser.add_argument("--credential", required=True)
+    parser.add_argument("--publication-root", required=True)
+    parser.add_argument("--processing-root", required=True)
+    parser.add_argument("--results-root", required=True)
+    parser.add_argument("--continuation-root", required=True)
+    parser.add_argument(
+        "--commissioned-root",
+        help="absolute root emitted by deployment materialization",
+    )
+    parser.add_argument(
+        "--qualification-capabilities",
+        help=(
+            "top-level MODULE:ATTRIBUTE naming a reviewed zero-argument factory"
+            " returning B300QualificationCapabilities; requires the exact source"
+            " digest"
+        ),
+    )
+    parser.add_argument(
+        "--qualification-capabilities-sha256",
+        help="exact lowercase SHA-256 of the named qualification factory source",
+    )
+    args = parser.parse_args(argv)
+    if (args.qualification_capabilities is None) != (
+        args.qualification_capabilities_sha256 is None
+    ):
+        parser.error(
+            "--qualification-capabilities and"
+            " --qualification-capabilities-sha256 must be provided together"
+        )
+    paths = _adapter_paths(args)
+    capabilities = None
+    if args.qualification_capabilities is not None:
+        load_receipt = _load_qualification_capabilities(
+            args.qualification_capabilities,
+            args.qualification_capabilities_sha256,
+        )
+        capabilities = load_receipt.capabilities
+    return _serve(paths, capabilities)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except AdapterError as exc:
+        print(f"GOLDSPLIT-B300-ADAPTER-ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None

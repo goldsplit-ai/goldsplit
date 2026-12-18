@@ -1,0 +1,10 @@
+{
+ "adapter:cache": {"chokepoint":"create_tree_cache","integration":"sglang_cache","name":"cache","target_module":"sglang.srt.mem_cache.registry"},
+ "adapter:engine": {"chokepoint":"attr:Scheduler","integration":"sglang_engine","name":"engine","target_module":"sglang.srt.managers.scheduler"},
+ "adapter:nodes": {"chokepoint":"ModelRunner.load_model","integration":"sglang_nodes","name":"nodes","target_module":"sglang.srt.model_executor.model_runner"},
+ "adapter:order": {"chokepoint":"SchedulePlanner.calc_priority","integration":"sglang_order","name":"order","target_module":"sglang.srt.managers.schedule_policies.planner"},
+ "adapter:scheduler_gate": {"chokepoint":"run_scheduler_process","integration":"sglang_scheduler_gate","name":"scheduler_gate","target_module":"sglang.srt.managers.scheduler"},
+ "adapter:weights": {"chokepoint":"DefaultModelLoader._get_weights_iterator","integration":"sglang_weights","name":"weights","target_module":"sglang.srt.model_loader.loader"},
+ "adapter:weights_format": {"chokepoint":"_get_quantization_config","integration":"sglang_weights","name":"weights_format","target_module":"sglang.srt.model_loader.loader"},
+ "target_modules": ["sglang.srt.managers.schedule_policies.planner","sglang.srt.managers.scheduler","sglang.srt.mem_cache.registry","sglang.srt.model_executor.model_runner","sglang.srt.model_loader.loader"]
+}

@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "goldsplit-harness"
+version = "0.0.1"
+description = "Validator harness for an inference-throughput competition on SGLang and vLLM"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+# torch is required but intentionally NOT pinned here: install the build that
+# matches the validator's CUDA/SGLang environment first, then `pip install -e .`.
+dependencies = [
+  "PyNaCl>=1.6.2,<2",
+  # Python 3.11+ has tomllib in the stdlib; 3.10 needs the same parser API.
+  "tomli>=2; python_version<'3.11'",
+]
+
+[project.optional-dependencies]
+# CPU dry-run / laptop development: pulls in the torch the core deliberately
+# leaves unpinned (a GPU box gets its torch from the sglang/CUDA install
+# instead — see docs/dev/gpu-setup.md). `pip install -e ".[cpu,dev]"` is the
+# documented no-GPU quickstart. Note: on Linux the default torch wheel bundles
+# CUDA libs (heavier download); for a lean CPU-only install do
+# `pip install torch --index-url https://download.pytorch.org/whl/cpu` first.
+cpu = ["torch"]
+dev = ["pytest>=7", "ruff==0.12.7", "httpx>=0.24"]
+dashboard = ["fastapi>=0.100", "uvicorn>=0.23", "Pillow>=10.0"]
+# Multi-turn replay and tokenizer dependencies.
+replay = ["aiohttp>=3.9,<4", "transformers>=4.51"]
+# S3-compatible object stores (Hippius / AWS / MinIO). boto3 is Apache-2.0.
+object-store = ["boto3>=1.34"]
+
+[project.scripts]
+goldsplit = "goldsplit.cli:main"
+
+[tool.setuptools]
+license-files = ["LICENSE", "NOTICE"]
+
+[tool.setuptools.package-data]
+"goldsplit" = ["vendor_provenance.json"]
+"goldsplit.eval" = ["seccomp_moby_v0_2_1.json"]
+
+# Installs the Goldsplit seam inside every SGLang process (incl. the spawned
+# scheduler that runs the model). This is validator-owned code. Select it with
+# SGLANG_PLUGINS=goldsplit (the eval harness sets this automatically).
+[project.entry-points."sglang.srt.plugins"]
+goldsplit = "goldsplit.integrations.sglang_plugin:register"
+
+# Installs the Goldsplit seam inside every vLLM process (driver, EngineCore,
+# and model workers). Select it with VLLM_PLUGINS=goldsplit (the eval harness
+# sets this automatically when GOLDSPLIT_ENGINE_BACKEND=vllm).
+[project.entry-points."vllm.general_plugins"]
+goldsplit = "goldsplit.integrations.vllm_plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["goldsplit*"]
+exclude = ["sglang*", "examples*", "tests*"]
+
+[tool.ruff]
+# Miner bundles are scanner inputs, not a harness style surface.
+extend-exclude = ["examples"]
+
+[tool.ruff.lint]
+# Correctness-only floor (pyflakes + runtime syntax): violations of these
+# rules are always defects. Formatting and import-sorting are deliberately
+# not enforced yet.
+select = ["F", "E9"]

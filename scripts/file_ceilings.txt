@@ -1,0 +1,24 @@
+# Reviewed line ceilings for every tracked Python file at or above 900 lines.
+# A listed file may only shrink. An unlisted file that reaches the band must be
+# added here in the same diff and justified in review, or split. check_loc_ratchet.py
+goldsplit/chain/__init__.py 1254
+goldsplit/chain/archive.py 1346
+goldsplit/chain/evaluation_recovery_store.py 1124
+goldsplit/chain/intake.py 2905
+goldsplit/chain/remote_worker_pod_service.py 1106
+goldsplit/chain/remote_worker_request_plan.py 925
+goldsplit/chain/remote_worker_spool.py 926
+goldsplit/chain/weight_share.py 1411
+goldsplit/cli.py 2195
+goldsplit/engine_tree.py 1561
+goldsplit/eval/b300_deployment.py 1244
+goldsplit/eval/device_state.py 1453
+goldsplit/eval/native_artifact.py 1209
+goldsplit/eval/oci_backend.py 1692
+goldsplit/eval/oci_process.py 1685
+goldsplit/eval/oci_session_protocol.py 1091
+goldsplit/eval/qualification_runner.py 2098
+goldsplit/eval/runtime_preflight.py 1080
+goldsplit/patchers/build_cuda_ext.py 1202
+tests/test_chain_intake.py 1578
+tests/test_recoverable_qualification_dispatcher.py 932

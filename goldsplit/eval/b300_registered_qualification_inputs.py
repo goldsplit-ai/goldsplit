@@ -1,0 +1,608 @@
+"""Sealed authorities consumed by the registered B300 qualification factory."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from dataclasses import dataclass
+from dataclasses import field as dc_field
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+from goldsplit._strict import require_digest
+from goldsplit.engine_tree import MaterializedEngineTree
+from goldsplit.eval.b300_qualification_deployment import registered_b300_target_ids
+from goldsplit.eval.calibration import (
+    CalibrationContext,
+    CalibrationManifest,
+    CalibrationThresholdPolicy,
+    reopen_calibration_evidence,
+)
+from goldsplit.eval.crossover_runtime import ResidentSpeedPolicy
+from goldsplit.eval.engine_launch import EngineLaunchSpec, TrustedLaunchBinding
+from goldsplit.eval.evidence_store import EvidenceArtifactRef
+from goldsplit.eval.marginal_runtime import MaterializedArmBinding
+from goldsplit.eval.oci_backend import TrustedArenaModelMountReceipt
+from goldsplit.eval.oci_outer_session import SessionExecutionPlan
+from goldsplit.eval.oci_session_protocol import ROW_FLOOR_PPM
+from goldsplit.eval.qualification import ReferenceManifest
+from goldsplit.stack_identity import canonical_digest
+from goldsplit.stack_manifest import (
+    EvaluationStackContext,
+    EvaluationStackManifest,
+)
+from goldsplit.target_catalog import TargetCatalog, TargetKind
+
+
+POLICY_SCHEMA = "goldsplit.eval.b300-registered-qualification-policy.v2"
+FACTORY_SCHEMA = "goldsplit.eval.b300-registered-qualification-factory.v2"
+RESOLVER_SCHEMA = "goldsplit.eval.b300-registered-profile-resolver.v2"
+ATTRIBUTION_SCHEMA = "goldsplit.eval.b300-finalized-proposal-attribution.v1"
+AUDIT_SEED_DOMAIN = b"goldsplit-b300-registered-audit-seed-v1\0"
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+
+
+class B300RegisteredQualificationError(RuntimeError):
+    """A submitted bundle differs from sealed registered-target authority."""
+
+
+def _digest(value: object, field: str) -> str:
+    return require_digest(
+        value,
+        field=field,
+        error=B300RegisteredQualificationError,
+    )
+
+
+def _positive(value: object, field: str, *, minimum: int = 1) -> int:
+    if type(value) is not int or value < minimum:
+        raise B300RegisteredQualificationError(
+            f"{field} must be an integer >= {minimum}"
+        )
+    return value
+
+
+def _identifier(value: object, field: str) -> str:
+    if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None:
+        raise B300RegisteredQualificationError(f"{field} is not canonical")
+    return value
+
+
+def _canonical_private_root(value: object, field: str) -> Path:
+    try:
+        root = Path(value)  # type: ignore[arg-type]
+    except TypeError:
+        raise B300RegisteredQualificationError(f"{field} is not path-like") from None
+    posix = PurePosixPath(root.as_posix())
+    if (
+        not root.is_absolute()
+        or not posix.is_absolute()
+        or root != Path(posix.as_posix())
+        or "." in posix.parts
+        or ".." in posix.parts
+    ):
+        raise B300RegisteredQualificationError(
+            f"{field} is not one canonical absolute path"
+        )
+    try:
+        before = root.lstat()
+        resolved = root.resolve(strict=True)
+        after = resolved.lstat()
+    except OSError as exc:
+        raise B300RegisteredQualificationError(
+            f"{field} is unavailable: {exc}"
+        ) from None
+    owner = os.geteuid() if hasattr(os, "geteuid") else after.st_uid
+    if (
+        root != resolved
+        or stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISDIR(before.st_mode)
+        or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+        or after.st_uid != owner
+        or stat.S_IMODE(after.st_mode) != 0o700
+    ):
+        raise B300RegisteredQualificationError(
+            f"{field} must be a validator-owned, nonsymlink mode-0700 directory"
+        )
+    return root
+
+
+@dataclass(frozen=True)
+class B300MemberContractProjection:
+    """One singleton member's declared-math authority."""
+
+    slot_id: str
+    target_spec_digest: str
+    contract_digest: str
+    verification_profile_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "slot_id", _identifier(self.slot_id, "member slot ID"))
+        for field in ("target_spec_digest", "contract_digest"):
+            object.__setattr__(self, field, _digest(getattr(self, field), field))
+        object.__setattr__(
+            self,
+            "verification_profile_id",
+            _identifier(self.verification_profile_id, "verification profile ID"),
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "contract_digest": self.contract_digest,
+            "slot_id": self.slot_id,
+            "target_spec_digest": self.target_spec_digest,
+            "verification_profile_id": self.verification_profile_id,
+        }
+
+
+@dataclass(frozen=True)
+class B300RegisteredTargetProjection:
+    """Catalog-derived target identity plus exact ordered member contracts."""
+
+    target_id: str
+    target_spec_digest: str
+    kind: str
+    members: tuple[str, ...]
+    member_contracts: tuple[B300MemberContractProjection, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_id", _identifier(self.target_id, "target ID"))
+        object.__setattr__(
+            self,
+            "target_spec_digest",
+            _digest(self.target_spec_digest, "target-spec digest"),
+        )
+        if self.kind != TargetKind.SLOT.value:
+            raise B300RegisteredQualificationError("target kind is not registered")
+        members = tuple(self.members)
+        contracts = tuple(self.member_contracts)
+        if (
+            type(self.members) is not tuple
+            or not members
+            or members != tuple(sorted(set(members)))
+            or any(_identifier(row, "target member") != row for row in members)
+            or type(self.member_contracts) is not tuple
+            or any(type(row) is not B300MemberContractProjection for row in contracts)
+            or tuple(row.slot_id for row in contracts) != members
+            or members != (self.target_id,)
+        ):
+            raise B300RegisteredQualificationError(
+                "registered target member-contract projection is not canonical"
+            )
+        object.__setattr__(self, "members", members)
+        object.__setattr__(self, "member_contracts", contracts)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "member_contracts": [row.to_dict() for row in self.member_contracts],
+            "members": list(self.members),
+            "target_id": self.target_id,
+            "target_spec_digest": self.target_spec_digest,
+        }
+
+
+def registered_b300_member_contract_projection(
+    catalog: TargetCatalog,
+    target_ids: tuple[str, ...],
+) -> tuple[B300RegisteredTargetProjection, ...]:
+    """Project one arena's registered targets into ordered graph authorities."""
+
+    if type(catalog) is not TargetCatalog:
+        raise B300RegisteredQualificationError(
+            "qualification target catalog is not exact"
+        )
+    try:
+        observed_ids = registered_b300_target_ids(catalog, target_ids)
+    except (TypeError, ValueError) as exc:
+        raise B300RegisteredQualificationError(
+            f"registered B300 target catalog is malformed: {exc}"
+        ) from None
+    projection = []
+    for target_id in observed_ids:
+        spec = catalog.require(target_id)
+        member_rows = []
+        for member_id in spec.members:
+            member_spec = catalog.require(member_id)
+            contract = member_spec.contract_ref
+            if (
+                member_spec.kind is not TargetKind.SLOT
+                or member_spec.members != (member_id,)
+                or contract is None
+            ):
+                raise B300RegisteredQualificationError(
+                    f"registered member {member_id!r} lacks a singleton contract"
+                )
+            member_rows.append(
+                B300MemberContractProjection(
+                    member_id,
+                    catalog.target_spec_digest(member_id),
+                    catalog.contract_digest(member_id),
+                    contract.verification_profile_id,
+                )
+            )
+        projection.append(
+            B300RegisteredTargetProjection(
+                target_id,
+                catalog.target_spec_digest(target_id),
+                spec.kind.value,
+                spec.members,
+                tuple(member_rows),
+            )
+        )
+    return tuple(projection)
+
+
+def registered_b300_profile_resolver_digest(
+    target: B300RegisteredTargetProjection,
+    *,
+    builder_source_digest: str,
+) -> str:
+    """Bind one resolver to its builder and full target/member projection."""
+
+    if type(target) is not B300RegisteredTargetProjection:
+        raise B300RegisteredQualificationError(
+            "profile resolver target projection is not exact"
+        )
+    return canonical_digest(
+        RESOLVER_SCHEMA,
+        {
+            "builder_source_digest": _digest(
+                builder_source_digest, "builder source digest"
+            ),
+            "target_authority": target.to_dict(),
+        },
+    )
+
+
+@dataclass(frozen=True)
+class B300RegisteredQualificationPolicy:
+    """Candidate-independent policy for the exact registered target catalog."""
+
+    catalog_digest: str
+    model_profile_key: str
+    target_spec_digests: tuple[tuple[str, str], ...]
+    target_contract_projection: tuple[B300RegisteredTargetProjection, ...]
+    verification_policy_digest: str
+    nll_tail_threshold: str
+    tokens_per_prompt: int
+    select_count: int
+    audit_sample_rate_ppm: int = 1_000_000
+    audit_minimum_calls: int = 32
+    audit_max_new_tokens: int = 2
+    audit_toplogprobs_num: int = 1
+    # Registered controls whose speed non-PASS still reaches the audit (never T).
+    audit_control_delta_digests: tuple[str, ...] = ()
+    # The node audit's per-row floor (SlotAuditControl.row_floor_ppm), sealed per arena.
+    audit_row_floor_ppm: int = ROW_FLOOR_PPM
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "catalog_digest", _digest(self.catalog_digest, "catalog digest")
+        )
+        object.__setattr__(
+            self,
+            "model_profile_key",
+            _identifier(self.model_profile_key, "model profile key"),
+        )
+        rows = tuple(self.target_spec_digests)
+        projection = tuple(self.target_contract_projection)
+        registered_ids = tuple(target for target, _ in rows)
+        if (
+            type(self.target_spec_digests) is not tuple
+            or not registered_ids
+            or registered_ids != tuple(sorted(set(registered_ids)))
+            or len({target for target, _ in rows}) != len(rows)
+            or type(self.target_contract_projection) is not tuple
+            or any(type(row) is not B300RegisteredTargetProjection for row in projection)
+            or tuple(row.target_id for row in projection) != registered_ids
+            or tuple((row.target_id, row.target_spec_digest) for row in projection)
+            != rows
+        ):
+            raise B300RegisteredQualificationError(
+                "registered target authorities do not exactly cover the catalog"
+            )
+        checked = tuple(
+            (target, _digest(digest, f"{target} target-spec digest"))
+            for target, digest in rows
+        )
+        object.__setattr__(self, "target_spec_digests", checked)
+        object.__setattr__(self, "target_contract_projection", projection)
+        object.__setattr__(
+            self,
+            "verification_policy_digest",
+            _digest(self.verification_policy_digest, "verification_policy_digest"),
+        )
+        if not isinstance(self.nll_tail_threshold, str):
+            raise B300RegisteredQualificationError(
+                "NLL tail threshold must be a canonical decimal string"
+            )
+        # QualificationProfile performs the complete decimal/range validation;
+        # these integers are validated here before any candidate is inspected.
+        object.__setattr__(
+            self,
+            "tokens_per_prompt",
+            _positive(self.tokens_per_prompt, "tokens per prompt"),
+        )
+        object.__setattr__(
+            self, "select_count", _positive(self.select_count, "select count", minimum=2)
+        )
+        rate = _positive(
+            self.audit_sample_rate_ppm,
+            "audit sample rate",
+        )
+        if rate > 1_000_000:
+            raise B300RegisteredQualificationError(
+                "audit sample rate exceeds one million ppm"
+            )
+        object.__setattr__(self, "audit_sample_rate_ppm", rate)
+        for field in (
+            "audit_minimum_calls",
+            "audit_max_new_tokens",
+            "audit_toplogprobs_num",
+        ):
+            object.__setattr__(self, field, _positive(getattr(self, field), field))
+        controls = tuple(self.audit_control_delta_digests)
+        if controls != tuple(sorted({_digest(row, "audit control delta") for row in controls})):
+            raise B300RegisteredQualificationError("audit control deltas are not canonical")
+        object.__setattr__(self, "audit_control_delta_digests", controls)
+        if _positive(self.audit_row_floor_ppm, "audit row floor") > 400_000:
+            raise B300RegisteredQualificationError("audit row floor exceeds the 40% ceiling")
+
+    @classmethod
+    def seal(
+        cls,
+        catalog: TargetCatalog,
+        *,
+        registered_target_ids: tuple[str, ...],
+        model_profile_key: str,
+        verification_policy_digest: str,
+        nll_tail_threshold: str,
+        tokens_per_prompt: int,
+        select_count: int,
+        audit_sample_rate_ppm: int = 1_000_000,
+        audit_minimum_calls: int = 32,
+        audit_max_new_tokens: int = 2,
+        audit_toplogprobs_num: int = 1,
+        audit_control_delta_digests: tuple[str, ...] = (),
+        audit_row_floor_ppm: int = ROW_FLOOR_PPM,
+    ) -> "B300RegisteredQualificationPolicy":
+        if type(catalog) is not TargetCatalog:
+            raise B300RegisteredQualificationError(
+                "qualification target catalog is not exact"
+            )
+        projection = registered_b300_member_contract_projection(
+            catalog, registered_target_ids
+        )
+        rows = tuple((row.target_id, row.target_spec_digest) for row in projection)
+        return cls(
+            catalog.digest,
+            model_profile_key,
+            rows,
+            projection,
+            verification_policy_digest,
+            nll_tail_threshold,
+            tokens_per_prompt,
+            select_count,
+            audit_sample_rate_ppm,
+            audit_minimum_calls,
+            audit_max_new_tokens,
+            audit_toplogprobs_num,
+            audit_control_delta_digests,
+            audit_row_floor_ppm,
+        )
+
+    def require_catalog(self, catalog: TargetCatalog) -> None:
+        if type(catalog) is not TargetCatalog or catalog.digest != self.catalog_digest:
+            raise B300RegisteredQualificationError(
+                "registered qualification catalog is stale"
+            )
+        observed = tuple(
+            (target, catalog.target_spec_digest(target))
+            for target in self.registered_target_ids
+        )
+        if observed != self.target_spec_digests:
+            raise B300RegisteredQualificationError(
+                "registered target specifications are stale"
+            )
+        if (
+            registered_b300_member_contract_projection(
+                catalog, self.registered_target_ids
+            )
+            != self.target_contract_projection
+        ):
+            raise B300RegisteredQualificationError(
+                "registered target member-contract authority is stale"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "audit_max_new_tokens": self.audit_max_new_tokens,
+            "audit_minimum_calls": self.audit_minimum_calls,
+            "audit_sample_rate_ppm": self.audit_sample_rate_ppm,
+            "audit_toplogprobs_num": self.audit_toplogprobs_num,
+            "catalog_digest": self.catalog_digest,
+            "model_profile_key": self.model_profile_key,
+            "nll_tail_threshold": self.nll_tail_threshold,
+            "select_count": self.select_count,
+            "target_contract_projection": [
+                row.to_dict() for row in self.target_contract_projection
+            ],
+            "target_spec_digests": [list(row) for row in self.target_spec_digests],
+            "tokens_per_prompt": self.tokens_per_prompt,
+            "verification_policy_digest": self.verification_policy_digest,
+        }
+        # Absent at their defaults, so every policy sealed before these fields keeps its digest.
+        if self.audit_control_delta_digests:
+            payload["audit_control_delta_digests"] = list(self.audit_control_delta_digests)
+        if self.audit_row_floor_ppm != ROW_FLOOR_PPM:
+            payload["audit_row_floor_ppm"] = self.audit_row_floor_ppm
+        return payload
+
+    @property
+    def registered_target_ids(self) -> tuple[str, ...]:
+        return tuple(target for target, _ in self.target_spec_digests)
+
+    @property
+    def digest(self) -> str:
+        return canonical_digest(POLICY_SCHEMA, self.to_dict())
+
+
+CandidateBindingBuilder = Callable[[MaterializedEngineTree], TrustedLaunchBinding]
+
+
+# Construction token: only the commissioner (and its tests) may build the
+# inputs; every other caller goes through build_commissioned_b300_qualification_service.
+_COMMISSION_SEAL = object()
+
+
+@dataclass(frozen=True)
+class B300RegisteredQualificationInputs:
+    """Exact runtime, measurement, calibration, and prompt authorities.
+
+    The two callables are reviewed validator capabilities.  Their source
+    digests participate in the factory/profile identities; neither is selected
+    from candidate metadata.
+    """
+
+    catalog: TargetCatalog
+    policy: B300RegisteredQualificationPolicy
+    expected_context: EvaluationStackContext
+    incumbent_stack: EvaluationStackManifest
+    incumbent_binding: MaterializedArmBinding
+    incumbent_launch: EngineLaunchSpec
+    baseline_session_plan: SessionExecutionPlan
+    model_mount: TrustedArenaModelMountReceipt
+    materialization_root: Path
+    source_resolver_digest: str
+    source_resolver: object
+    candidate_binding_builder_digest: str
+    candidate_binding_builder: CandidateBindingBuilder
+    evidence_root: Path
+    reference_manifest: ReferenceManifest
+    calibration_threshold_policy: CalibrationThresholdPolicy
+    calibration_manifest: CalibrationManifest
+    calibration_context: CalibrationContext
+    calibration_artifact_ref: EvidenceArtifactRef
+    pristine_stack: EvaluationStackManifest
+    pristine_binding: MaterializedArmBinding
+    pristine_launch: EngineLaunchSpec
+    pristine_session_plan: SessionExecutionPlan
+    resident_speed_policy: ResidentSpeedPolicy
+    candidate_executor_namespace_digest: str
+    candidate_runtime_resource_policy_digest: str
+    candidate_device_configuration_digest: str
+    seal: object = dc_field(default=None, repr=False, compare=False)
+    # The stack every candidate is assembled on when it is not the measured incumbent (the record on a stock baseline).
+    parent_stack: EvaluationStackManifest | None = None
+    # What that stack lost to stock on each metric with an ``added_delta``; None where the arena has one limit for all.
+    best_quality: tuple[tuple[str, str], ...] | None = None
+
+    def __post_init__(self) -> None:
+        # Construction is sealed to the commissioner. Every object here is
+        # built and validated at its own boundary (sealed config parsing,
+        # B300QualificationCapabilities, the calibration loader, the typed
+        # constructors); this pass keeps only the cross-object invariants
+        # that no single boundary can see.
+        if self.seal is not _COMMISSION_SEAL:
+            raise B300RegisteredQualificationError(
+                "registered qualification inputs are built only by the commissioner"
+            )
+        self.policy.require_catalog(self.catalog)
+        if (
+            self.expected_context.catalog_digest != self.catalog.digest
+            or self.expected_context.catalog_snapshot != self.catalog.snapshot()
+        ):
+            raise B300RegisteredQualificationError(
+                "evaluation-stack context differs from the registered target catalog"
+            )
+        for label, stack in (
+            ("incumbent", self.incumbent_stack),
+            ("pristine T", self.pristine_stack),
+            *((("parent", self.parent_stack),) if self.parent_stack is not None else ()),
+        ):
+            try:
+                stack.validate_against(self.expected_context)
+            except (TypeError, ValueError) as exc:
+                raise B300RegisteredQualificationError(
+                    f"{label} stack is stale: {exc}"
+                ) from None
+        if (
+            self.incumbent_binding.tree.stack_digest != self.incumbent_stack.digest
+            or self.incumbent_launch.stack_digest != self.incumbent_stack.digest
+            or self.incumbent_launch.tree_digest
+            != self.incumbent_binding.tree.tree_digest
+            or self.baseline_session_plan.launch_digest != self.incumbent_launch.digest
+            or self.baseline_session_plan.audit_policy is not None
+            or self.baseline_session_plan.engine_config.disable_cuda_graph is not False
+        ):
+            raise B300RegisteredQualificationError(
+                "incumbent B runtime is not one exact graph-on, audit-free authority"
+            )
+        object.__setattr__(
+            self,
+            "materialization_root",
+            _canonical_private_root(
+                self.materialization_root, "candidate materialization root"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "evidence_root",
+            _canonical_private_root(self.evidence_root, "qualification evidence root"),
+        )
+        if self.pristine_stack.entries:
+            raise B300RegisteredQualificationError(
+                "pristine T contains proposal contributions"
+            )
+        if (
+            self.pristine_binding.tree.stack_digest != self.pristine_stack.digest
+            or self.pristine_launch.stack_digest != self.pristine_stack.digest
+            or self.pristine_launch.tree_digest != self.pristine_binding.tree.tree_digest
+            or self.pristine_session_plan.launch_digest != self.pristine_launch.digest
+            or self.pristine_session_plan.audit_policy is not None
+            or self.pristine_launch.resource_policy_digest
+            != self.incumbent_launch.resource_policy_digest
+        ):
+            raise B300RegisteredQualificationError(
+                "pristine T launch/binding/session differs from the sealed empty stack"
+            )
+        try:
+            reopened = reopen_calibration_evidence(
+                self.evidence_root,
+                self.calibration_artifact_ref,
+                expected_threshold_policy=self.calibration_threshold_policy,
+                expected_manifest=self.calibration_manifest,
+                expected_context=self.calibration_context,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise B300RegisteredQualificationError(
+                f"frozen calibration evidence failed to reopen: {exc}"
+            ) from None
+        if reopened != self.calibration_manifest or not reopened.thresholds_frozen:
+            raise B300RegisteredQualificationError(
+                "qualification calibration is not one frozen authority"
+            )
+        if (
+            self.policy.tokens_per_prompt
+            != self.baseline_session_plan.quality_tokens_per_prompt
+            or self.baseline_session_plan.top_logprobs_num != 0
+        ):
+            raise B300RegisteredQualificationError(
+                "profile token authorities differ from the frozen workload"
+            )
+
+    @property
+    def builder_source_digest(self) -> str:
+        return canonical_digest(
+            FACTORY_SCHEMA,
+            {
+                "binding_builder_digest": self.candidate_binding_builder_digest,
+                "calibration_digest": self.calibration_manifest.digest,
+                "policy_digest": self.policy.digest,
+                "reference_manifest_digest": self.reference_manifest.digest,
+                "source_resolver_digest": self.source_resolver_digest,
+                "speed_policy_digest": self.resident_speed_policy.digest,
+            },
+        )

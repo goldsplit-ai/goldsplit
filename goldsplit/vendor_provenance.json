@@ -1,0 +1,35 @@
+{
+  "assets": [
+    {
+      "license": {
+        "distribution": {
+          "file": "LICENSE",
+          "name": "Apache License 2.0",
+          "spdx": "Apache-2.0"
+        }
+      },
+      "packaged": {
+        "path": "goldsplit/eval/seccomp_moby_v0_2_1.json",
+        "sha256": "de1f5327ca42b80be02daba8d39c0d087a530dc3c16f7028170fe068c9d66e61",
+        "size": 13471
+      },
+      "source_distribution": {
+        "path": "seccomp/default.json",
+        "repository": "https://github.com/moby/profiles",
+        "revision": "5ad5f40ecde90d78e4a7c861c003fe92747d5518",
+        "sha256": "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74",
+        "size": 13470,
+        "tag": "seccomp/v0.2.1",
+        "tag_object": "e295db0a4d7b67853387fef0b2ef0a29e796b1c1"
+      },
+      "transformations": [
+        {
+          "input_sha256": "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74",
+          "name": "append-terminal-lf-v1",
+          "output_sha256": "de1f5327ca42b80be02daba8d39c0d087a530dc3c16f7028170fe068c9d66e61"
+        }
+      ]
+    }
+  ],
+  "schema_version": 1
+}

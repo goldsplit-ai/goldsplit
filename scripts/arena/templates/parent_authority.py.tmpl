@@ -1,0 +1,11 @@
+def _incumbent_authority():
+    from goldsplit.bundle_hash import content_hash
+    from goldsplit.stack_manifest import ProposalContributionRef
+
+    if DEPLOYMENT_PROFILE.get("incumbent") != "stock":
+        raise ValueError("the measured baseline must remain stock")
+    ref = ProposalContributionRef.from_dict(@CONTRIBUTION@)
+    root = AUTHORITY_ROOT.parent / "parent"
+    if content_hash(root) != ref.artifact_digest:
+        raise ValueError("the crowned parent publication changed")
+    return {ref.target_id: ref}, ClosedContributionSourceResolver({ref.artifact_digest: root})

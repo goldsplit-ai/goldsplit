@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Validate repository-local documentation contracts.
+
+MkDocs' strict build validates rendering. This checker covers repository
+invariants that MkDocs cannot infer: navigation ownership, source-link
+existence, CLI inventory freshness, and the absence of machine-private or
+retired-repository references.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from collections import Counter
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import markdown
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs"
+MKDOCS_CONFIG = ROOT / "mkdocs.yml"
+SURFACE_CLI = ROOT / "scripts" / "surface_baseline" / "cli.json"
+CLI_REFERENCE = DOCS / "reference" / "cli.md"
+# Local working records are excluded from validation and publication.
+PRIVATE_DOCS = {DOCS / "WORKLOG.md", DOCS / "reference/state-of-record.md"}
+
+PRIVATE_PATTERNS = (
+    (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "absolute macOS home path"),
+    (re.compile(r"/home/[A-Za-z0-9._-]+/"), "absolute Linux home path"),
+    (re.compile(r"/root/(?:[A-Za-z0-9._-]+/)?"), "absolute root home path"),
+    (
+        re.compile(r"""(?:\]\(|href=["'])file://""", re.IGNORECASE),
+        "clickable local file URL",
+    ),
+    (
+        re.compile(r"(?:^|\s)ssh\s+(?:root|ubuntu)@", re.MULTILINE),
+        "direct privileged SSH endpoint",
+    ),
+    (
+        re.compile(r"(?:~/\.[\w-]+/(?:projects|sessions)\b|AgentArchive/)"),
+        "private agent-session path",
+    ),
+)
+
+RETIRED_REPOSITORY_PATTERNS = (
+    # Former product/docs repository names and domains. The live tree is goldsplit-ai/goldsplit.
+    re.compile(
+        r"https?://github\.com/latent-to/(?:optima-docs|optima|cacheon)(?:[/.#?]|$)"
+    ),
+    re.compile(
+        r"git@github\.com:latent-to/(?:optima-docs|optima|cacheon)(?:\.git)?\b"
+    ),
+    re.compile(r"https?://latent-to\.github\.io/optima-docs(?:[/#?]|$)"),
+    re.compile(r"https?://(?:[a-z0-9-]+\.)?cacheon\.ai\b"),
+)
+
+CLI_TABLE_ROW = re.compile(r"^\|\s*`([a-z][a-z0-9-]*)`\s*\|", re.MULTILINE)
+
+
+class _RenderedLinkParser(HTMLParser):
+    """Collect links and images from Python-Markdown's rendered output."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.targets: list[str] = []
+        self.ids: set[str] = set()
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        for name, value in attrs:
+            if name == "id" and value:
+                self.ids.add(value)
+        attribute = "href" if tag == "a" else "src" if tag == "img" else None
+        if attribute is None:
+            return
+        for name, value in attrs:
+            if name == attribute and value:
+                self.targets.append(value)
+
+
+def markdown_paths() -> list[Path]:
+    """Return every Markdown source that participates in repository docs."""
+
+    paths = [ROOT / "README.md", ROOT / "CONTRIBUTING.md"]
+    paths.extend(
+        path for path in sorted(DOCS.rglob("*.md")) if path not in PRIVATE_DOCS
+    )
+    return [path for path in paths if path.is_file()]
+
+
+def _markdown_parser() -> markdown.Markdown:
+    # These extensions are sufficient to reproduce heading IDs and link output.
+    # The strict MkDocs build remains the authority for the full Material stack.
+    return markdown.Markdown(
+        extensions=[
+            "abbr",
+            "admonition",
+            "attr_list",
+            "def_list",
+            "fenced_code",
+            "footnotes",
+            "md_in_html",
+            "tables",
+            "toc",
+        ]
+    )
+
+
+def rendered_links(path: Path) -> list[str]:
+    parser = _RenderedLinkParser()
+    rendered = _markdown_parser().convert(path.read_text(encoding="utf-8"))
+    parser.feed(rendered)
+    return parser.targets
+
+
+def rendered_ids(path: Path) -> set[str]:
+    parser = _RenderedLinkParser()
+    rendered = _markdown_parser().convert(path.read_text(encoding="utf-8"))
+    parser.feed(rendered)
+    return parser.ids
+
+
+def _repository_relative(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def check_private_and_retired_references(
+    paths: list[Path], failures: list[str]
+) -> None:
+    text_paths = [*paths, MKDOCS_CONFIG]
+    for path in text_paths:
+        text = path.read_text(encoding="utf-8")
+        relative = _repository_relative(path)
+        for pattern, label in PRIVATE_PATTERNS:
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                failures.append(
+                    f"{relative}:{line}: {label}: {match.group(0).strip()}"
+                )
+        for pattern in RETIRED_REPOSITORY_PATTERNS:
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                failures.append(
+                    f"{relative}:{line}: retired repository URL: {match.group(0)}"
+                )
+
+
+def check_internal_links(paths: list[Path], failures: list[str]) -> int:
+    anchors = {path.resolve(): rendered_ids(path) for path in paths}
+    checked = 0
+    for path in paths:
+        relative = _repository_relative(path)
+        for target in rendered_links(path):
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc or target.startswith("//"):
+                continue
+            checked += 1
+            linked_path = unquote(parsed.path)
+            candidate = (
+                (path.parent / linked_path).resolve()
+                if linked_path
+                else path.resolve()
+            )
+            if linked_path and not candidate.exists():
+                route = Path(linked_path.rstrip("/"))
+                route_candidates = [
+                    (path.parent / route).with_suffix(".md").resolve(),
+                    (path.parent / route / "index.md").resolve(),
+                ]
+                candidate = next(
+                    (
+                        route_candidate
+                        for route_candidate in route_candidates
+                        if route_candidate.exists()
+                    ),
+                    candidate,
+                )
+            try:
+                candidate.relative_to(ROOT)
+            except ValueError:
+                failures.append(
+                    f"{relative}: internal link escapes repository: {target}"
+                )
+                continue
+            if path.is_relative_to(DOCS) and not candidate.is_relative_to(DOCS):
+                failures.append(
+                    f"{relative}: published-doc link escapes docs/: {target}; "
+                    "use a canonical repository URL"
+                )
+                continue
+            if not candidate.exists():
+                failures.append(
+                    f"{relative}: missing internal link target: {target}"
+                )
+                continue
+            fragment = unquote(parsed.fragment)
+            if (
+                fragment
+                and candidate.is_file()
+                and candidate.suffix.lower() == ".md"
+                and fragment not in anchors.get(candidate, set())
+            ):
+                failures.append(
+                    f"{relative}: missing local heading: {target}"
+                )
+    return checked
+
+
+def _flatten_nav(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        result: list[str] = []
+        for item in value:
+            result.extend(_flatten_nav(item))
+        return result
+    if isinstance(value, dict):
+        result = []
+        for item in value.values():
+            result.extend(_flatten_nav(item))
+        return result
+    return []
+
+
+def check_nav_coverage(failures: list[str]) -> int:
+    # BaseLoader intentionally treats the pymdown Python-name tag as a scalar.
+    # Navigation needs only strings, lists, and mappings.
+    config = yaml.load(
+        MKDOCS_CONFIG.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    if not isinstance(config, dict) or "nav" not in config:
+        failures.append("mkdocs.yml: missing nav configuration")
+        return 0
+
+    expected_exclusions = {
+        path.relative_to(DOCS).as_posix() for path in PRIVATE_DOCS
+    }
+    configured_exclusion_rows = [
+        line.strip()
+        for line in str(config.get("exclude_docs", "")).splitlines()
+        if line.strip()
+    ]
+    duplicate_exclusions = sorted(
+        path
+        for path, count in Counter(configured_exclusion_rows).items()
+        if count > 1
+    )
+    for path in duplicate_exclusions:
+        failures.append(f"mkdocs.yml: duplicate exclude_docs entry: {path}")
+    configured_exclusions = set(configured_exclusion_rows)
+    if configured_exclusions != expected_exclusions:
+        failures.append(
+            "mkdocs.yml: exclude_docs must contain exactly the private local docs: "
+            + ", ".join(sorted(expected_exclusions))
+        )
+
+    entries: list[str] = []
+    for target in _flatten_nav(config["nav"]):
+        parsed = urlsplit(target)
+        if parsed.scheme or parsed.netloc or target.startswith("//"):
+            continue
+        nav_path = unquote(parsed.path)
+        if not nav_path:
+            failures.append(f"mkdocs.yml: empty local nav target: {target!r}")
+            continue
+        candidate = (DOCS / nav_path).resolve()
+        try:
+            relative = candidate.relative_to(DOCS).as_posix()
+        except ValueError:
+            failures.append(f"mkdocs.yml: nav target escapes docs/: {target}")
+            continue
+        if not candidate.is_file():
+            failures.append(f"mkdocs.yml: missing nav target: {target}")
+            continue
+        if candidate.suffix.lower() != ".md":
+            failures.append(f"mkdocs.yml: local nav target is not Markdown: {target}")
+            continue
+        entries.append(relative)
+
+    duplicates = sorted(
+        path for path, count in Counter(entries).items() if count > 1
+    )
+    for path in duplicates:
+        failures.append(f"mkdocs.yml: duplicate nav target: {path}")
+
+    discovered = {
+        path.relative_to(DOCS).as_posix()
+        for path in DOCS.rglob("*.md")
+        if path not in PRIVATE_DOCS
+    }
+    orphans = sorted(discovered - set(entries))
+    for path in orphans:
+        failures.append(f"docs/{path}: page is not represented in mkdocs nav")
+    return len(entries)
+
+
+def _cli_source_commands() -> set[str]:
+    """Top-level subcommands from the frozen CLI surface.
+
+    ``scripts/surface_snapshot.py --check`` keeps that file equal to
+    ``goldsplit.cli.build_parser()``; nested keys carry a space.
+    """
+    help_texts = json.loads(SURFACE_CLI.read_text(encoding="utf-8"))
+    return {command for command in help_texts if command and " " not in command}
+
+
+def check_cli_inventory(failures: list[str]) -> int:
+    source_commands = _cli_source_commands()
+    if not CLI_REFERENCE.is_file():
+        failures.append("docs/reference/cli.md: missing CLI reference")
+        return len(source_commands)
+
+    text = CLI_REFERENCE.read_text(encoding="utf-8")
+    inventory_start = text.find("## Command inventory")
+    if inventory_start < 0:
+        failures.append("docs/reference/cli.md: missing 'Command inventory' section")
+        return len(source_commands)
+    inventory = text[inventory_start:]
+    next_section = inventory.find("\n## ", 1)
+    if next_section >= 0:
+        inventory = inventory[:next_section]
+    documented_rows = CLI_TABLE_ROW.findall(inventory)
+    documented_commands = set(documented_rows)
+    duplicates = sorted(
+        command
+        for command, count in Counter(documented_rows).items()
+        if count > 1
+    )
+    if duplicates:
+        failures.append(
+            "docs/reference/cli.md: duplicate commands in inventory: "
+            + ", ".join(duplicates)
+        )
+
+    missing = sorted(source_commands - documented_commands)
+    stale = sorted(documented_commands - source_commands)
+    if missing:
+        failures.append(
+            "docs/reference/cli.md: commands missing from inventory: "
+            + ", ".join(missing)
+        )
+    if stale:
+        failures.append(
+            "docs/reference/cli.md: retired commands in inventory: "
+            + ", ".join(stale)
+        )
+    return len(source_commands)
+
+
+def check_goldsplit_main_links(paths: list[Path], failures: list[str]) -> int:
+    checked = 0
+    for path in paths:
+        relative = _repository_relative(path)
+        for target in rendered_links(path):
+            parsed = urlsplit(target)
+            prefix = "/goldsplit-ai/goldsplit/"
+            if parsed.netloc.lower() != "github.com" or not parsed.path.startswith(prefix):
+                continue
+            remainder = parsed.path[len(prefix) :]
+            parts = remainder.split("/", 2)
+            if len(parts) != 3 or parts[0] not in {"blob", "tree"}:
+                continue
+            kind, revision, raw_repo_path = parts
+            if revision != "main":
+                continue
+            checked += 1
+            repo_path = unquote(raw_repo_path)
+            candidate = (ROOT / repo_path).resolve()
+            try:
+                candidate.relative_to(ROOT)
+            except ValueError:
+                failures.append(
+                    f"{relative}: goldsplit main link escapes repository: {target}"
+                )
+                continue
+            valid = candidate.is_file() if kind == "blob" else candidate.is_dir()
+            if not valid:
+                expected = "file" if kind == "blob" else "directory"
+                failures.append(
+                    f"{relative}: goldsplit main link has no local {expected}: "
+                    f"{repo_path}"
+                )
+    return checked
+
+
+def main() -> int:
+    failures: list[str] = []
+    paths = markdown_paths()
+    check_private_and_retired_references(paths, failures)
+    internal_links = check_internal_links(paths, failures)
+    nav_pages = check_nav_coverage(failures)
+    cli_commands = check_cli_inventory(failures)
+    source_links = check_goldsplit_main_links(paths, failures)
+
+    if failures:
+        print("Documentation checks failed:", file=sys.stderr)
+        for item in failures:
+            print(f"- {item}", file=sys.stderr)
+        return 1
+
+    print(
+        "Documentation checks passed: "
+        f"{nav_pages} nav pages, {cli_commands} CLI commands, "
+        f"{internal_links} internal links, and {source_links} goldsplit main links."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
