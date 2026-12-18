@@ -13,6 +13,12 @@ The worker also installs a `.pth` containing `import goldsplit.bootstrap`.
 The engine uses the checkpoint's own MTP head with three draft tokens, BF16
 recurrent state, prefix caching and CPU offload for Engram.
 
+The operator enables `GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY=1` for this profile.
+The untimed audit checks the content of reused KV blocks. Timed workers keep
+the cache handoff guards and completion receipts. A separate pristine engine
+checks the quality of the timed outputs. This keeps the GPU cost of hashing
+pages out of the speed comparison.
+
 Run the following in a disposable worker. Set `MODEL` to the read-only model
 directory and `OUT` to a writable parent. Each invocation needs a new output
 directory. The development batches exercise prefix reuse and graph coverage.

@@ -79,8 +79,11 @@ os.execv(config['docker'],[config['docker'],*args])
 ''')
 launcher.chmod(0o555)
 image_ref, image_id = bootstrap['image'], bootstrap['image_id']
+docker = shutil.which('docker')
+if not docker:
+    raise SystemExit("Docker client missing from the bootstrap user's PATH")
 (root / 'build/config.json').write_text(json.dumps({
-    'docker': '/usr/bin/docker', 'mounts': [],
+    'docker': str(Path(docker).resolve(strict=True)), 'mounts': [],
     'fixed_image': image_ref, 'local_image_id': image_id}) + '\n')
 (root / 'commission-image.json').write_text(json.dumps({
     'source_commit': (root / 'source-revision.txt').read_text().strip(),

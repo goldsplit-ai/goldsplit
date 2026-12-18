@@ -20,6 +20,7 @@
   },
   "engine_env": {
     "GOLDSPLIT_ENGINE_BACKEND": "vllm",
+    "GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY": "1",
     "VLLM_ENGINE_READY_TIMEOUT_S": "1200"
   },
   "engram_config": {
