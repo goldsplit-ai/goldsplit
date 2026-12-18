@@ -501,15 +501,15 @@ def _compose_locked(
         inputs, calibration_context, screen_lane
     )
     if float(session_block["temperature"]) == 1.0 and not any(
-        m.name in {"mean_nll", "entropy_residual"} and m.two_sided for m in calibration_manifest.quality_metrics
+        m.name in {"mean_nll", "entropy_residual", "entropy_delta"} and m.two_sided for m in calibration_manifest.quality_metrics
     ):
         raise B300QualificationCommissionError(
-            "temperature-1 replay requires two-sided mean_nll or entropy_residual calibration"
+            "temperature-1 replay requires two-sided mean_nll or entropy_residual or entropy_delta calibration"
         )
     # Teacher entropy travels only in the per-role frames that feedback turns select; without them the grader
     # met a metric its worker never encoded, after the GPU time was spent (two-week audit, 2026-11-28).
-    if not replay.feedback_turns and any(m.name == "entropy_residual" for m in calibration_manifest.quality_metrics):
-        raise B300QualificationCommissionError("entropy_residual calibration requires feedback_turns replay")
+    if not replay.feedback_turns and any(m.name in ("entropy_residual", "entropy_delta") for m in calibration_manifest.quality_metrics):
+        raise B300QualificationCommissionError("entropy_residual or entropy_delta calibration requires feedback_turns replay")
     # A seeded engine refuses a sampled request at any other temperature, and only the token replay hands the
     # teacher each request's seed: a switch without its metric grades nothing, and a metric without its switch
     # met unseeded tokens after the GPU time was spent.

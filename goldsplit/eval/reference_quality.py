@@ -40,7 +40,7 @@ QUALITY_POLICY_VERSION = "pristine-reference-quality.v1"
 RAW_QUALITY_DOMAIN = "reference-quality.raw"
 RAW_QUALITY_SCHEMA = "goldsplit.reference-quality-raw.v1"
 QUALITY_DECISIONS = frozenset({"PASS", "FAIL", "NO_DECISION"})
-_METRICS = frozenset({"mean_nll", "worst_nll", "tail_rate", "tail_excess_nll", "entropy_residual",
+_METRICS = frozenset({"mean_nll", "worst_nll", "tail_rate", "tail_excess_nll", "entropy_residual", "entropy_delta",
                       "pick_mismatch", "pick_excess"})
 _MAX_PROMPTS = 4096
 _TAIL_EVENT_PROMPTS = 4
@@ -539,7 +539,7 @@ def _metric(prompt: PromptQualityEvidence, policy: MetricCalibration) -> tuple[f
 
         if policy.name == "tail_excess_nll":
             return float(_ratio(decimal_value(sealed(nll.tail_excess_sum, "the sealed per-token excess")), nll.token_count))
-        if policy.name == "entropy_residual":
+        if policy.name in ("entropy_residual", "entropy_delta"):
             return nll.mean - float(_ratio(decimal_value(sealed(nll.entropy_sum, "sealed per-token teacher entropy")), nll.token_count))
         if policy.name == "pick_mismatch":
             return sealed(nll.pick_misses, pick) / nll.token_count
@@ -593,10 +593,12 @@ def _regressions(evidence: ReferenceQualityEvidence, policy: MetricCalibration) 
     """How much worse than stock the candidate reads on each prompt."""
 
     triplets = [_metric(prompt, policy) for prompt in evidence.prompts]
-    if policy.name == "entropy_residual":
+    if policy.name in ("entropy_residual", "entropy_delta"):
         tokens = [prompt.candidate.teacher_nll.token_count for prompt in evidence.prompts]
         mean = statistics.fmean(tokens)
-        return [candidate * count / mean for count, (_baseline, candidate, _control) in zip(tokens, triplets, strict=True)]
+        relative = policy.name == "entropy_delta"
+        return [(candidate - (baseline if relative else 0)) * count / mean
+                for count, (baseline, candidate, _control) in zip(tokens, triplets, strict=True)]
     return [candidate - baseline if policy.direction == "lower" else baseline - candidate
             for baseline, candidate, _control in triplets]
 

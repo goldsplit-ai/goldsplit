@@ -338,7 +338,7 @@ def test_two_sided_mean_nll_blocks_greedy_sharpening_under_t1():
     def _ev(cand_nll: str) -> ReferenceQualityEvidence:
         def _roll(nll: str) -> RolloutQualityEvidence:
             return RolloutQualityEvidence(
-                TeacherNLLEvidence(10, f"{float(nll) * 10:g}", nll, 0, "0"),
+                TeacherNLLEvidence(10, f"{float(nll) * 10:g}", nll, 0, "0", entropy_sum="4.35"),
             )
         prompts = tuple(
             PromptQualityEvidence(f"{i:064x}", _roll("0.45"), _roll(cand_nll), _roll("0.45"), 5, 10)
@@ -354,6 +354,17 @@ def test_two_sided_mean_nll_blocks_greedy_sharpening_under_t1():
     assert bad_up.decision == "FAIL" and "mean_nll" in bad_up.failed_metrics
     greedy_cheat = score_reference_quality(_ev("0.12"), calibration=manifest, expected_context=ctx)
     assert greedy_cheat.decision == "FAIL" and "mean_nll.lower_bound" in greedy_cheat.failed_metrics
+
+    # Both residuals fit the absolute band, but stock's +.015 becoming -.025 is real sharpening.
+    from dataclasses import replace
+    absolute = MetricCalibration("entropy_residual", "lower", "0.1", "0.03", two_sided=True)
+    relative = MetricCalibration("entropy_delta", "lower", "0.1", "0.015", two_sided=True)
+    manifest = replace(manifest, quality_metrics=(absolute,))
+    assert score_reference_quality(_ev("0.41"), calibration=manifest, expected_context=ctx).decision == "PASS"
+    manifest = replace(manifest, quality_metrics=(relative, absolute))
+    assert score_reference_quality(_ev("0.45"), calibration=manifest, expected_context=ctx).decision == "PASS"
+    sharper = score_reference_quality(_ev("0.41"), calibration=manifest, expected_context=ctx)
+    assert sharper.decision == "FAIL" and sharper.failed_metrics == ("entropy_delta.lower_bound",)
 
 
 def test_audit5_banned_sglang_imports_and_post_load_integrity(monkeypatch):

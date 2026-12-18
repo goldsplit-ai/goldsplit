@@ -85,6 +85,11 @@ Policies 24 and 25 enforce these revenue and streaming-tail gates:
   balanced: sharpened sampling offset by a few improbable tokens reads zero. An
   arena therefore also seals `tail_rate` and `tail_excess_nll` two-sided at a
   low tail threshold, where sharpening shows as the missing tail.
+- `entropy_delta` compares the same residual with stock on each graded turn,
+  weighting by the output token count. A two-sided limit bounds both
+  sharpening and degradation relative to stock even when both absolute
+  residuals fall inside the allowed range. Its stock envelope checks the
+  absolute difference between two stock observations per turn.
 - A seeded arena (`GOLDSPLIT_SEEDED_SAMPLING` in its sealed engine environment)
   also seals `pick_mismatch`. The metrics above grade a distribution, and
   tokens sampled fairly at another time meet them. A seeded engine instead
