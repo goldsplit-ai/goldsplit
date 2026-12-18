@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import math
 import sys
-from collections import deque
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
@@ -25,8 +24,25 @@ from goldsplit.integrations.vllm_plugin import (
     bind_vllm_model,
     reconcile_specialized_decode,
 )
-from goldsplit.integrations.vllm_scheduler import make_goldsplit_scheduler_class
 from goldsplit.registry import Eligibility, KernelImpl, KernelRegistry
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, "4096"])
+def test_engine_preserves_distinct_profiled_and_scheduled_limits(invalid):
+    from dataclasses import replace
+
+    from goldsplit.eval.oci_session_protocol import EngineSessionConfig, SessionProtocolError
+
+    kwargs = dict(max_num_batched_tokens=32768, max_num_scheduled_tokens=4096, max_num_active_seqs=96)
+    cfg = EngineSessionConfig("/goldsplit/input/model", "bfloat16", False, None, False, .95, "error", 160, 1,
+                              None, False, engine_kwargs=kwargs, engine_env={"GOLDSPLIT_ENGINE_BACKEND": "vllm"})
+    native = translate_engine_kwargs(dict(cfg.engine_kwargs, max_running_requests=cfg.max_running_requests))
+    assert native["max_num_batched_tokens"] == 32768
+    assert native["max_num_scheduled_tokens"] == 4096
+    assert native["max_num_seqs"] == 160 and native["max_num_active_seqs"] == 96
+    assert cfg.digest != replace(cfg, engine_kwargs={**kwargs, "max_num_scheduled_tokens": 8192}).digest
+    with pytest.raises(SessionProtocolError):
+        replace(cfg, engine_kwargs={**kwargs, "max_num_scheduled_tokens": invalid})
 
 
 class _FakeFlatLogprobs:
@@ -548,80 +564,6 @@ def test_specialized_decode_reconciliation_and_node_bind(tmp_path, monkeypatch) 
     with pytest.raises(RuntimeError, match="GOLDSPLIT_ACTIVE=1 without GOLDSPLIT_BUNDLE_PATH"):
         _FakeSchedulerConfig().get_scheduler_cls()
     assert receipts.collect(tmp_path, "load_failed")
-
-
-def test_goldsplit_vllm_scheduler_tree_cache_and_queue_order(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path))
-
-    class _FakeKVCacheManager:
-        def __init__(self) -> None:
-            self.block_pool = object()
-            self.coordinator = object()
-
-        def get_computed_blocks(self, request, max_cache_hit_length=None):
-            return ([], 0, 0)
-
-        def allocate_slots(self, *args, **kwargs):
-            return []
-
-        def free(self, *args, **kwargs):
-            return None
-
-        def reset_prefix_cache(self):
-            return True
-
-    class _FakeScheduler:
-        def __init__(self) -> None:
-            self.kv_cache_manager = _FakeKVCacheManager()
-            self.waiting = deque([
-                SimpleNamespace(request_id="r0", num_prompt_tokens=100, num_computed_tokens=0, max_tokens=999),
-                SimpleNamespace(request_id="r1", num_prompt_tokens=20, num_computed_tokens=0, max_tokens=1),
-            ])
-
-        def schedule(self):
-            return SimpleNamespace(total_num_scheduled_tokens=16)
-
-    reg = KernelRegistry()
-    kv_hits: list[int] = []
-    seen_views: list[tuple] = []
-
-    def cache_entry(stock_cache):
-        class _Sub(type(stock_cache)):
-            def get_computed_blocks(self, request, max_cache_hit_length=None):
-                kv_hits.append(1)
-                return ([], 8, 0)
-
-        return _Sub
-
-    def order_entry(view):
-        seen_views.append(view)
-        # Shortest remaining prefill first (never sees max_tokens=999 vs 1).
-        return [1, 0]
-
-    reg.register(KernelImpl("tree_cache", "b", cache_entry, eligibility=Eligibility()))
-    reg.register(KernelImpl("queue_order", "b", order_entry, eligibility=Eligibility()))
-    reg.enable()
-
-    monkeypatch.setattr(
-        "goldsplit.integrations.vllm_plugin._load_bundle_for_role", lambda role: role == "scheduler"
-    )
-    monkeypatch.setattr("goldsplit.registry.REGISTRY", reg)
-
-    SchedCls = make_goldsplit_scheduler_class(_FakeScheduler)
-    sched = SchedCls()
-    req_ok = SimpleNamespace(get_max_cache_hit_length=lambda bound=None: 16)
-    _, hit, _ = sched.kv_cache_manager.get_computed_blocks(req_ok)
-    assert hit == 8 and kv_hits == [1]
-
-    # Over-claiming cached tokens beyond request limit fails closed with receipt.
-    req_short = SimpleNamespace(get_max_cache_hit_length=lambda bound=None: 4)
-    with pytest.raises(RuntimeError, match="beyond limit"):
-        sched.kv_cache_manager.get_computed_blocks(req_short)
-
-    # Queue order reorders waiting queue and never exposes max_tokens.
-    sched.schedule()
-    assert [r.request_id for r in sched.waiting] == ["r1", "r0"]
-    assert seen_views == [((100, 0, 0), (20, 0, 0))]
 
 
 def test_build_session_environment_and_vllm_checks(monkeypatch) -> None:

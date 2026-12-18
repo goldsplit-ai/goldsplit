@@ -14,12 +14,13 @@ def order(view):
 
 
 def plan(view):
-    # Visit decode requests first and leave unfinished prefills near the eviction end.
+    # Fill an opening wave from the profiled allocation. Keep decode requests at the front.
     rows = view["running"]
     if not view["waiting"] and all(done >= prompt for prompt, done in rows):
         return {}
     return {
         "order": sorted(range(len(rows)), key=lambda i: rows[i][1] < rows[i][0]),
-        "chunk": min(1024, view["chunk"] or view["tokens"], view["tokens"]),
-        "max_active": min(96, view["max_active"]),
+        "tokens": view["token_capacity"] if not rows else view["tokens"],
+        "chunk": view["token_capacity"] if not rows else min(1024, view["tokens"]),
+        "max_active": view["slot_capacity"],
     }

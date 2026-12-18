@@ -14,17 +14,42 @@ import functools
 import importlib
 import inspect
 import os
+import time
 from typing import Any, Callable, NoReturn
 
 _STOCK_GET_SCHED = "_goldsplit_vllm_stock_get_scheduler_cls"
+_CACHE_READS = frozenset({
+    "prefix_cache_lookup_enabled", "get_num_cached_tokens", "extend_cached_prefix",
+    "record_prefix_cache_stats", "get_computed_blocks_for_connector", "estimate_cached_tokens",
+    "cache_blocks", "finalize_partial_tail_offloads",
+})
 _KV_HANDOFFS = frozenset({
     "get_computed_blocks",
     "allocate_slots",
     "free",
     "pop_blocks_for_free",
     "reset_prefix_cache",
-})
+}) | _CACHE_READS
 _SCHEDULER_CLASSES: dict[type, type] = {}
+
+
+class _CacheRequest:
+    """Expose the state the pinned KV managers consume, without an owner request or its sampling budget."""
+
+    __slots__ = (
+        "request_id", "num_tokens", "num_prompt_tokens", "num_computed_tokens", "num_in_flight_tokens",
+        "num_preemptions", "prefix_cache_hit_limit", "shared_prefix_boundary", "block_hashes", "status",
+        "all_token_ids", "lora_request", "mm_features", "session_id",
+    )
+
+    def __init__(self, request):
+        # Neither bound methods nor a forwarding __getattr__ may retain the live Request.
+        for key in self.__slots__:
+            setattr(self, key, getattr(request, key, None))
+
+    def get_max_cache_hit_length(self, bound=None):
+        """The model must recompute the final token, including on a full hit."""
+        return min(v for v in (self.num_tokens - 1, self.prefix_cache_hit_limit, bound) if v is not None)
 
 
 def _refuse_cache(message: str, *, error: type[Exception] = RuntimeError, phase: str = "entry") -> NoReturn:
@@ -39,7 +64,15 @@ class _PinnedKVHandoff:
     """Prevent candidate instances from shadowing guarded KVCacheManager handoff methods."""
 
     def __init__(self, function: Callable[..., Any]) -> None:
-        self.function = function
+        @functools.wraps(function)
+        def guarded(manager, *args, **kwargs):
+            if args and not isinstance(args[0], _CacheRequest):
+                args = (_CacheRequest(args[0]), *args[1:])
+            elif "request" in kwargs and not isinstance(kwargs["request"], _CacheRequest):
+                kwargs["request"] = _CacheRequest(kwargs["request"])
+            return function(manager, *args, **kwargs)
+
+        self.function = function if function.__name__ == "reset_prefix_cache" else guarded
 
     def __get__(self, obj, owner=None):
         return self.function if obj is None else self.function.__get__(obj, owner)
@@ -162,6 +195,10 @@ def _bind_kv_cache_manager(cache: object, registry=None) -> object:
                 _refuse_cache("reset_prefix_cache returned success while leaving cached blocks in block_pool")
             return result
 
+    # Some lookups are called directly by the scheduler. Others are called by the original manager.
+    for name in _CACHE_READS:
+        if hasattr(base, name):
+            type.__setattr__(GuardedKVCacheManager, name, _PinnedKVHandoff(getattr(cls, name)))
     GuardedKVCacheManager.__name__ = cls.__name__
     GuardedKVCacheManager.__qualname__ = cls.__qualname__
     GuardedKVCacheManager.__module__ = cls.__module__
@@ -237,7 +274,7 @@ def _reorder_waiting_queue(scheduler: object, registry=None) -> None:
 
 
 def _plan_batch(scheduler, entry, stock, *args, **kwargs):
-    """Apply a miner's ordering and smaller budgets to exactly one stock scheduling step."""
+    """Apply one scheduling decision within the runner's profiled allocation."""
     from goldsplit import receipts
     from goldsplit.seams import BATCH_POLICY
 
@@ -246,25 +283,41 @@ def _plan_batch(scheduler, entry, stock, *args, **kwargs):
     active = scheduler.max_num_active_reqs
     tokens = scheduler.max_num_scheduled_tokens
     chunk = config.long_prefill_token_threshold
+    capacity = config.max_num_batched_tokens
+    slots = scheduler.max_num_running_reqs
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    reserve = manager.watermark_blocks
     # Do not pass live requests, token IDs, sampling parameters or future work to a policy.
     view = {
         "running": tuple((r.num_prompt_tokens, r.num_computed_tokens) for r in running),
         "waiting": tuple((r.num_prompt_tokens, r.num_computed_tokens) for r in scheduler.waiting),
         "max_active": active, "tokens": tokens, "chunk": chunk,
+        "token_capacity": capacity, "slot_capacity": slots,
+        "free_blocks": pool.get_num_free_blocks(), "block_capacity": pool.num_gpu_blocks,
+        "reserve_blocks": reserve, "last_scheduled": scheduler._goldsplit_last_scheduled,
     }
     plan = receipts.invoke(BATCH_POLICY, entry, view)
     try:
-        if type(plan) is not dict or set(plan) - {"order", "max_active", "tokens", "chunk"}:
+        if type(plan) is not dict or set(plan) - {"order", "max_active", "tokens", "chunk", "reserve_blocks", "retract"}:
             raise ValueError("expected a batch policy dictionary with known keys")
-        caps = {"tokens": tokens, "max_active": active, "chunk": min(chunk or tokens, tokens)}
+        caps = {"tokens": capacity, "max_active": slots, "chunk": capacity, "reserve_blocks": pool.num_gpu_blocks}
         for key, limit in caps.items():
-            if key in plan and (type(plan[key]) is not int or not 1 <= plan[key] <= limit):
-                raise ValueError(f"{key} must be an integer from 1 through {limit}")
+            minimum = 0 if key == "reserve_blocks" else 1
+            if key in plan and (type(plan[key]) is not int or not minimum <= plan[key] <= limit):
+                raise ValueError(f"{key} must be an integer from {minimum} through {limit}")
+        retract = plan.get("retract", 0)
+        if type(retract) is not int or not 0 <= retract <= max(0, len(running) - 1):
+            raise ValueError("retract must leave a running request")
+        order = plan.get("order", list(range(len(running))))
         if "order" in plan:
-            order = plan["order"]
             if (type(order) not in (list, tuple) or any(type(i) is not int for i in order)
                     or sorted(order) != list(range(len(running)))):
                 raise ValueError("order must be a permutation of the running batch")
+        if retract and (scheduler.requires_kv_delivery or
+                        any(not scheduler._request_blocks_can_be_freed(running[i]) for i in order[-retract:])):
+            raise ValueError("cannot retract requests with outstanding KV delivery")
+        if "order" in plan:
             # vLLM visits this list head first and preempts from the tail under FCFS.
             running[:] = [running[i] for i in order]
     except ValueError as exc:
@@ -273,6 +326,13 @@ def _plan_batch(scheduler, entry, stock, *args, **kwargs):
     try:
         scheduler.max_num_scheduled_tokens = plan.get("tokens", tokens)
         scheduler.max_num_active_reqs = plan.get("max_active", active)
+        manager.watermark_blocks = plan.get("reserve_blocks", reserve)
+        if retract:
+            # Use the stock async bookkeeping and preemption notices. Do not readmit victims this step.
+            now = time.monotonic()
+            for _ in range(retract):
+                scheduler._preempt_request(running.pop(), now)
+            scheduler.max_num_active_reqs = min(scheduler.max_num_active_reqs, len(running))
         if "chunk" in plan:
             scheduler.scheduler_config = copy.copy(config)
             scheduler.scheduler_config.long_prefill_token_threshold = plan["chunk"]
@@ -281,6 +341,7 @@ def _plan_batch(scheduler, entry, stock, *args, **kwargs):
         scheduler.max_num_scheduled_tokens = tokens
         scheduler.max_num_active_reqs = active
         scheduler.scheduler_config = config
+        manager.watermark_blocks = reserve
     receipts.completed(BATCH_POLICY)
     return output
 
@@ -293,6 +354,7 @@ class _GoldsplitSchedulerMixin:
 
         super().__init__(*args, **kwargs)
         self._goldsplit_processed_tokens = 0
+        self._goldsplit_last_scheduled = 0
         self._goldsplit_arrival_tokens: dict[object, int] = {}
         self._goldsplit_registry = None
         self._goldsplit_guarded_kv: tuple[object, type] | None = None
@@ -324,6 +386,7 @@ class _GoldsplitSchedulerMixin:
         output = (stock(*args, **kwargs) if policy is None else
                   _plan_batch(self, policy.entry, stock, *args, **kwargs))
         scheduled = getattr(output, "total_num_scheduled_tokens", 0)
+        self._goldsplit_last_scheduled = scheduled
         if type(scheduled) is int and scheduled > 0:
             self._goldsplit_processed_tokens += scheduled
         return output

@@ -6,7 +6,9 @@
   "mem_fraction_static": 0.95,
   "context_length": 32768,
   "max_running_requests": 160,
-  "max_num_batched_tokens": 4096,
+  "max_num_active_seqs": 96,
+  "max_num_batched_tokens": 32768,
+  "max_num_scheduled_tokens": 4096,
   "enable_prefix_caching": true,
   "mamba_ssm_cache_dtype": "bfloat16",
   "speculative_config": {

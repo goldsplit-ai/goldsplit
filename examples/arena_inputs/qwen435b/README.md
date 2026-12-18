@@ -24,6 +24,12 @@ directory and `OUT` to a writable parent. Each invocation needs a new output
 directory. The development batches exercise prefix reuse and graph coverage.
 The validator has its own sealed multi-turn workload.
 
+For streamed scoring the host credits output through the busy interval,
+including tokens from replies still in flight. An MTP burst counts when the
+host sees it. The validator also compares throughput through the last reply
+and checks the service promise separately on replies over 2,000 tokens.
+Warmup uses separate prompts. Replaying a scored window for warmup is refused.
+
 ```bash
 kit=examples/arena_inputs/qwen435b
 python -m goldsplit.cli verify "$kit/controls/combined"
@@ -39,15 +45,19 @@ python -m goldsplit.cli check "$kit/controls/combined" \
 | `model.layers.*.linear_attn` | Replace recurrent attention. The audit restores and compares state as well as outputs. |
 | `model.layers.*.self_attn` | Replace sparse attention. The audit includes K/V and raw and compressed index keys. |
 | `model.layers.*.mlp` | Replace MoE blocks, respecting the routed output structure. |
+| `model.layers.40.mlp` | Target the built-in MTP draft head's MoE block alone. |
 | `logits_processor` | Project sampled hidden states into logits before the stock sampler. This runs after graph replay. |
 | `tree_cache` | Supply a subclass of the running vLLM KV cache manager. Reused blocks undergo a content check. |
 | `queue_order` | Return a permutation of waiting requests. |
-| `batch_policy` | Order running requests and reduce the admission, token and prefill budgets for a step. |
+| `batch_policy` | Raise or lower the token, prefill and admission budgets, reserve KV blocks, order and retract requests. |
 
 Use a whole layer or its children. Overlapping claims are rejected. For the
 exact policy input and output see the [slot contract](../../../docs/architecture/slot-contract.md#vllm-batch-policy).
-The `combined` example uses the stock layer, projection and cache with an
-example admission policy. Inspect the audit and graph receipts for each
+The `combined` example uses stock layer, projection and cache implementations.
+Stock schedules up to 4,096 tokens with 96 active requests. Miners can use
+the profiled limits of 32,768 tokens and 160 requests. The example raises
+the opening prefill budget. Draft slots and memory availability can reduce
+actual scheduled work. Inspect the audit and graph receipts for each
 claimed address. A startup exception does not establish a numerical failure.
 
 For an independent MoE check use `controls/identity` and `controls/wrong`.

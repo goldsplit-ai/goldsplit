@@ -441,20 +441,24 @@ The `engine` target accepts one `batch_policy` entry on vLLM. The EngineCore
 calls `entry(view)` before a nonempty scheduling step, after `queue_order`.
 The view contains `running` and `waiting`, each a tuple of pairs giving prompt
 length and tokens computed so far. The other entries are the current
-`max_active`, `tokens` and `chunk` limits. The view omits request IDs, token
-contents and the amount of generation remaining.
+`max_active`, `tokens` and `chunk` limits, the profiled `slot_capacity` and
+`token_capacity`, KV pool counts `free_blocks`, `block_capacity` and
+`reserve_blocks`, and `last_scheduled` (tokens scheduled last step).
+The view omits request IDs, token contents and the amount of generation remaining.
 
 Return a dictionary. Omitting a field keeps its stock behavior.
 
 | Key | Decision for this step |
 |---|---|
 | `order` | Permutation of the running positions. FCFS visits the head first and can preempt from the tail. |
-| `max_active` | Admission cap. Existing requests can finish above a reduced cap. |
-| `tokens` | Scheduling budget across prefill and decode. |
+| `max_active` | Admission cap through `slot_capacity`. Existing requests can finish above a reduced cap. |
+| `tokens` | Total scheduling budget through `token_capacity`. vLLM also budgets input space for drafting. |
 | `chunk` | Long-prefill threshold for vLLM's chunked prefill. A stock value of zero means no fixed threshold. |
+| `reserve_blocks` | KV watermark from zero through `block_capacity` for waiting admissions while other work is running. |
+| `retract` | Number to preempt from the ordered tail using vLLM's native preemption path. Leave at least one running. Delivery-pending requests cannot be retracted. |
 
-Budgets must be positive integers within the operator's limits. The chunk
-threshold cannot exceed the stock token budget. vLLM retains its own
+Token and row budgets are positive integers within the profiled capacity.
+The chunk threshold can rise to `token_capacity`. vLLM retains its own
 checkpoint alignment, adaptive chunking and single-request rules. It owns
 allocation, preemption, sampling and the scheduler output. Goldsplit restores
 the budget limits after each call, including on error. Running order follows

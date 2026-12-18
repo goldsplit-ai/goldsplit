@@ -113,6 +113,9 @@ class ResidentCrossoverPlan:
         if (replay is None or replay.contract != self.policy.goodput.contract
                 or set(dict(self.policy.goodput.decode_floors) or replay.loads) != set(replay.loads)):
             raise CrossoverRuntimeError("goodput plan requires its sealed loads, their floors and its service contract")
+        span = self.policy.goodput.steady_span if self.policy.goodput.drain_ratio else 0
+        if float(replay.slice.rules.get("stream_credit_share", 0)) != span:
+            raise CrossoverRuntimeError("replay stream cutoff differs from the sealed speed policy")
         allowed_differences = {
             "stack_digest",
             "tree_digest",

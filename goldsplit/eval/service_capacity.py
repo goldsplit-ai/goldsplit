@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from statistics import NormalDist
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from goldsplit.eval.api_revenue import (
     ApiPriceTable,
@@ -133,6 +133,8 @@ class LoadRead:
     lane: str
     load: int
     records: tuple[TurnRecord, ...]
+    # Absolute host cutoff followed by the cumulative count delivered for each record at that instant.
+    stream_credit: tuple[int, ...] = field(default=(), metadata={"omit_empty_tuple": True})
 
     def __post_init__(self) -> None:
         records = tuple(self.records)
@@ -141,6 +143,15 @@ class LoadRead:
         if type(self.load) is not int or self.load <= 0 or self.arm not in ("incumbent", "candidate"):
             raise ServiceEvidenceError("load read identity is malformed")
         object.__setattr__(self, "records", records)
+        credit = self.stream_credit
+        if type(credit) is not tuple or (credit and (
+            len(credit) != len(records) + 1 or any(type(v) is not int for v in credit)
+            or any(not 0 <= n <= r.output_tokens
+                   or (r.request_end_ns <= credit[0] and n != r.output_tokens)
+                   or (n and (r.first_token_ns is None or r.first_token_ns > credit[0]))
+                   for r, n in zip(records, credit[1:], strict=True))
+        )):
+            raise ServiceEvidenceError("host stream credit differs from turn boundaries")
 
 
 @dataclass(frozen=True)
@@ -236,8 +247,17 @@ def steady_span_cost(read: LoadRead, expected: dict[str, tuple[int, int]], share
 
 
 def _read_cost(read: LoadRead, expected: dict[str, tuple[int, int]], *,
-               steady_span: float, cold_span: bool, prices: ApiPriceTable) -> float:
+               steady_span: float, cold_span: bool, prices: ApiPriceTable, streamed: bool = False) -> float:
     duration_s, scored = _scored_span(read, expected, steady_span, cold_span)
+    if streamed != bool(read.stream_credit):
+        raise ServiceEvidenceError("host stream evidence differs from the sealed policy")
+    if streamed:
+        cutoff, *counts = read.stream_credit
+        if (not cold_span or not steady_span or prices.input_per_m
+                or cutoff != max(r.request_end_ns for r in scored)):
+            raise ServiceEvidenceError("host stream cutoff differs from the sealed output-only span")
+        output = sum(n for r, n in zip(read.records, counts, strict=True) if r.status == "ok")
+        return 1e6 * duration_s / (output * prices.output_per_m) if output else math.inf
     return effective_revenue_summary(scored, duration_s, prices)
 
 
@@ -278,7 +298,7 @@ class ServiceVerdict:
 
 def _boot_costs(reads: Sequence[LoadRead], arm: str, expected: dict[int, dict[str, tuple[int, int]]],
                 steady_span: float = 0.0, cold_span: bool = False, *,
-                prices: ApiPriceTable) -> list[dict[int, list[float]]]:
+                prices: ApiPriceTable, streamed: bool = False) -> list[dict[int, list[float]]]:
     """Split one arm's reads into engine lifetimes; a lifetime replays each load once, numbering its windows from 1."""
     boots: list[dict[int, list[float]]] = []
     for read in reads:
@@ -291,7 +311,7 @@ def _boot_costs(reads: Sequence[LoadRead], arm: str, expected: dict[int, dict[st
                 boots.append({})
             boots[-1][read.load] = []
         boots[-1][read.load].append(_read_cost(
-            read, expected[read.load], steady_span=steady_span, cold_span=cold_span, prices=prices))
+            read, expected[read.load], steady_span=steady_span, cold_span=cold_span, prices=prices, streamed=streamed))
     return boots
 
 
@@ -323,6 +343,24 @@ def _contrast(stock, terms) -> tuple[float, float]:
                       + math.fsum(row[1] for row in terms) / len(terms) ** 2))
 
 
+def _drain_breach(candidate, reference, ratio, contract):
+    """Each load must preserve throughput to the last reply and serve the long replies at the promised rate."""
+    for load in sorted({read.load for read in reference}):
+        def rate(arm):
+            reads = [read for read in arm if read.load == load]
+            elapsed = math.fsum(max(r.request_end_ns for r in read.records)
+                                - min(r.credit_issued_ns for r in read.records) for read in reads)
+            return 1e9 * sum(r.output_tokens for read in reads for r in read.records) / elapsed
+
+        observed = rate(candidate) / rate(reference)
+        if observed < ratio:
+            return f"service_drain_regression: load {load} throughput through drain {observed:.4f} < {ratio:.4f}"
+        long = [r for read in candidate if read.load == load for r in read.records if r.output_tokens > 2000]
+        if long and sum(r.meets(contract) for r in long) < contract.attainment * len(long):
+            return f"service_long_turns: load {load} misses the service promise on turns over 2000 tokens"
+    return ""
+
+
 def reference_grade(
     candidate: Sequence[LoadRead], reference: Sequence[LoadRead],
     contract: ServiceContract, expected: dict[int, dict[str, tuple[int, int]]], *,
@@ -331,6 +369,7 @@ def reference_grade(
     futility_margin: float = 0.0, decode_floors: dict[int, float] | None = None, reference_lane: str = "",
     load_margin: float = 0.0, steady_span: float = 0.0, futility_bar: float = 1.0, cold_span: bool = False,
     itl_bound_s: float = 0.0, decode_p10_floors: dict[int, float] | None = None,
+    drain_ratio: float = 0.0,
 ) -> ServiceVerdict:
     """Grade candidate engine lifetimes against a retained stock reference campaign on the same lane."""
     if (not candidate or len(reference) < 2 or not 0 < error_rate < 0.5 or type(boots) is not int
@@ -345,7 +384,9 @@ def reference_grade(
             or len(set(starts)) != len(starts)
             or any(shapes.setdefault(read.load, shape) != shape for read in every for shape in (_work_shapes(read),))):
         raise ServiceEvidenceError("reference and candidate reads differ in lane, work or identity")
-    lifetimes = [_boot_costs(arm, role, expected, steady_span, cold_span, prices=prices)
+    if type(drain_ratio) not in (int, float) or not 0 <= drain_ratio <= 1:
+        raise ServiceEvidenceError("invalid through-drain floor")
+    lifetimes = [_boot_costs(arm, role, expected, steady_span, cold_span, prices=prices, streamed=bool(drain_ratio))
                  for arm, role in ((reference, "incumbent"), (candidate, "candidate"))]
     if any(list(lifetime) != list(lifetimes[0][0]) for rows in lifetimes for lifetime in rows):
         raise ServiceEvidenceError("reference and candidate lifetimes replay different loads")
@@ -391,7 +432,9 @@ def reference_grade(
         t95 = ttft_p95_s([read for read in candidate if read.load == load])
         if t95 > contract.ttft_bound_s:
             ttft_breach.append((load, t95))
-    if below:
+    if drain_ratio and look >= 2 and (reason := _drain_breach(candidate, reference, drain_ratio, contract)):
+        decision, detail = SpeedStageDecision.FAIL, reason
+    elif below:
         load, rate, floor = below[0]
         decision, detail = SpeedStageDecision.FAIL, (
             f"service_floor_not_met: candidate decode p50 {rate:.1f} tok/s"

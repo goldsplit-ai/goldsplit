@@ -76,6 +76,11 @@ class AgentReplayPlan:
             raise ValueError("agent replay needs at least one sealed window")
         if type(self.warm_windows) is not int or not 0 <= self.warm_windows <= 2:
             raise ValueError("agent replay warm windows are outside their bound")
+        if "stream_credit_share" in manifest.rules and (
+            not 0 < float(manifest.rules["stream_credit_share"]) < 1
+            or self.warm_windows or self.windows != 1 or (len(self.loads) > 1 and not self.load_sessions)
+        ):
+            raise ValueError("stream credit requires a fractional span and one disjoint pass per load")
         if any(type(v) is not bool for v in (
             self.pause_order, self.quality_every_load, self.flush_each_load, self.feedback_turns, self.pause_load,
         )):

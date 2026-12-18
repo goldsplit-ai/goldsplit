@@ -16,12 +16,13 @@ import secrets
 import struct
 import time
 from bisect import bisect_right
+from dataclasses import replace
 
 from goldsplit.eval import pd_engine
 from goldsplit.eval.agent_slice import SliceManifest
 from goldsplit.eval.oci_session_protocol import BatchRequest
 from goldsplit.eval.phase_latency import _cache_report
-from goldsplit.eval.service_capacity import LoadRead, ServiceEvidenceError, TurnRecord
+from goldsplit.eval.service_capacity import LoadRead, ServiceEvidenceError, TurnRecord, _scored_span
 
 
 def _lcp_len(left: list[int] | tuple[int, ...], right: list[int] | tuple[int, ...]) -> int:
@@ -116,6 +117,21 @@ def pause_load_at(traces: list[tuple[str, list[dict]]], floor_tps: float, stagge
     return lambda due: max(1, laps + bisect_right(starts, due % period) - bisect_right(ends, due % period))
 
 
+def _credit_deliveries(read, work, share, deliveries):
+    """A speculative burst arrives together. Never interpolate a rate across a missing step."""
+    _, completed = _scored_span(read, work, share, True)
+    cutoff = max(record.request_end_ns for record in completed)
+    counts = [cutoff]
+    for record in read.records:
+        times = deliveries[record.root_session_id, record.ordinal]
+        if (not times or times[-1][1] != record.output_tokens
+                or times[-1][0] > record.request_end_ns or times[0][0] < record.request_start_ns):
+            raise ServiceEvidenceError("stream does not cover the host request")
+        index = bisect_right(times, (cutoff, record.output_tokens))
+        counts.append(times[index - 1][1] if index else 0)
+    return replace(read, stream_credit=tuple(counts))
+
+
 async def run_multiturn_load_read(session, plan, current: SliceManifest, load: int) -> LoadRead:
     """Execute one decoupled ``(load, sessions_at(load))`` real-text multi-turn window."""
     from goldsplit.eval.agent_replay import _Arrival, _Placement, _record_load_read
@@ -152,6 +168,8 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
     records: list[TurnRecord] = []
     batch_rows: list[object] = []
     bridge_lines: list[str] = []
+    share = float(current.rules.get("stream_credit_share", 0))
+    deliveries = {}
 
     async with session.exchange() as exchange:
         async def run_session_turns(sess_order: int, root_id: str, turns: list[dict]) -> None:
@@ -182,8 +200,13 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
                     if batch_index == session.plan.warmup_count and session.boundary_callback:
                         session.boundary_callback("before_first_timed", batch_index, session.deadline)
                     cache: dict[str, object] = {}
+                    times = []
 
                     def on_progress(message: dict) -> None:
+                        if share:
+                            # The exchange checks each boundary against the output IDs and enforces order.
+                            count = out_len if message["boundary"] == "last" else message.get("completion_tokens", 1)
+                            times.append((to_ns(session.clock()), count))
                         if message.get("boundary") == "last":
                             cache.update(_cache_report(message))
 
@@ -207,6 +230,8 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
                     "ok", cache.get("cached_tokens"), max_itl_ns, ideal_cached,
                 )
                 records.append(record)
+                if share:
+                    deliveries[root_id, ordinal] = times
                 batch_rows.append(row)
                 input_sha = hashlib.sha256(struct.pack(f">{len(ids)}I", *ids)).hexdigest()
                 bridge_lines.append(json.dumps({
@@ -225,7 +250,14 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
 
     records.sort(key=lambda r: (r.root_session_id, r.ordinal))
     (output / "bridge.jsonl").write_text("\n".join(bridge_lines) + "\n")
-    return _record_load_read(session, plan, current, load, records, batch_rows)
+    read = _record_load_read(session, plan, current, load, records, batch_rows)
+    if not share:
+        return read
+    read = _credit_deliveries(read, plan.work_at(load), share, deliveries)
+    with (output / "deliveries.jsonl").open("x") as receipt:
+        for (root, ordinal), times in sorted(deliveries.items()):
+            receipt.write(json.dumps([root, ordinal, times], separators=(",", ":")) + "\n")
+    return read
 
 
 __all__ = ["reconstruct_turn_inputs", "run_multiturn_load_read"]

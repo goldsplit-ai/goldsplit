@@ -55,8 +55,8 @@ exception or a missing receipt leaves this check unresolved.
 For vLLM, `controls/combined` puts the decoder layers, output projection, `tree_cache`, `queue_order` and
 [`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy) in one
 submission. Use it in place of `controls/identity` with a fresh output path.
-The policy prioritizes decode and reduces prefill chunks, leaving vLLM to
-allocate KV pages and apply its own admission checks. The validator measures
+The policy raises the prefill budget when the engine is empty and prioritizes
+decode as the batch fills. vLLM allocates KV pages and checks admission. The validator measures
 the combined engine on the same replay. Changing an engine configuration in
 the local kit does not change the validator's configuration.
 
