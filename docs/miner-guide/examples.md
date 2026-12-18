@@ -26,5 +26,37 @@ and
 addresses that execute on each model. They do not change the qualification
 workload.
 
+## Qwen4 on a single H100
+
+The private development kit lives in `examples/arena_inputs/qwen435b`.
+The operator selects vLLM with `GOLDSPLIT_ENGINE_BACKEND`. The same
+`goldsplit check` command also accepts the SGLang development configuration
+in its own environment. Each environment needs the installed Goldsplit
+distribution and the process bootstrap used by its worker image.
+
+Use a disposable development host with a local Qwen4-35B-A3B-FP8 checkpoint.
+Run these commands from the repository root. Set `MODEL` to the checkpoint
+directory and `OUT` to a new path outside the bundle.
+
+```bash
+kit=examples/arena_inputs/qwen435b
+python -m goldsplit.cli verify "$kit/controls/identity"
+python -m goldsplit.cli check "$kit/controls/identity" \
+  --model "$MODEL" --engine-config "$kit/engine-config.json" \
+  --requests "$kit/development-requests.json" --output "$OUT"
+```
+
+The identity control exercises `model.layers.*.mlp` on the `engine` target.
+Check the eager audit for comparisons and the graph report for a completed,
+captured invocation. Repeat with `controls/wrong` and a fresh output path.
+Scaling the routed output should cause a numerical violation. An engine
+exception or a missing receipt leaves this check unresolved.
+
+For SGLang use `sg-engine-config.json` on the trusted pinned checkpoint.
+The small development requests test dispatch and capture. Qualification uses
+a separate sealed multi-turn workload. Zero input weights give credit only
+for completed output tokens. The validator still charges time spent on new
+inputs and tool results and checks per-stream decode rate and latency.
+
 No registered target permits an engine-wide setup hook. A candidate optimizes only
 its declared node, not unrelated model-serving policy.

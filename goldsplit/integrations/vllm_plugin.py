@@ -126,12 +126,8 @@ def _load_bundle_for_role(role: str) -> bool:
     return True
 
 
-def _fp32_neg_entropy(logits, top_p: float = 1.0) -> object:
-    """FP32 ``-E_{y~q}[-log p(y)] <= 0`` for ORE3, q being p cut to the replay's top-p nucleus (``-H(p)`` at 1).
-
-    The replay samples at the served top_p (``GOLDSPLIT_TEACHER_TOP_P``, set by the engine adapter). vLLM keeps a
-    token iff the mass strictly above it is under top_p, boundary token included (topk_topp_sampler.py:261-265).
-    """
+def _fp32_neg_entropy(logits, top_p: float = 1.0, top_k: int = 0) -> object:
+    """Expected original log probability under the served top-k then top-p distribution."""
     import torch
 
     n = logits.shape[0]
@@ -139,11 +135,14 @@ def _fp32_neg_entropy(logits, top_p: float = 1.0) -> object:
     for lo in range(0, n, 256):
         hi = min(lo + 256, n)
         lp = torch.log_softmax(logits[lo:hi].float(), dim=-1)
-        if top_p >= 1.0:
+        use_k = 0 < top_k < lp.shape[-1]
+        if top_p >= 1.0 and not use_k:
             ent[lo:hi] = -torch.where(lp > -80.0, lp.exp() * lp, 0.0).sum(dim=-1)
             continue
         lp = lp.sort(dim=-1, descending=True).values
-        p = lp.exp()
+        # vLLM keeps ties at the kth logit and renormalizes before the nucleus cutoff.
+        p = (lp.masked_fill(lp < lp[:, top_k-1:top_k], -torch.inf).softmax(-1)
+             if use_k else lp.exp())
         keep = (p.cumsum(dim=-1) - p) < top_p
         keep[:, 0] = True
         ent[lo:hi] = -torch.where(keep & (lp > -80.0), p * lp, 0.0).sum(dim=-1) / torch.where(keep, p, 0.0).sum(dim=-1)
@@ -181,7 +180,8 @@ def _wrap_compute_topk_scores(orig: Callable[..., Any]) -> Callable[..., Any]:
             and max_per_req_token_ids == 0
             and result.logprobs.shape[1] >= 3
         ):
-            neg_ent = _fp32_neg_entropy(logits, float(os.environ.get("GOLDSPLIT_TEACHER_TOP_P", "1")))
+            neg_ent = _fp32_neg_entropy(logits, float(os.environ.get("GOLDSPLIT_TEACHER_TOP_P", "1")),
+                                       int(os.environ.get("GOLDSPLIT_TEACHER_TOP_K", "0")))
             out_ids = result.logprob_token_ids.clone()
             out_lps = result.logprobs.clone()
             out_ids[:, 2] = 0

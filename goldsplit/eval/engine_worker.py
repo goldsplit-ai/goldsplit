@@ -601,8 +601,13 @@ def _pin_engine_processes(plan: str | None, *, pinned: int, lane_engines: int, f
                 ranks.setdefault(side, []).append(int(rank[1]))
                 cpus = {scheduler_cpus[engines[side][1] + int(rank[1])]}
             elif title.startswith("VLLM::EngineCore"):
+                vllm = True
                 cores[side] += 1
                 cpus = {roles[first + side][0]} if roles is not None else pool
+                # With TP1 the uniprocess executor runs GPU rank zero inside EngineCore.
+                if engines[side][2:] == (1, 1):
+                    ranks.setdefault(side, []).append(0)
+                    cpus = {scheduler_cpus[engines[side][1]]}
             elif roles is not None and title.startswith("sglang::data_parallel_controller"):
                 controllers[side] += 1
                 cpus = {roles[first + side][0]}

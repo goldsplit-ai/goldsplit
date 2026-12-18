@@ -55,6 +55,36 @@ def test_node_dispatcher_rereads_every_live_switch_per_call(tmp_path, monkeypatc
     assert float(mlp(x)[0, 0]) == 1.0
 
 
+def test_audit_grades_routed_output_in_a_slotted_moe_record(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    from goldsplit import audit
+
+    @dataclass(slots=True)
+    class Result:
+        routed: torch.Tensor
+        shared: torch.Tensor
+
+    class Moe(torch.nn.Module):
+        def forward(self, x):
+            return Result(x.clone(), x.clone())
+
+    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path))
+    monkeypatch.setenv("GOLDSPLIT_SLOT_AUDIT", "1")
+    monkeypatch.setitem(audit._state, "rate", None)
+    monkeypatch.setattr(audit, "_first_block", {})
+    monkeypatch.setattr(audit, "_stats", {})
+    layers = torch.nn.ModuleList([torch.nn.ModuleDict({"mlp": Moe()})])
+    model = torch.nn.ModuleDict({"model": torch.nn.ModuleDict({"layers": layers})})
+    reg = KernelRegistry()
+    reg.register(KernelImpl(slot="model.layers.*.mlp", bundle_id="wrong", eligibility=Eligibility(),
+                            entry=lambda mod, x: Result(2*x, x.clone())))
+    reg.enable()
+    bind_vllm_model(model, registry=reg)
+    layers[0].mlp(torch.ones(256, 4))
+    row, = receipts.collect(tmp_path, "audit")
+    assert row["violations"] and not row["compare_errors"] and not row["baseline_refused"]
+
+
 def test_vllm_engine_caches_sampling_defaults_retries_flush_and_validates_top_p(tmp_path, monkeypatch) -> None:
     diff_calls = {"n": 0}
     flush_outcomes = iter([False, False, True, False, False])
@@ -94,8 +124,11 @@ def test_vllm_engine_caches_sampling_defaults_retries_flush_and_validates_top_p(
     adapter.shutdown()
 
     # Non-numeric strings pass through override_generation_config; nan/inf raise loudly.
-    coerced = _coerce_structured_vllm_configs({"override_generation_config": {"top_p": "0.95", "tag": "kimi"}})
-    assert coerced["override_generation_config"] == {"top_p": 0.95, "tag": "kimi"}
+    coerced = _coerce_structured_vllm_configs(
+        {"override_generation_config": {"top_p": "0.95", "top_k": "20", "tag": "kimi"}}
+    )
+    assert coerced["override_generation_config"] == {"top_p": 0.95, "top_k": 20, "tag": "kimi"}
+    assert type(coerced["override_generation_config"]["top_k"]) is int
     with pytest.raises(ValueError, match="finite"):
         _coerce_structured_vllm_configs({"override_generation_config": {"top_p": "nan"}})
 
@@ -111,9 +144,15 @@ def test_vllm_engine_caches_sampling_defaults_retries_flush_and_validates_top_p(
     with pytest.raises(ValueError, match="outside"):
         VllmEngineAdapter.from_engine_kwargs({"model_path": str(tmp_path), "override_generation_config": {"top_p": True}})
     monkeypatch.delenv("GOLDSPLIT_SEEDED_SAMPLING")
+    monkeypatch.setenv("GOLDSPLIT_TEACHER_ENTROPY", "1")
+    teacher = VllmEngineAdapter.from_engine_kwargs(
+        {"model_path": str(tmp_path), "override_generation_config": {"top_k": "20"}})
+    assert os.environ["GOLDSPLIT_TEACHER_TOP_K"] == "20"
+    teacher.shutdown()
     monkeypatch.delenv("GOLDSPLIT_TEACHER_ENTROPY", raising=False)
     ad2 = VllmEngineAdapter.from_engine_kwargs({"model_path": str(tmp_path)})
     assert "GOLDSPLIT_TEACHER_TOP_P" not in os.environ
+    assert "GOLDSPLIT_TEACHER_TOP_K" not in os.environ
     ad2.shutdown()
 
 
@@ -122,6 +161,10 @@ def test_entropy_nan_guard_4d_gqa_state_rows_seeded_edge_cases_and_config_caps(t
     logits = torch.tensor([[1.0, 0.5, float("-inf"), float("-inf")]])
     ent = _fp32_neg_entropy(logits, top_p=0.95)
     assert math.isfinite(float(ent[0])) and float(ent[0]) <= 0.0
+    logits = torch.tensor([[0.50, 0.25, 0.15, 0.10], [0.40, 0.25, 0.25, 0.10]]).log()
+    scored = _fp32_neg_entropy(logits, top_p=0.60, top_k=2)
+    assert scored.tolist() == pytest.approx([math.log(.50), (.40*math.log(.40)+.25*math.log(.25))/.65])
+    assert float(_fp32_neg_entropy(logits, top_k=1)[0]) == pytest.approx(math.log(.50))
 
     # _state_rows reads and restores 4D GQA draft cache [block, head, token, width] in place.
     buf = torch.zeros(3, 2, 4, 8, dtype=torch.bfloat16)

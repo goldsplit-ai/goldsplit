@@ -110,6 +110,12 @@ def test_api_revenue_ideal_cache_billing_and_policy24_gates():
     r_hit = TurnRecord("s0", "main", 0, base, base, base + 200_000_000, base + 1_200_000_000, 10_000, 150, "ok", 9_000, 100_000_000, 9_000)
     r_evict = TurnRecord("s0", "main", 0, base, base, base + 200_000_000, base + 1_200_000_000, 10_000, 150, "ok", 0, 100_000_000, 9_000)
     assert turn_list_value(r_hit, prices) == turn_list_value(r_evict, prices)
+    decode = ApiPriceTable(0, 0, 1)
+    assert ApiPriceTable.from_dict(decode.to_dict()) == decode
+    assert effective_revenue_summary([r_hit, r_evict], 3, decode) == pytest.approx(1e6 / 100)
+    for weights in [(0, 1, 1), (-1, 0, 1), (0, 0, 0)]:
+        with pytest.raises(ValueError):
+            ApiPriceTable(*weights)
 
     def make_read(arm: str, boot_idx: int, *, end_ns: int, itl_ns: int):
         b0 = (boot_idx + 1) * 100_000_000_000

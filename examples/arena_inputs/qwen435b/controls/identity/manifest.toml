@@ -1,0 +1,11 @@
+bundle_id = "node-identity-control"
+abi_version = "goldsplit-op-abi-v0"
+
+[competition]
+target = "engine"
+mode = "slot"
+
+[[ops]]
+slot = "model.layers.*.mlp"
+source = "kernels/forward.py"
+entry = "forward"

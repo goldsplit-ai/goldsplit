@@ -148,45 +148,63 @@ def verify_nodes(bundle: str) -> int:
 
 def _engine(config: dict, bundle: str, requests: list[dict], root: Path,
             *, phase: str, seed: int, row_floor_ppm: int) -> None:
-    """The exp_cell procedure, using the same scheduler binder as qualification."""
     from goldsplit import bootstrap, receipts, seam
     from goldsplit.eval import pd_engine
     from goldsplit.eval.engine_worker import (
         _active_execution_members, _candidate_receipt_failure, _eager_audit_engine,
-        _engine_child_failed, _report_running_engine_failures, _require_execution_completion,
+        _engine_backend, _engine_child_failed, _report_running_engine_failures,
+        _require_execution_completion, build_session_environment,
     )
 
     receipt_dir = root / "receipts"
     receipt_dir.mkdir()
-    os.environ.update(
-        GOLDSPLIT_ACTIVE="1", GOLDSPLIT_BUNDLE_PATH=bundle,
-        GOLDSPLIT_SEAM_RECEIPT_DIR=str(receipt_dir), SGLANG_PLUGINS="goldsplit",
-        GOLDSPLIT_SLOT_AUDIT="1" if phase == "audit" else "0",
-        GOLDSPLIT_SLOT_AUDIT_SEED=str(seed), GOLDSPLIT_SLOT_AUDIT_FLOOR_PPM=str(row_floor_ppm),
-        HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
-    )
-    # The arena's engine environment, as the sealed configuration sets it for the
-    # validator's ranks: the DeepSeek-V4.1 Engram host tables are switched on here.
     options = dict(config)
     environment = options.pop("engine_env", {})
     # A prefill/decode arena checks on one engine with the prefill role's settings, as its eager audit runs.
     options, environment = pd_engine.colocated(options, environment)
-    os.environ.update(environment)
+    backend = _engine_backend(environment)
+    os.environ.update(build_session_environment(
+        active=True, bundle_path=bundle, receipt_dir=str(receipt_dir),
+        install_seams=True, audit_policy=None, engine_env=environment,
+    ))
+    if backend == "vllm":
+        # A miner's standalone process has no validator runtime-cache mount.
+        os.environ["GOLDSPLIT_CUTE_SEED"] = str(root / "cute")
+    os.environ.update(
+        GOLDSPLIT_SLOT_AUDIT="1" if phase == "audit" else "0",
+        GOLDSPLIT_SLOT_AUDIT_SEED=str(seed), GOLDSPLIT_SLOT_AUDIT_FLOOR_PPM=str(row_floor_ppm),
+        HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+    )
     seam.mark_driver()
     bootstrap.install()
-    import sglang as sgl
+    if backend == "vllm":
+        import vllm
+        from goldsplit.integrations.vllm_engine import VllmEngineAdapter, eager_audit_vllm_kwargs
 
-    if phase == "audit":
-        _eager_audit_engine(options)
-    options["custom_sigquit_handler"] = _engine_child_failed
-    report = {"phase": phase, "sglang_version": sgl.__version__, "engine": options,
+        if phase == "audit":
+            eager_audit_vllm_kwargs(options)
+        version = vllm.__version__
+    else:
+        import sglang as sgl
+
+        if phase == "audit":
+            _eager_audit_engine(options)
+        options["custom_sigquit_handler"] = _engine_child_failed
+        version = sgl.__version__
+    report = {"phase": phase, "backend": backend, f"{backend}_version": version, "engine": options,
               "environment": environment, "decision": "ERROR", "detail": "engine did not complete"}
     engine = None
     try:
-        engine = sgl.Engine(**options)
-        _report_running_engine_failures(engine)
-        for request in requests:
-            engine.generate(**request)
+        if backend == "vllm":
+            engine = VllmEngineAdapter.from_engine_kwargs(options)
+            for request in requests:
+                # The synchronous teacher path serializes prompts, losing the decode batch.
+                engine.loop.run_until_complete(engine.async_generate(**request))
+        else:
+            engine = sgl.Engine(**options)
+            _report_running_engine_failures(engine)
+            for request in requests:
+                engine.generate(**request)
         members = receipts.require(str(receipt_dir), "active", context="miner check")
         count = int(options.get("tp_size", 1))  # the form booted above, a pair's prefill role
         slots = _active_execution_members(members, expected_member_count=count)
@@ -315,7 +333,7 @@ def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("check", help="run node audit and graph checks in the arena image")
     parser.add_argument("bundle")
     parser.add_argument("--model", required=True, help="local model directory inside the image")
-    parser.add_argument("--engine-config", required=True, help="published SGLang engine options JSON")
+    parser.add_argument("--engine-config", required=True, help="published SGLang or vLLM engine options JSON")
     parser.add_argument("--requests", required=True, help="JSON array of Engine.generate argument objects")
     parser.add_argument("--output", required=True, help="new directory for logs, inputs and raw receipts")
     parser.add_argument("--seed", type=int, default=7, help="shared audit sampling seed")

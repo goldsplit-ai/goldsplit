@@ -148,7 +148,7 @@ def _coerce_structured_vllm_configs(vllm_kwargs: dict[str, Any]) -> dict[str, An
         for key, value in coerced["override_generation_config"].items():
             if isinstance(value, str):
                 try:
-                    parsed = float(value)
+                    parsed = int(value) if key == "top_k" else float(value)
                 except ValueError:
                     gen_cfg[key] = value
                 else:
@@ -288,13 +288,21 @@ class VllmEngineAdapter:
         from vllm.v1.engine.async_llm import AsyncLLM
 
         vllm_kwargs = _coerce_structured_vllm_configs(translate_engine_kwargs(kwargs))
-        top_p = (vllm_kwargs.get("override_generation_config") or {}).get("top_p")
-        if top_p is None and isinstance(vllm_kwargs.get("model"), str):
+        sampling = vllm_kwargs.get("override_generation_config") or {}
+        if isinstance(vllm_kwargs.get("model"), str) and not {"top_p", "top_k"} <= sampling.keys():
             gen_path = Path(vllm_kwargs["model"]) / "generation_config.json"
             if gen_path.is_file():
-                top_p = json.loads(gen_path.read_text(encoding="utf-8")).get("top_p")
+                sampling = {**json.loads(gen_path.read_text(encoding="utf-8")), **sampling}
+        top_p = sampling.get("top_p")
         seeded = os.environ.get(SEEDED_SAMPLING_ENV) == "1"
         teacher_entropy = os.environ.get("GOLDSPLIT_TEACHER_ENTROPY") == "1"
+        top_k = sampling.get("top_k")
+        if teacher_entropy and top_k is not None:
+            if type(top_k) is not int or top_k < -1:
+                raise ValueError("sealed top_k must be an integer >= -1")
+            os.environ["GOLDSPLIT_TEACHER_TOP_K"] = str(top_k)
+        else:
+            os.environ.pop("GOLDSPLIT_TEACHER_TOP_K", None)
         if (seeded or teacher_entropy) and top_p is not None:
             # The teacher's entropy and seeded pick score the nucleus the replay sampled from, and a seeded engine
             # serves no other (goldsplit.integrations.vllm_seeded, which requires it); spawned workers inherit this.
