@@ -28,7 +28,10 @@ workload.
 
 ## Qwen4 on a single H100
 
-The private development kit lives in `examples/arena_inputs/qwen435b`.
+The [Qwen4 development kit](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b)
+includes a Linux x86-64 Dockerfile, runtime pins and three controls.
+Keep `arena = "qwen435b-h100-node-v1"` in the bundle's `[competition]`
+section to select this arena. Build the image from the repository root.
 For the Qwen4 RL profile, optimize aggregate decoded tokens per GPU-second
 with 96 sessions offered. The engine can admit fewer at once. The validator
 counts streamed output during the busy interval and requires at least 97%
@@ -70,7 +73,8 @@ For SGLang use `sg-engine-config.json` on the trusted pinned checkpoint.
 The small development requests test dispatch and capture. Qualification uses
 a separate sealed multi-turn workload. Zero input weights give credit only
 for completed output tokens. The validator still charges time spent on new
-inputs and tool results and checks per-stream decode rate and latency.
+inputs and tool results. Per-stream decode rates and latency are diagnostics
+for this profile.
 
 No registered target permits an engine-wide setup hook. A candidate optimizes only
 its declared node, not unrelated model-serving policy.

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#fbfaf6">
+<title>Qwen4 35B · Goldsplit arena</title>
+<meta name="description" content="Prepare Qwen4-35B-A3B-FP8 inference optimizations on a single H100. Goldsplit submissions are closed.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M8 7h16l6 18H2z' fill='%23b8871f'/%3E%3C/svg%3E">
+<style>
+:root{--paper:#fbfaf6;--wash:#f2efe5;--ink:#191812;--muted:#6a6456;--gold:#896114;--accent:#b8871f;--line:#ddd8c9;
+  --serif:"Iowan Old Style",Palatino,Georgia,serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+@media(prefers-color-scheme:dark){
+  :root{--paper:#11110e;--wash:#1d1c17;--ink:#f7f3e9;--muted:#bbb4a4;--gold:#e7bf65;--accent:#ddb049;--line:#38362d}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header,main,footer{width:min(1100px,90%);margin:auto}
+header,footer,.row,nav,.logo,.state,.links{display:flex;align-items:center;gap:18px}
+header,footer,.row{justify-content:space-between}
+header{padding:24px 0;border-bottom:1px solid var(--line)}
+a{color:var(--gold);text-underline-offset:4px}
+a:hover{color:var(--ink)}
+button{color:inherit;font:inherit;background:none;cursor:pointer}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+nav a,.logo,.primary{text-decoration:none;color:var(--ink)}
+.logo{font:600 24px var(--serif);letter-spacing:-1px;gap:8px}
+nav,footer,.state,.links{font-size:14px}
+.state{gap:8px;border:1px solid var(--line);border-radius:30px;padding:6px 13px}
+.state:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
+.eyebrow,dt,.tag{font:600 12px/1.4 var(--mono);letter-spacing:.09em;color:var(--gold);text-transform:uppercase}
+.hero{padding:58px 0 38px}
+h1,h2,h3,p,figure,dl,dd{margin:0}
+h1,h2,h3{font-family:var(--serif);font-weight:500;line-height:1.05;letter-spacing:-.045em}
+h1{font-size:clamp(54px,7vw,90px);margin:17px 0 13px}
+h2{font-size:clamp(32px,3vw,40px)}
+.intro{font-size:clamp(18px,2vw,21px);line-height:1.5;max-width:620px;color:var(--muted)}
+.links{margin-top:27px;gap:24px;flex-wrap:wrap}
+.primary{background:var(--ink);color:var(--paper);padding:12px 18px;border-radius:5px;font-weight:600}
+.primary:hover{background:var(--gold);color:var(--paper)}
+dl{display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid var(--line);padding:22px 0}
+dl div+div{padding-left:28px;border-left:1px solid var(--line)}
+dt{color:var(--muted);font-size:11px}
+dd{font-size:18px;font-weight:500;margin-top:5px}
+.explain,.prepare{padding:45px 0;display:grid;grid-template-columns:1fr 1.35fr;align-items:start;gap:7%}
+.modes{display:flex;gap:18px;margin:20px 0 14px;border-bottom:1px solid var(--line)}
+.modes button{padding:5px 0 9px;border:0;border-bottom:2px solid transparent;font-size:14px;color:var(--muted)}
+.modes [aria-pressed=true]{border-color:var(--accent);color:var(--ink);font-weight:600}
+.muted,figcaption,footer,.copy{color:var(--muted)}
+figure{background:var(--wash);border:1px solid var(--line);border-radius:8px;padding:20px 25px}
+.tag{font-size:11px}
+figure svg{display:block;width:100%;margin:6px auto 8px}
+figure text{fill:var(--muted);font:13px var(--mono)}
+figure #window{fill:var(--accent);opacity:.12}
+figure .tokens{stroke:var(--accent);stroke-width:10;stroke-dasharray:4 2}
+figure .context{stroke:var(--muted);stroke-width:10;stroke-dasharray:4 2;opacity:.48}
+figure .rule{stroke:var(--accent);stroke-dasharray:3 4}
+figcaption{font-size:13px}
+.prepare{border-top:1px solid var(--line)}
+.prepare p{margin-top:12px}
+.copy{font:13px var(--mono);border:1px solid var(--line);border-radius:4px;padding:5px 10px;flex:none}
+.copy:hover{border-color:var(--accent);color:var(--ink)}
+.fields{min-width:0}
+code{display:block;overflow-wrap:anywhere;user-select:all;font:14px/1.6 var(--mono)}
+.field{padding:0 0 21px}
+.field+.field{border-top:1px solid var(--line);padding:16px 0 0}
+.field .row{margin-bottom:6px}
+.field a{font-size:13px}
+footer{border-top:1px solid var(--line);padding:20px 0 36px;flex-wrap:wrap}
+[hidden]{display:none}
+@media(max-width:800px){
+  .explain,.prepare{grid-template-columns:1fr;gap:24px;padding:32px 0}
+  dl{grid-template-columns:1fr 1fr;row-gap:20px}
+  dl div:nth-child(odd){padding:0;border:0}
+  dl div:nth-child(even){padding-left:18px}
+  .hero{padding:38px 0 30px}
+  dd{font-size:16px}
+  .hero>.row{align-items:flex-start;flex-direction:column-reverse;gap:20px}
+  nav a:first-child{display:none}
+  figure{padding:16px}
+  .modes{gap:16px}
+  .links{gap:16px}
+}
+</style>
+</head>
+<body>
+<header>
+  <a class="logo" href="https://goldsplit.ai/"><svg width="28" height="20" viewBox="0 0 26 18" aria-hidden="true"><path d="M5 1h16l4 16H1z" fill="var(--accent)"/><path d="M7.5 4h11" stroke="var(--paper)" stroke-width="1.2"/></svg>Goldsplit</a>
+  <nav><a href="#scoring">Scoring</a><a href="#prepare">Miner setup</a><a href="https://github.com/goldsplit-ai/goldsplit">GitHub ↗</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <div class="row"><div class="eyebrow">Inference arena &nbsp;/&nbsp; Developer preview</div><span class="state">Submissions closed</span></div>
+    <h1>Qwen4 35B</h1>
+    <p class="intro">Make one H100 serve more tokens per second across 96 concurrent sessions while preserving model quality.</p>
+    <div class="links">
+      <a class="primary" href="https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b">Open miner kit &nbsp;↗</a>
+      <a href="#scoring">How scoring works ↓</a>
+    </div>
+  </section>
+  <dl>
+    <div><dt>Checkpoint</dt><dd>35B-A3B-FP8</dd></div>
+    <div><dt>Hardware</dt><dd>1 × H100 · 80 GB</dd></div>
+    <div><dt>Engine</dt><dd>vLLM · TP1</dd></div>
+    <div><dt>Workload</dt><dd>Multi-turn RL</dd></div>
+  </dl>
+  <section class="explain" id="scoring">
+    <div>
+      <h2>How scoring works</h2>
+      <div class="modes" role="group" aria-label="Scoring details">
+        <button aria-pressed="true">Throughput</button><button aria-pressed="false">Completion</button><button aria-pressed="false">Quality</button>
+      </div>
+      <p id="description" class="muted" aria-live="polite">The validator counts tokens as they arrive during the busy interval. Tokens from replies still in progress count too. Individual stream latency is diagnostic.</p>
+    </div>
+    <figure>
+      <div class="row"><span class="tag" id="stage">Busy interval</span><span class="tag muted">Illustration</span></div>
+      <svg viewBox="0 0 490 156" role="img" aria-label="Four stylized streams showing when output tokens arrive.">
+        <rect id="window" x="144" y="12" width="202" height="114"/>
+        <path class="rule" id="bounds" d="M144 12v114M346 12v114"/>
+        <g id="streams">
+          <text x="0" y="34">01</text><text x="0" y="60">02</text><text x="0" y="86">03</text><text x="0" y="112">04</text>
+          <path class="context" d="M38 30h138m18 0h227M67 56h254M95 82h175m22 0h171M128 108h255"/>
+          <path class="tokens" id="counted" d="M146 30h30m18 0h152M145 56h176M149 82h121m22 0h54M146 108h200"/>
+        </g>
+        <g id="quality" style="display:none"><text y="48">Stock</text><text y="100">Candidate</text>
+          <path class="context" d="M105 44h114m12 0h54m12 0h120"/>
+          <path class="tokens" d="M105 96h108m12 0h66m12 0h120"/>
+          <text x="250" y="76" text-anchor="middle">↕</text>
+        </g>
+        <text id="xaxis" x="245" y="149" text-anchor="middle">Time →</text>
+      </svg>
+      <figcaption id="caption">Gold marks the output tokens counted in the speed measurement.</figcaption>
+    </figure>
+  </section>
+  <section class="prepare" id="prepare">
+    <div>
+      <h2>Prepare your bundle</h2>
+      <p class="muted">Set <code style="display:inline">competition.arena</code> in your manifest. Use the public key to test encryption locally. Wait for intake to open before submitting.</p>
+    </div>
+    <div class="fields">
+      <div class="field">
+        <div class="row"><span class="eyebrow">Arena ID</span><button class="copy" data-copy="arena">Copy</button></div>
+        <code id="arena">qwen435b-h100-node-v1</code>
+      </div>
+      <div class="field">
+        <div class="row"><span class="eyebrow">Bundle encryption key</span><button class="copy" data-copy="key" hidden>Copy</button></div>
+        <code id="key" aria-live="polite">Loading public key…</code>
+        <a href="/api/bundle-encryption-key">View key as JSON ↗</a>
+      </div>
+    </div>
+  </section>
+</main>
+<footer><span>Goldsplit</span><a href="https://github.com/goldsplit-ai/goldsplit/blob/main/docs/architecture/slot-contract.md">Optimization rules ↗</a></footer>
+<script>
+const byId = id => document.getElementById(id);
+const modes = [
+  [byId("stage").textContent, byId("description").textContent, byId("caption").textContent],
+  ["Through the last reply", "Every reply must finish. Throughput measured through the final reply must reach at least 97% of the stock engine’s rate.", "The completion check includes the time spent draining the last requests."],
+  ["Pristine T", "The validator checks numerical correctness and graph execution. A separate stock engine checks whether sampling quality shifts in either direction.", "The quality check catches changes such as artificially sharpening logits."]
+];
+const buttons = document.querySelectorAll(".modes button");
+buttons.forEach((button, i) => button.onclick = () => {
+  buttons.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+  ["stage","description","caption"].forEach((id, j) => byId(id).textContent = modes[i][j]);
+  byId("window").setAttribute("x", i ? 36 : 144);
+  byId("window").setAttribute("width", i ? 430 : 202);
+  byId("bounds").setAttribute("d", i ? "M36 12v114M466 12v114" : "M144 12v114M346 12v114");
+  byId("streams").style.display = i === 2 ? "none" : "";
+  byId("quality").style.display = i === 2 ? "" : "none";
+  byId("window").style.display = byId("bounds").style.display = i === 2 ? "none" : "";
+  byId("xaxis").textContent = i === 2 ? "Sampling comparison" : "Time →";
+  byId("counted").style.display = i ? "none" : "";
+  document.querySelector("#streams .context").style.stroke = i ? "var(--accent)" : "";
+  document.querySelector("#streams .context").style.opacity = i ? "1" : "";
+});
+for (const button of document.querySelectorAll("[data-copy]")) button.onclick = async () => {
+  const node = byId(button.dataset.copy);
+  try { await navigator.clipboard.writeText(node.textContent); button.textContent = "Copied"; }
+  catch { window.getSelection().selectAllChildren(node); button.textContent = "Selected"; }
+  setTimeout(() => button.textContent = "Copy", 1800);
+};
+fetch("/api/bundle-encryption-key", {cache:"no-store"}).then(async response => {
+  const data = await response.json();
+  if (!response.ok || data.algorithm !== "x25519-sealedbox-v1" || !/^[0-9a-f]{64}$/.test(data.public_key)) throw Error();
+  byId("key").textContent = data.public_key;
+  document.querySelector('[data-copy="key"]').hidden = false;
+}).catch(() => byId("key").textContent = "Public key unavailable. Wait before packaging.");
+</script>
+</body>
+</html>

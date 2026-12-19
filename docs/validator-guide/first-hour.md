@@ -133,13 +133,12 @@ goldsplit chain-validate \
   --private-root chain_intake/private \
   --publication-root chain_intake/worker \
   --audit-log chain_intake/chain-audit.jsonl \
-  --intake-only \
   --once
 ```
 
 This command reads finalized history, reserves arrivals, verifies bundle hashes, and
-publishes immutable copies. It needs no wallet and never qualifies or settles;
-`--intake-only` is required, and the commissioned standing supervisor owns those stages.
+publishes immutable copies. It needs no wallet. The commissioned standing supervisor
+owns qualification and settlement.
 Intake enforces the per-hotkey limit of one evaluated submission per registered
 hotkey (infrastructure faults do not spend the hotkey; GPU evaluation is funded
 via Gamma).

@@ -11,6 +11,8 @@ from functools import lru_cache
 from pathlib import Path
 from threading import RLock
 
+from dashboard.sources import worker_spools
+
 from goldsplit.chain.baseline_band import qualification_speed, qualification_speed_from_payload
 from goldsplit.chain.remote_qualification_evidence import RemoteEvidenceArtifact
 from goldsplit.eval.remote_run_download import worker_log_download
@@ -48,7 +50,8 @@ def submission_forensics(
     """Render the same request explanation as ``chain-miner-report`` for the UI."""
     # Cold concurrent reads of PD reports exceeded the dashboard's 1 GB cap (2026-10-28).
     with _REPORT_LOCK:
-        return _submission_forensics(spool_root, reservation_id, target_id=target_id)
+        return [run for root in worker_spools(spool_root)
+                for run in _submission_forensics(root, reservation_id, target_id=target_id)]
 
 
 def _submission_forensics(spool_root, reservation_id, *, target_id):
@@ -206,10 +209,15 @@ def forensics_log(
 ) -> ForensicsLog:
     """Return raw diagnostic text only after proving request/submission binding."""
 
-    runs = submission_forensics(spool_root, reservation_id)
-    run = next((row for row in runs if row["request_id"] == request_id), None)
-    if run is None:
+    with _REPORT_LOCK:
+        matches = [(root, run) for root in worker_spools(spool_root)
+                   for run in _submission_forensics(root, reservation_id, target_id="")
+                   if run["request_id"] == request_id]
+    if not matches:
         raise ForensicsNotFound("request does not belong to this submission")
+    if len(matches) != 1:
+        raise DashboardForensicsError("request belongs to multiple worker spools")
+    spool_root, run = matches[0]
     if not isinstance(run.get("worker_log"), dict):
         raise ForensicsUnavailable(
             str(run.get("worker_log_state") or "worker log is not retained")

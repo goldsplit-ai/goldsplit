@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!NOTICE
+!LICENSE
+!goldsplit
+!goldsplit/**
+!examples/arena_inputs/qwen435b
+!examples/arena_inputs/qwen435b/**
+**/__pycache__
+**/*.pyc
+**/._*
+**/.DS_Store

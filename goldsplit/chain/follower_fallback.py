@@ -71,7 +71,7 @@ def _burn_offer(subtensor, store, signer):
 
 
 def follow_with_fallback(*, store, subtensor, wallet, url, expected_authority,
-                         max_skew_seconds, refresh_blocks, dry_run=False, now=None):
+                         max_skew_seconds, refresh_blocks, dry_run=False, now=None, require_ingot=False):
     """Select fresh, retained, or burn weights, then reconcile the exact vector."""
     now = time.time() if now is None else now
     signer = wallet.hotkey.ss58_address
@@ -86,6 +86,12 @@ def follow_with_fallback(*, store, subtensor, wallet, url, expected_authority,
             max_skew_seconds=max_skew_seconds, expected_authority=expected_authority,
         )
         projection = source.projection
+        if require_ingot:
+            from goldsplit.chain.ingot import SCHEMA
+
+            if (projection.allocation_evidence is None or projection.allocation_evidence.schema != SCHEMA
+                    or projection.validator_hotkey != signer):
+                raise WeightShareError("expected the joint Ingot offer for this signer")
         if (projection.chain_scope_digest != store.scope.digest
                 or projection.netuid != store.scope.netuid):
             raise WeightShareError("fetched projection differs from the connected chain scope")
@@ -114,6 +120,9 @@ def follow_with_fallback(*, store, subtensor, wallet, url, expected_authority,
         if not 0 <= now - cached["observed_at"] <= MAX_RETAINED_SECONDS:
             raise WeightShareError("last distinct source offer is over twelve hours old")
     except Exception as exc:
+        if require_ingot:
+            # An old row may now pay a replaced king. A full owner burn loses both pools.
+            raise
         # Never use an unauthenticated/error response as a vector. The saved
         # authenticated source is the only candidate for the availability path.
         logger.warning("follow-weights: source unavailable: %s: %s", type(exc).__name__, exc)
@@ -145,6 +154,8 @@ def follow_with_fallback(*, store, subtensor, wallet, url, expected_authority,
         # A new source arriving in the very same finalized block waits one
         # block, preserving the journal's same-block non-equivocation rule.
         if retained.effective_block >= offer.projection.effective_block:
+            if require_ingot and retained.allocation_evidence != offer.projection.allocation_evidence:
+                raise WeightShareError("joint offer differs at the follower journal head")
             offer = CurrentWeightOffer(retained)
             journal = SQLiteFollowerWeightPublicationJournal(store, offer)
     result = publish_followed_weights(

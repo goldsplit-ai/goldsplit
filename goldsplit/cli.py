@@ -350,11 +350,11 @@ def _cmd_set_weights_once(args: argparse.Namespace) -> int:
                 ),
             )
             if args.burn_hotkey:
+                from goldsplit.chain.arena_weight_projection import require_no_joint_offer
+
+                require_no_joint_offer(store)
                 projection = store.build_burn_weight_projection(
-                    policy=policy,
-                    context=context,
-                    netuid=args.netuid,
-                    burn_hotkey=args.burn_hotkey,
+                    policy=policy, context=context, netuid=args.netuid, burn_hotkey=args.burn_hotkey,
                 )
                 burn_uid = dict(
                     zip(metagraph.hotkeys, metagraph.uids, strict=True)
@@ -759,10 +759,7 @@ def _cmd_follow_weights_once(
     args: argparse.Namespace, subtensor: object | None = None
 ) -> int:
     from goldsplit import chain
-    from goldsplit.chain.intake import (
-        FinalizedIntakeStore,
-        IntakeScope,
-    )
+    from goldsplit.chain.intake import FinalizedIntakeStore, IntakeScope
     from goldsplit.chain.weight_share import DEFAULT_MAX_SKEW_SECONDS
     from goldsplit.chain.follower_fallback import follow_with_fallback
 
@@ -787,6 +784,7 @@ def _cmd_follow_weights_once(
             store=store, subtensor=subtensor, wallet=wallet, url=args.url,
             expected_authority=expected_authority, max_skew_seconds=skew,
             refresh_blocks=args.refresh_blocks, dry_run=args.dry_run,
+            require_ingot=args.require_ingot,
         )
     print(
         f"follow-weights mode={mode} projection={result.projection_digest} "
@@ -1834,11 +1832,10 @@ def build_parser() -> argparse.ArgumentParser:
             "commit-reveal reconciler (signer role; not the eval host)"
         ),
     )
-    sp.add_argument(
-        "--url",
-        required=True,
-        help="base URL of the authority serve-weights endpoint (no path suffix)",
-    )
+    sp.add_argument("--url", required=True,
+                    help="base URL of the authority serve-weights endpoint (no path suffix)")
+    sp.add_argument("--require-ingot", action="store_true",
+                    help="require a fresh joint Ingot offer, refusing cached or full-burn substitution")
     sp.add_argument(
         "--journal-db",
         default="chain_intake/follow_weights.sqlite3",

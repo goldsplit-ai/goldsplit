@@ -97,13 +97,12 @@ goldsplit chain-validate \
   --private-root chain_intake/private \
   --publication-root chain_intake/worker \
   --audit-log chain_intake/chain-audit.jsonl \
-  --intake-only \
   --once
 ```
 
 Remove `--once` to run continuously; `--interval` controls the delay between passes.
 
-`chain-validate` requires `--intake-only` and accepts only its declared intake schema.
+`chain-validate` performs intake only and accepts its declared intake schema.
 Chain-signing credentials, external evaluator commands, scoring policy, and weight
 publication belong to separate authorities and must not be added to the validator-loop
 service. Qualification and settlement run in the
@@ -399,6 +398,11 @@ carries schema `goldsplit-standing-weights-config-v2` with `network` (explicit
 (owner-only path to the push credential set), `confirmation_journal` (owner-only
 path to the signer's publication journal, which starts each reward's decay),
 `attribution_hotkey`, `half_life_blocks`, `refresh_blocks`, and `burn_hotkey`.
+For [joint Ingot offers](settlement-and-weights.md#joint-ingot-offers) it also
+names the deployed selector and activation block under `ingot`. This mode
+requires both live sources and never substitutes a Goldsplit-only checkpoint.
+The following standalone behavior applies when `ingot` is absent.
+
 Every `max(1, refresh_blocks // 2)` blocks the service reads the finalized head
 and metagraph, reopens the intake store, and pushes the current V1 offer: the
 real projection whenever an active reward claim or crowned arena exists;

@@ -27,7 +27,7 @@ def test_unpaid_crown_keeps_pass_authority_without_blocking_rewards(tmp_path, mo
         "history": [{"from_block": block, "weights_ppm": {"only": 1_000_000}}
                     for block in (0, 12)],
     })
-    stage = SimpleNamespace(attribution_hotkey="validator", burn_hotkey="validator",
+    stage = SimpleNamespace(attribution_hotkey="validator", burn_hotkey="validator", ingot=None,
                             arena_allocation_path=tmp_path / "allocation.json" if static else None,
                             confirmation_journal=None)
     monkeypatch.setattr(allocation, "load_allocation", lambda path: schedule)

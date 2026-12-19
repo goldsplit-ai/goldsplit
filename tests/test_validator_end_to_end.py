@@ -50,12 +50,9 @@ test-supplied and measurement-only: the verdict, speedup, audit policy and
 evidence, the selection commitment and secret reference sealed by the pod
 secret, the authority, source and plan digests, and the attempt and report bytes.
 
-Known gap, left unasserted: the intake pass that demotes the verbatim example
-writes no ``chain-audit.jsonl`` record. ``run_pass`` reports that copy as
-``"validator_reference:<name>"``, ``pass_audit_record`` rejects the non-digest
-value ("chain audit copies digest is malformed"), and ``run_validator`` logs the
-append failure and continues. Reproduce by asserting one record after the
-first intake pass below.
+Regression for "chain audit copies digest is malformed": the verbatim example
+once dropped the entire intake pass. Its redacted rejection and both other
+publications must survive together in the audit log.
 """
 
 from __future__ import annotations
@@ -178,6 +175,9 @@ def test_finalized_submissions_qualify_settle_and_project_weights(
         rows = {row.arrival.hotkey: row for row in store.all()}
     assert sorted(rows) == sorted(MINERS)
     assert rows["miner-copy"].status == "failed" and "validator_reference" in rows["miner-copy"].reason
+    audit = json.loads((validator / "chain-audit.jsonl").read_text())
+    assert audit["rejected"] == {rows["miner-copy"].reservation_id: "validator_reference"}
+    assert set(audit["published"]) == {rows[name].reservation_id for name in BODIES}
     assert {rows[name].status for name in BODIES} == {"published"}
     assert [rows[name].arrival.event_index for name in MINERS] == [0, 1, 2]
     assert e2e.intake(root, state, origin, monkeypatch) == []  # restart: nothing refetched or re-reserved

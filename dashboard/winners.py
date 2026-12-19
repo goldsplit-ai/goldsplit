@@ -27,7 +27,7 @@ def qualified_winners(con, *, include_waiting: bool = False) -> list[dict[str, A
             | reward_comparison_summary(comparisons.get(row["reservation_id"], {}))
             for row in con.execute("""
         SELECT sc.reservation_id, sc.status, sc.reason, sc.candidate_json,
-               r.*, r.block AS submission_block,
+               r.hotkey, r.competition_arena, r.block AS submission_block,
                NOT (""" + reward_visibility_sql(con) + """) AS waiting_for_queue,
                max(q.retained_block) AS passed_block
         FROM settlement_candidates sc

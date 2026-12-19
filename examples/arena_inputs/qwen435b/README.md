@@ -19,7 +19,20 @@ the cache handoff guards and completion receipts. A separate pristine engine
 checks the quality of the timed outputs. This keeps the GPU cost of hashing
 pages out of the speed comparison.
 
-Run the following in a disposable worker. Set `MODEL` to the read-only model
+Build the development image from the repository root on Linux x86-64.
+The recipe installs the exact vLLM commit with Qwen4 support, the CUDA
+13.0 toolchain, and the other pinned runtime packages. Use a fresh output
+directory writable by your container user.
+
+```bash
+kit=examples/arena_inputs/qwen435b
+docker build --platform linux/amd64 -f "$kit/Dockerfile" -t goldsplit-qwen4-dev .
+docker run --rm -it --gpus device=0 --network none --shm-size=16g \
+  --user "$(id -u):$(id -g)" -v "$MODEL:/model:ro" -v "$OUT:/out" \
+  -e MODEL=/model -e OUT=/out goldsplit-qwen4-dev bash
+```
+
+Inside the disposable worker, `MODEL` points to the read-only model
 directory and `OUT` to a writable parent. Each invocation needs a new output
 directory. The development batches exercise prefix reuse and graph coverage.
 The validator has its own sealed multi-turn workload.
@@ -71,3 +84,11 @@ For an independent MoE check use `controls/identity` and `controls/wrong`.
 The latter deliberately corrupts routed outputs. Use `sg-engine-config.json`
 with those two controls in a separate SGLang environment. SGLang's named
 scheduler objects and the vLLM batch policy are backend-specific.
+
+Keep `arena = "qwen435b-h100-node-v1"` in the existing `[competition]`
+section of your own bundle. A control exercises the interface and contains
+no original submission. To test transport without submitting, run
+`python -m goldsplit.cli chain-package "$BUNDLE" --out "$OUT/bundle.sealed"`
+on a connected development machine. Packaging fetches the validator's public
+key. To package offline, pass that key with `--encrypt-for`. Wait for the
+operator to open intake before submitting.

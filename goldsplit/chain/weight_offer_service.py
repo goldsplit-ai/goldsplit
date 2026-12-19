@@ -92,6 +92,7 @@ class WeightsStageConfig:
     confirmation_journal: Path | None = None
     arena_allocation_path: Path | None = None
     reward_checkpoint_path: Path | None = None
+    ingot: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -136,8 +137,8 @@ def load_weights_config(path: str | os.PathLike[str]) -> WeightsStageConfig:
             f"weights stage config cannot reopen: {exc}"
         ) from None
     fields = _WEIGHTS_CONFIG_FIELDS
-    if isinstance(raw, dict) and "arena_allocation_path" in raw:
-        fields |= {"arena_allocation_path"}
+    if isinstance(raw, dict):
+        fields |= {"arena_allocation_path", "ingot"} & raw.keys()
     row = _closed_config(raw, fields, "weights stage config")
     if row["schema"] != WEIGHTS_CONFIG_SCHEMA:
         raise WeightOfferServiceError("weights stage config schema is unsupported")
@@ -171,6 +172,18 @@ def load_weights_config(path: str | os.PathLike[str]) -> WeightsStageConfig:
     journal = _absolute_path(row["confirmation_journal"], "confirmation_journal")
     _authority_file(journal, "weight confirmation journal", secret=True)
     allocation_path = None
+    ingot = None
+    if "ingot" in row:
+        from goldsplit.chain.weights import WEIGHT_PARTS
+
+        if not burn_hotkey or "arena_allocation_path" in row:
+            raise WeightOfferServiceError("Ingot needs a burn hotkey and a single Goldsplit source")
+        ingot = _closed_config(row["ingot"], {"checkout", "rules", "activation_block", "goldsplit_ppm"}, "Ingot")
+        _absolute_path(ingot["checkout"], "Ingot checkout")
+        rules = _absolute_path(ingot["rules"], "Ingot rules")
+        _authority_file(rules / "chain.toml", "Ingot competition file")
+        _positive_int(ingot["activation_block"], "Ingot split activation block")
+        _positive_int(ingot["goldsplit_ppm"], "Goldsplit share", maximum=WEIGHT_PARTS - 1)
     if "arena_allocation_path" in row:
         from goldsplit.chain.arena_weight_projection import load_allocation
 
@@ -192,6 +205,7 @@ def load_weights_config(path: str | os.PathLike[str]) -> WeightsStageConfig:
         confirmation_journal=journal,
         arena_allocation_path=allocation_path,
         reward_checkpoint_path=config_path.with_suffix(".rewards.json"),
+        ingot=ingot,
     )
 
 
@@ -255,6 +269,13 @@ def compose_weight_offer_push(
         )
 
         capture = None if checkpoint is None else checkpoint.capture
+        ingot = None
+        if stage.ingot is not None:
+            from goldsplit.chain.ingot import read_kings
+
+            ingot = read_kings(stage.ingot, context, netuid, stage.burn_hotkey)
+            ingot.update(activation_block=stage.ingot["activation_block"], burn_hotkey=stage.burn_hotkey,
+                         goldsplit_ppm=stage.ingot["goldsplit_ppm"])
         with store_factory() as store:
             if stage.arena_allocation_path is not None:
                 return build_static_projection(
@@ -266,7 +287,7 @@ def compose_weight_offer_push(
                     confirmation_journal=stage.confirmation_journal,
                     capture=capture,
                 )
-            require_legacy_projection(store, context.current_block)
+            require_legacy_projection(store, context.current_block, joint=ingot is not None)
             if stage.confirmation_journal is not None:
                 reconcile_follower_reward_decay(
                     store,
@@ -275,6 +296,20 @@ def compose_weight_offer_push(
                 )
             standing = store.active_reward_claims()
             crowned = any(state.generation > 0 for state in store.evaluation_stacks())
+            if ingot is not None:
+                from goldsplit.chain.ingot import joint_offer
+
+                with store._transaction():
+                    if standing or crowned:
+                        return build_weight_projection(
+                            store, policy=policy, context=context, netuid=netuid, capture=capture, ingot=ingot
+                        )
+                    base = store.build_burn_weight_projection(
+                        policy=policy, context=context, netuid=netuid, burn_hotkey=stage.burn_hotkey)
+                    result = joint_offer(store, base, context, ingot)
+                    if capture is not None:
+                        capture(result)
+                    return result
             if standing or crowned or not stage.burn_hotkey:
                 if capture is None:
                     return store.build_weight_projection(
@@ -321,6 +356,9 @@ def compose_weight_offer_push(
             try:
                 projection = project_live(context)
             except (WeightOfferBusyError, IntakeError) as exc:
+                if stage.ingot is not None:
+                    # The Goldsplit checkpoint alone cannot price a new Ingot reign or expiry.
+                    raise
                 if (
                     not isinstance(exc, (WeightOfferBusyError, RewardSourceUnavailable))
                     and not is_lock_collision(exc)

@@ -214,6 +214,10 @@ def commission(root: Path, profile, targets: tuple[str, ...] = ("forward_pass",)
                                   worker_file_count=100, worker_total_bytes=100_000)
     runtime = runtime_identity_from_preflight(preflight)
     lane = list(profile.lane)
+    # The sealed packet hashes the visible topology square. Physical ordinals
+    # belong to READY. Hashing them here made every equivalent TP1 lane a different arena service.
+    topology = {"schema": "goldsplit-gpu-topology-v1",
+                "matrix": [["X" if x == y else "NV18" for x in lane] for y in lane]}
     device = pod / "device-execution.json"
     prompt = pod / "prompt-authority.json"
     calibration = pod / "calibration-package.json"
@@ -295,7 +299,7 @@ def commission(root: Path, profile, targets: tuple[str, ...] = ("forward_pass",)
         "schema": "goldsplit-private-b300-authority-v1",
         "source": {"controller_digest": sha256_hex(b"controller")},
         "topology": {"architecture": profile.arch, "gpu_count": len(lane), "lane": list(map(str, lane)),
-                     "lane_digest": sha256_hex(repr(lane).encode()), "tensor_parallel_size": len(lane),
+                     "lane_digest": sha256_hex(canonical_json_bytes(topology)), "tensor_parallel_size": len(lane),
                      "topology_class": "nvlink-sxm"},
         "worker": {"base_engine_digest": runtime.base_engine_digest, "image": preflight.requested_image,
                    "local_image_id": preflight.local_image_id, "runtime_digest": runtime.runtime_digest,
