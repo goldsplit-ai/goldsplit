@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import signal
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -53,7 +54,10 @@ def _deploy(tmp_path: Path, monkeypatch, miners: dict[str, tuple]):
         content_hash, archive = e2e.package(e2e.miner_bundle(roots[arena], hotkey, e2e.labelled(hotkey)), key)
         reveals[hotkey] = (e2e.reveal(hotkey, content_hash, archive, origin, block),)
     state = e2e.chain(root, reveals, tuple(miners))
-    assert len(e2e.intake(root, state, origin, monkeypatch)) == len(miners)
+    fetched = e2e.intake(root, state, origin, monkeypatch)
+    if len(fetched) < len(miners):
+        fetched += e2e.intake(root, state, origin, monkeypatch)
+    assert len(fetched) == len(miners)
     sealed = {}
     for arena, profile in (("arena-a", H100), ("arena-b", B300)):
         materialized, ready_path, ready = e2e.commission(roots[arena], profile)
@@ -88,6 +92,53 @@ def _answer(root: Path, sealed, pair, decision: QualificationDecision, spool_nam
     request = pair.until(e2e.waiting)["request_id"]
     pod_answer(root, sealed, e2e.carriers(root, spool_name)[-1], decision, speedup=speedup)
     pair.until(lambda status: status["request_id"] != request or status["phase"] == "idle")
+
+
+def test_eight_tp1_claims_survive_restart_and_ninth_waits_for_capacity(tmp_path, monkeypatch, supervisors):
+    miners = {f"miner-{i}": ("arena-a", 80 + i, None) for i in range(9)}
+    roots, state, sealed, _, _ = _deploy(tmp_path, monkeypatch, miners)
+    root = roots["arena-a"]
+    assert [sealed[name].composition.manifest.capacity.max_active_qualifications for name in roots] == [8, 4]
+    v = root / "validator"
+    with ExitStack() as stack:
+        pairs, configs, workers = {}, {}, {}
+        for i in range(9):
+            name = f"pair-{i}"
+            worker, service = root, sealed["arena-a"]
+            if 0 < i < 8:
+                worker = e2e.private(tmp_path / name / "arena-a")
+                e2e.private(worker / "validator")
+                profile = SimpleNamespace(**dict(vars(H100), host=8, lane=(i,)))
+                service = e2e.seal_authority(worker, *e2e.commission(worker, profile),
+                                             state=state, intake_db=v / "intake.sqlite3")
+            workers[name] = worker, service
+            assert service.registration["service_identity"] == sealed["arena-a"].registration["service_identity"]
+            dispatcher = e2e.reseal(worker / "validator/dispatcher.json", v / f"dispatcher-{i}.json",
+                                    owner=f"e2e-{name}", spool_root=str(e2e.private(root / name)))
+            configs[name] = e2e.reseal(worker / "validator/standing.json", v / f"standing-{i}.json", enable_settlement=False,
+                                       screen_dispatcher_config=str(dispatcher),
+                                       qualification_evidence_root=str(e2e.private(v / f"evidence-{i}")))
+            stack.enter_context(e2e.relay(root, service, name))
+            if i == 8:
+                held = {key: pair.until(e2e.waiting)["request_id"] for key, pair in pairs.items()}
+            pairs[name] = supervisors(root, configs[name])
+        pairs["pair-8"].until(lambda status: status["phase"] == "idle")
+        assert len({workers[key][1].registration["registration_digest"] for key in held}) == 8
+        assert not e2e.carriers(root, "pair-8")
+        assert sorted(_claimed(root, root, key)[0] for key in held) == list(miners)[:8]
+        assert pairs.pop("pair-8").stop(signal.SIGTERM) == 0
+        first = "pair-0"
+        assert pairs[first].stop(signal.SIGKILL) == -signal.SIGKILL
+        pairs[first] = supervisors(root, configs[first])
+        assert pairs[first].until(e2e.waiting)["request_id"] == held[first]
+        _answer(root, sealed["arena-a"], pairs[first], FAIL, first)
+        pairs[first].until(e2e.waiting)
+        assert _claimed(root, root, first)[1:] == ["miner-8"]
+        for key, pair in pairs.items():
+            _answer(root, workers[key][1], pair, FAIL, key)
+            assert pair.stop(signal.SIGTERM) == 0
+        assert sorted(m for key in pairs for m in _claimed(root, root, key)) == list(miners)
+        assert not e2e.store_rows(root, "SELECT 1 FROM evaluation_leases WHERE state='active'")
 
 
 def test_pairs_and_arenas_qualify_at_once_and_settle_each_arrival_prefix(tmp_path, monkeypatch, supervisors):

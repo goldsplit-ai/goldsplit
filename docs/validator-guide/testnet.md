@@ -135,13 +135,12 @@ goldsplit chain-validate \
   --intake-db chain_intake/intake.sqlite3 \
   --private-root chain_intake/private \
   --publication-root chain_intake/worker \
-  --intake-only \
   --once
 ```
 
 Expected output summarizes finalized block, arrivals, reservations, immutable
-publications, copies, rejections, decisions, settlements, and holds. In
-intake-only mode the qualification and settlement counts remain disabled.
+publications, copies, rejections and holds. Separate supervisors handle
+qualification and settlement.
 
 Run the same command again. No new reveal should be republished; durable identity and the
 finalized cursor make the pass idempotent.

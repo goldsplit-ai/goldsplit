@@ -435,6 +435,47 @@ config>`, builds the offer against the sealed dispatcher
 (`screen_dispatcher_config`) and weights authorities on a loop, pushes to
 `serve-weights`, and never signs. Exactly one producer runs per intake database.
 
+### Joint Ingot offers
+
+Keep Ingot's quantization queue and Goldsplit's optimization queue independent.
+Each retains its own winners. To use one publisher for both, add an `ingot`
+object to the sealed weights-stage configuration. All four fields are required.
+
+| Field | Meaning |
+|---|---|
+| `checkout` | Absolute Ingot root. Its Python environment and local database settings stay there. |
+| `rules` | Owner-controlled export of the same revision's `chain.toml` and `src/common/{__init__,config,db,reign,states}.py`. |
+| `activation_block` | First finalized block at which a paying Goldsplit offer may start the split. |
+| `goldsplit_ppm` | Goldsplit's share in parts per million, an integer from 1 to 999,999. Ingot receives the remainder. |
+
+Configure the current Ingot UID 0 hotkey as `burn_hotkey` and the sole permitted
+signer as `attribution_hotkey`. Use one Goldsplit source. Leave
+`arena_allocation_path` absent. The producer checks that the exported rules still
+match the deployment. Ingot's own king selector and reign calculation run
+against one read-only repeatable-read transaction with the same UID map as
+Goldsplit. Expiry uses the database clock. Missing registrations and unused
+shares follow the burn rules of their own pool.
+
+Before activation the Ingot distribution receives all 1,000,000 parts. The
+first offer at or after the boundary with payable Goldsplit credit fixes the
+configured split. The store remembers that block and policy on restart. Later
+absence of payable credit directs Goldsplit's share to UID 0. Registered hotkeys can
+earn in both competitions. The producer rounds within each pool and adds
+hotkeys before sealing the offer. Only positive Goldsplit submission shares
+start a reward clock after the follower confirms that exact publication.
+The `goldsplit.ingot-allocation.v1` report in the existing allocation evidence
+store records the two components, the first split block, burned amounts and
+per-submission credit. This allocation does not change Gamma.
+
+Pin the HTTP authority and use `follow-weights --require-ingot` on this
+signer. Keep the old setter stopped while the joint signer operates.
+Missing or inconsistent inputs prevent a new offer. The joint path reopens
+both sources on every refresh. An outage never authorizes replay of the
+standalone checkpoint, a retained follower vector or a full-pool burn.
+Reconcile pending publications before switching writers.
+
+### Standalone refresh and checkpoint
+
 Intake progress is not a prerequisite for refreshing retained rewards. The
 producer uses the live finalized metagraph even when one or all intake cursors
 have stopped advancing. It refreshes every `max(1, refresh_blocks // 2)` blocks
@@ -541,7 +582,8 @@ explicit ss58 when the gateway signs with a dedicated non-owner key.
 `follow-weights` accepts a new source offer only when it is authenticated, bound
 to this chain, and no more than `--refresh-blocks` behind the finalized head.
 It stores that exact offer and its first observation time in its existing
-`--journal-db`. If the gateway fails, returns an invalid offer, or keeps serving
+`--journal-db`. The following recovery behavior applies without
+`--require-ingot`. If the gateway fails, returns an invalid offer, or keeps serving
 a stale projection, the follower republishes the last accepted hotkey amounts
 for up to **12 hours**. Repeated responses with the same offer, local refreshes,
 and restarts never reset the age. Beyond 12 hours, or without a saved source, it

@@ -558,18 +558,17 @@ class _Composition:
     authorities: B300DeclaredAuthorities
 
 
-def _compose(inputs: _CommissionedInputs) -> _Composition:
+def _compose(inputs: _CommissionedInputs, *, replay_active: int | None = None) -> _Composition:
     authorities = B300DeclaredAuthorities(
-        runtime_identity=inputs.runtime,
-        qualification=inputs.declared_qualification,
+        runtime_identity=inputs.runtime, qualification=inputs.declared_qualification,
     )
+    # Retain the old sealed four-lease identity when reopening an existing TP1 commission.
+    active = 8 if inputs.runtime.tensor_parallel_size == 1 and replay_active != 4 else 4
     manifest = ArenaServiceManifest(
         runtime=inputs.runtime,
         workload=inputs.workload,
-        capacity=ArenaCapacityPolicy(32, 64, 4, 4),
-        qualification_policy_digest=(
-            inputs.declared_qualification.qualification_policy_digest
-        ),
+        capacity=ArenaCapacityPolicy(32, 64, active, 4),
+        qualification_policy_digest=inputs.declared_qualification.qualification_policy_digest,
         provider_digest=b300_arena_provider_digest(authorities),
         closed_targets=inputs.closed_targets,
     )
@@ -1164,7 +1163,7 @@ def replay_commissioned_composition(
         raise B300DeploymentError(
             f"worker readiness is invalid: {exc}"
         ) from None
-    composition = _compose(inputs)
+    composition = _compose(inputs, replay_active=stored_manifest.capacity.max_active_qualifications)
     if composition.manifest != stored_manifest:
         raise B300DeploymentError(
             "arena service manifest did not replay from deployment"

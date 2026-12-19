@@ -154,8 +154,16 @@ def pass_audit_record(result, *, timestamp_ns: int | None = None) -> dict[str, o
     observed_ns = time.time_ns() if timestamp_ns is None else timestamp_ns
     if type(observed_ns) is not int or observed_ns < 0:
         raise ChainAuditLogError("chain pass audit timestamp is malformed")
+    # A published example has no predecessor reservation digest. Keep its name
+    # out of the private audit and retain the whole pass as a normal rejection.
+    copies, rejected = {}, dict(result.rejected)
+    for reservation, predecessor in sorted(result.copies.items()):
+        if isinstance(predecessor, str) and predecessor.startswith("validator_reference:"):
+            rejected[reservation] = "validator_reference"
+        else:
+            copies[reservation] = predecessor
     record = {
-        "copies": dict(sorted(result.copies.items())),
+        "copies": copies,
         "event": "pass",
         "finalized_block": result.finalized_block,
         "finalized_block_hash": result.finalized_block_hash,
@@ -163,7 +171,7 @@ def pass_audit_record(result, *, timestamp_ns: int | None = None) -> dict[str, o
         "published": dict(sorted(result.published.items())),
         "rejected": {
             reservation: _reason_class(reason)
-            for reservation, reason in sorted(result.rejected.items())
+            for reservation, reason in sorted(rejected.items())
         },
         "reserved": list(result.reserved),
         "schema": _SCHEMA,

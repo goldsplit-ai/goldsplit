@@ -44,9 +44,9 @@ def render_card(card: SubmissionCard) -> bytes:
 
     if card.comparison:
         text(600, 328, f"{card.gain:+.2f}%", 106, ACCENT, width=1000, anchor="mm")
-        text(600, 401, "throughput improvement over stock SGLang", 23, anchor="mm")
+        text(600, 401, "throughput improvement over stock", 23, anchor="mm")
         for x, label, value, latency in ((325, "SUBMISSION", card.submission, card.ttft),
-                                         (875, "STOCK SGLANG", card.stock, card.stock_ttft)):
+                                         (875, "STOCK", card.stock, card.stock_ttft)):
             text(x, 451, label + " · " + card.metric, 16, MUTED, width=510, anchor="mm")
             text(x, 483, f"{value:,.1f} tok/s · {ttft(latency)}", 22, width=510, anchor="mm")
         if card.stock_reference_date:

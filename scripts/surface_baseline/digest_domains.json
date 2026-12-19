@@ -9,6 +9,7 @@
  "goldsplit/chain/evaluation_leases.py": ["goldsplit.chain.evaluation-lease-event.v1","goldsplit.chain.evaluation-lease.v1"],
  "goldsplit/chain/evaluation_recovery.py": ["goldsplit.evaluation-recovery-event.v1","goldsplit.evaluation-recovery.v1"],
  "goldsplit/chain/follower_fallback.py": ["goldsplit.follower.expired-source-burn.v1"],
+ "goldsplit/chain/ingot.py": ["goldsplit.ingot-policy.v1","goldsplit.joint-policy.v1"],
  "goldsplit/chain/intake.py": ["goldsplit.chain.burn-weight-authority","goldsplit.chain.evaluation-stack-genesis","goldsplit.chain.evaluation-stack-state","goldsplit.chain.finalized-arrival","goldsplit.chain.finalized-payload","goldsplit.chain.intake-scope","goldsplit.chain.qualification-retry-group","goldsplit.chain.settlement-lease","goldsplit.chain.settlement-state"],
  "goldsplit/chain/mainnet_screen_dispatcher.py": ["goldsplit-mainnet-screen-dispatcher-config-v1","goldsplit.chain.mainnet-screen-dispatcher-config.v1"],
  "goldsplit/chain/pruning_review.py": ["goldsplit-pruning-review-v1"],

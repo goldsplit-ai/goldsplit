@@ -455,6 +455,7 @@ def build_weight_projection(
     context,
     netuid: int,
     capture=None,
+    ingot=None,
 ) -> WeightProjection:
     """Pool all retained earning claims under each crown's sealed catalog."""
 
@@ -476,13 +477,18 @@ def build_weight_projection(
         raise IntakeError("weight projection authority is malformed")
     from goldsplit.chain.arena_weight_projection import require_legacy_projection
 
-    require_legacy_projection(store, context.current_block)
-    inputs = _reward_projection_inputs(store)
+    require_legacy_projection(store, context.current_block, joint=ingot is not None)
+    reservation_ids = {} if ingot is not None else None
+    inputs = _reward_projection_inputs(store, reservation_ids=reservation_ids)
     standing = inputs.pop("standing_claims")
     adjustments = inputs.pop("adjustments")
     grandfathered = inputs.pop("grandfathered_runtimes")
     active_states = tuple(row for row in inputs.pop("states") if row.generation > 0)
     earning = inputs["earning_claims"]
+    if ingot is not None:
+        # A crown can have no payable claims. Its half starts only with a registered earner.
+        inputs["allocation_terms"] = {claim.digest: ("goldsplit", 1_000_000) for claim in earning}
+        inputs["allocation_burn_hotkey"] = ingot["burn_hotkey"]
     projection = project_global_rewards(
         policy, context, **inputs,
     )
@@ -525,6 +531,11 @@ def build_weight_projection(
             (row.hotkey, row.weight_ppm) for row in projection.weights
         ),
     )
+    if ingot is not None:
+        from goldsplit.chain.ingot import joint_offer
+
+        result = joint_offer(store, result, context, ingot, claims=earning,
+                             credits=projection.standing, reservation_ids=reservation_ids)
     if capture is not None:
         capture(result, inputs)
     return result

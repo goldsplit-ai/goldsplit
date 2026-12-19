@@ -72,6 +72,7 @@ class RewardCheckpoint:
                       if self.stage.arena_allocation_path is not None else None)
         return {"scope": self.scope.digest, "netuid": self.scope.netuid,
                 "policy": self.policy.digest, "signer": self.stage.attribution_hotkey,
+                **({"ingot": self.stage.ingot} if self.stage.ingot is not None else {}),
                 "allocation": None if allocation is None else allocation.digest,
                 "burn_hotkey": self.stage.burn_hotkey,
                 "confirmation_journal": str(self.stage.confirmation_journal)}

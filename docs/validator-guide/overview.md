@@ -123,7 +123,7 @@ Read [The chain loop](chain-loop.md), [Arena service](arena-service.md),
 | Publish and submit a proposal | `goldsplit chain-publish`, `goldsplit chain-submit` |
 | Inspect chain state | `goldsplit chain-status` |
 | Inspect private reservation/miner outcomes | `goldsplit chain-reservation-status`, `goldsplit chain-miner-report` |
-| Run bounded finalized public intake | `goldsplit chain-validate --intake-only` |
+| Run bounded finalized public intake | `goldsplit chain-validate` |
 | Run the standing qualification/settlement loop | `python -m goldsplit.chain.standing_cpu_supervisor --config <SEALED_CONFIG>`; deployment supplies sealed capabilities and transport identities |
 | Run the standing weight-offer producer | `python -m goldsplit.chain.weight_offer_service --config <SEALED_CONFIG>` |
 | Publish a private recovery snapshot | `goldsplit chain-snapshot` |

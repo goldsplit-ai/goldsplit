@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -29,7 +30,9 @@ from dashboard.forensics import (
 )
 from dashboard.enrichment import Enrichment
 from dashboard.social import install_social, submission_page
-from dashboard.sources import selected, value, install_sources, process_matches, scope_reservations, worker_heartbeats
+from dashboard.sources import (
+    DashboardJSON, selected, value, install_sources, process_matches, scope_reservations, worker_heartbeats, worker_spools,
+)
 from dashboard.disclosure import disclose_bundle, install_disclosure_routes
 from dashboard.competition import competition_label, submission_baseline, target_summary
 from goldsplit.chain.baseline_band import qualification_evidence_roots
@@ -188,10 +191,10 @@ def finalized_tip_from_audit() -> dict[str, Any]:
     return {"audit_mtime_unix": mtime}
 
 
-def supervisor_status(epoch: str) -> dict[str, Any]:
+def supervisor_status(epoch: str, log: Path | None = None) -> dict[str, Any]:
     if not epoch:
         return {}
-    log = value("LOG_ROOT", LOG_ROOT) / f"mainnet-standing-supervisor-{epoch}.log"
+    log = log or value("LOG_ROOT", LOG_ROOT) / f"mainnet-standing-supervisor-{epoch}.log"
     if not log.exists():
         return {}
     try:
@@ -220,19 +223,49 @@ def supervisor_status(epoch: str) -> dict[str, Any]:
     }
 
 
+def worker_status(now: int, *, queue: bool = False) -> dict:
+    """Keep every worker paired to its own registration, heartbeat, and supervisor log."""
+    if not value("WORKER_ARENA", ""):
+        reg = load_json(value("REGISTRATION_PATH", REGISTRATION_PATH))
+        epoch = str(reg.get("worker_epoch") or "")
+        detail = {"supervisor": supervisor_status(epoch)} if queue else {"worker_epoch": epoch}
+        return {**detail, **worker_heartbeats(value("HEARTBEAT_PATH", HEARTBEAT_PATH), reg, now)}
+    workers = []
+    for i, spool in enumerate(worker_spools(value("SPOOL", SPOOL)), 1):
+        reg = load_json(spool / "state/current-registration.json")
+        if reg.get("worker_readiness", {}).get("arena_id") != value("WORKER_ARENA", ""):
+            raise HTTPException(503, "Worker registration differs from the selected arena")
+        epoch = str(reg.get("worker_epoch") or "")
+        row = {"worker": i, "worker_epoch": epoch,
+               **worker_heartbeats(spool / "state/heartbeat.json", reg, now)}
+        if queue:
+            log = value("STAGE_ROOT", None) / spool.name / "logs/supervisor.log"
+            row["supervisor"] = supervisor_status(epoch, log)
+        workers.append(row)
+    return {"workers": workers}
+
+
 def spool_requests() -> list[dict[str, Any]]:
     """Outstanding GPU work requests in the CPU→GPU spool (wall-clock view)."""
-    out: list[dict[str, Any]] = []
-    outbox = value("SPOOL", SPOOL) / "outbox"
+    return [item for i, spool in enumerate(worker_spools(value("SPOOL", SPOOL)), 1)
+            for item in _pending_requests(spool, i)]
+
+
+def _pending_requests(spool, worker):
+    out = []
+    outbox = spool / "outbox"
     if not outbox.is_dir():
         return out
     for entry in sorted(outbox.iterdir()):
         if not entry.is_dir():
             continue
         req = load_json(entry / "request.json")
+        if (spool / "results" / entry.name / "result.json").is_file():
+            continue
         match = re.match(r"^0?(\d{10})\d*-([0-9a-f]+)$", entry.name)
         queued_unix = int(match.group(1)) if match else None
         out.append({
+            "worker": worker,
             "name": entry.name,
             "request_id": (match.group(2) if match else entry.name)[:16],
             "queued_unix": req.get("created_at_unix") or queued_unix,
@@ -284,6 +317,7 @@ def safe_float(value: Any) -> float | None:
 
 
 app = FastAPI(
+    default_response_class=DashboardJSON,
     title="Goldsplit submissions API",
     description="Read-only API over the intake database, with best-effort chain "
                 "enrichment (block times and metagraph emissions).",
@@ -293,6 +327,11 @@ app = FastAPI(
 
 @app.get("/", include_in_schema=False)
 def index(request: Request):
+    source = selected.get()
+    if source and not source.submissions_open and not source.weights_included and not source.values["DB_PATH"].exists():
+        preview = STATIC_DIR / "preview" / f"{source.slug}.html"
+        if preview.is_file():
+            return FileResponse(preview, headers={"Cache-Control": "no-store"})
     return submission_page(request, globals())
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -315,7 +354,6 @@ def health() -> dict[str, Any]:
     except sqlite3.Error:
         db_ok = False
     audit = finalized_tip_from_audit()
-    registration = load_json(value("REGISTRATION_PATH", REGISTRATION_PATH))
     tip = dict(value("ENRICHER", ENRICHER).tip)
     lag_blocks = None
     if tip.get("block") and audit.get("block"):
@@ -340,8 +378,7 @@ def health() -> dict[str, Any]:
             {"name": "CPU spool relay",
              "up": process_matches("relay", ("cpu-serve", str(value("SPOOL", SPOOL))))},
         ],
-        **worker_heartbeats(value("HEARTBEAT_PATH", HEARTBEAT_PATH), registration, int(time.time())),
-        "worker_epoch": registration.get("worker_epoch", ""),
+        **worker_status(int(time.time())),
     }
 
 
@@ -349,16 +386,24 @@ def health() -> dict[str, Any]:
 def overview() -> dict[str, Any]:
     con = intake_conn()
     cutoff = cutoff_block(con)
-    counts = Counter(
-        str(r["status"]) for r in con.execute(
-            "SELECT status FROM reservations WHERE block >= ?", (cutoff,)))
+    counts = Counter()
+    reasons, blocks, hotkeys = Counter(), Counter(), set()
+    for status, block, hotkey, reason in con.execute(
+            "SELECT status,block,hotkey,reason FROM reservations WHERE block>=?", (cutoff,)):
+        counts[status] += 1
+        blocks[block] += 1
+        hotkeys.add(hotkey)
+        if status in ("failed", "expired"):
+            reasons[reason] += 1
     for key in (*ACTIVE_STATUSES, *TERMINAL_STATUSES, "held", "no_decision"):
         counts.setdefault(key, 0)
 
-    fail_reasons = rows(con, """
-        SELECT reason, count(*) AS n FROM reservations
-        WHERE status IN ('failed','expired') AND block >= ?
-        GROUP BY reason ORDER BY n DESC LIMIT 12
+    fail_reasons = [{"reason": r, "n": reasons[r]} for r in
+                    sorted(reasons, key=lambda r: (reasons[r], r or ""), reverse=True)[:12]]
+    recent = rows(con, """
+        SELECT reservation_id, block, status, decision, target_id
+        FROM reservations WHERE block >= ?
+        ORDER BY block DESC, event_index DESC, event_subindex DESC LIMIT 6
     """, (cutoff,))
     settlement = {r["status"]: r["n"] for r in rows(con, """
         SELECT sc.status, count(*) AS n
@@ -368,25 +413,22 @@ def overview() -> dict[str, Any]:
     """, (cutoff,))}
     claims = {r["status"]: r["n"] for r in rows(
         con, "SELECT status, count(*) AS n FROM standing_reward_claims GROUP BY status")}
-    hotkey_count = con.execute(
-        "SELECT count(DISTINCT hotkey) FROM reservations WHERE block >= ?",
-        (cutoff,)).fetchone()[0]
-    blocks = [int(r["block"]) for r in con.execute(
-        "SELECT block FROM reservations WHERE block >= ?", (cutoff,))]
     active_leases = con.execute(
         "SELECT count(*) FROM evaluation_leases WHERE state='active'").fetchone()[0]
     con.close()
 
     # Submissions per day (block time estimates are fine for a trend chart).
     per_day: Counter[str] = Counter()
-    for block in blocks:
-        unix = value("ENRICHER", ENRICHER).block_time(block)["unix"]
+    enrichment = value("ENRICHER", ENRICHER)
+    for block, n in blocks.items():
+        unix = enrichment.block_time(block)["unix"]
         if unix:
-            per_day[datetime.fromtimestamp(unix, timezone.utc).strftime("%Y-%m-%d")] += 1
+            per_day[datetime.fromtimestamp(unix, timezone.utc).date().isoformat()] += n
 
     active_total = sum(counts.get(s, 0) for s in ACTIVE_STATUSES)
     return {
         "counts": dict(counts),
+        "recent": recent,
         "totals": {
             "submissions": sum(counts.values()),
             "active": active_total,
@@ -394,7 +436,7 @@ def overview() -> dict[str, Any]:
             "qualified": counts.get("qualified", 0),
             "failed": counts.get("failed", 0),
             "expired": counts.get("expired", 0),
-            "unique_hotkeys": hotkey_count,
+            "unique_hotkeys": len(hotkeys),
             "active_leases": active_leases,
             "crowned": settlement.get("crowned", 0),
             "settlement_held": settlement.get("held", 0),
@@ -442,7 +484,8 @@ def submissions(
     total = con.execute(
         f"SELECT count(*) FROM reservations {clause}", args).fetchone()[0]
     data = rows(con, f"""
-        SELECT *
+        SELECT reservation_id,status,decision,reason,invalid_reason,hotkey,content_hash,target_id,
+               block,event_index,admission_epoch,competition_arena,transport_attempts,retry_position
         FROM reservations {clause}
         ORDER BY block {'ASC' if order == 'asc' else 'DESC'}, event_index
         LIMIT ? OFFSET ?
@@ -526,7 +569,8 @@ def queue() -> dict[str, Any]:
     con = intake_conn()
     cutoff = cutoff_block(con)
     pending = rows(con, f"""
-        SELECT *
+        SELECT reservation_id,status,decision,reason,invalid_reason,hotkey,content_hash,target_id,
+               block,event_index,admission_epoch,competition_arena,transport_attempts,retry_position
         FROM reservations
         WHERE (status IN ({','.join('?' * len(ACTIVE_STATUSES))}) OR status='held')
               AND block >= ?
@@ -588,17 +632,13 @@ def queue() -> dict[str, Any]:
     for lease in recent_leases:
         lease["claimed"] = with_time(int(lease["claimed_block"]))
 
-    registration = load_json(value("REGISTRATION_PATH", REGISTRATION_PATH))
-    epoch = str(registration.get("worker_epoch") or "")
-
     return {
         "now_unix": now,
         "pending": items,
         "active_leases": active,
         "recent_leases": recent_leases,
         "gpu_requests": spool_requests(),
-        "supervisor": supervisor_status(epoch),
-        **worker_heartbeats(value("HEARTBEAT_PATH", HEARTBEAT_PATH), registration, now),
+        **worker_status(now, queue=True),
         "tip": tip,
     }
 
@@ -803,7 +843,7 @@ def weights(limit: int = Query(30, ge=1, le=500)) -> dict[str, Any]:
         "offer": offer,
         "vector": vector,
         "items": items,
-        "follower_journal": FOLLOW_JOURNAL or None,
+        "follower_journal": bool(FOLLOW_JOURNAL),
         "follower_note": follower_note,
     }
 
@@ -823,6 +863,7 @@ def _sqlite_error(_req: Any, exc: sqlite3.Error) -> JSONResponse:
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 install_social(app, globals())
 install_sources(app, globals())
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)
 if ENRICH:
     ENRICHER.start()
 

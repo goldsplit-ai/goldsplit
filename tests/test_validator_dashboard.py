@@ -278,6 +278,73 @@ def _source(tmp_path: Path, root: Path, scale: dict | None = None) -> dict:
                           "relay": ["cpu-serve", str(root / "spool")]}}
 
 
+def test_closed_arena_and_distinct_worker_health_without_an_intake(tmp_path, monkeypatch):
+    """The preview may serve a key without opening a database or starting enrichment."""
+    monkeypatch.setenv("GOLDSPLIT_DASH_ENRICH", "0")
+    from fastapi.testclient import TestClient
+    from dashboard import app as api
+    from dashboard.sources import load_sources, selected
+    from dashboard.forensics import submission_forensics
+
+    root, key = e2e.deployment_root(tmp_path, "qwen435b", monkeypatch)
+    config = tmp_path / "sources.json"
+    row = dict(_source(tmp_path, root), submissions_open=False, weights_included=False, worker_arena=root.name)
+    config.write_text(json.dumps({"default": root.name, "sources": [row]}))
+    default, sources = load_sources(config, "", 97, False)
+    monkeypatch.setattr(api.app.state, "dashboard_default", default)
+    monkeypatch.setattr(api.app.state, "dashboard_sources", sources)
+    monkeypatch.setattr(api, "process_matches", lambda *a: False)
+    client = TestClient(api.app)
+    assert "Submissions closed" in client.get("/").text
+    assert client.get("/qwen435b").content == client.get("/").content
+    assert client.get("/api/bundle-encryption-key").json()["public_key"] == bytes(key.public_key).hex()
+    assert client.get("/api/health").json()["workers"] == []
+    stage, producer = tmp_path / "weights.json", tmp_path / "producer.json"
+    stage.write_text(json.dumps({"ingot": {"activation_block": 123, "goldsplit_ppm": 375_000}}))
+    producer.write_text(json.dumps({"weights_stage_config": str(stage)}))
+    monkeypatch.setattr(api.app.state, "dashboard_weight_producer_config", str(producer))
+    preview = client.get("/api/arenas")
+    assert preview.json()["items"][0]["target_weight_ppm"] is None
+    assert all(field not in preview.content for field in (b"activation_block", b"ingot", b"goldsplit_ppm", b"375000"))
+    assert not Path(row["paths"]["db"]).exists()
+    sources[default].submissions_open = True
+    assert "Prepare your bundle" not in client.get("/").text
+    origin = {}
+    digest, archive = e2e.package(e2e.miner_bundle(root, "miner", e2e.labelled("miner")), key)
+    reveal = e2e.reveal("miner", digest, archive, origin)
+    chain = e2e.chain(root, {"miner": (reveal,)}, ("miner",))
+    assert e2e.intake(root, chain, origin, monkeypatch) == [digest]
+    overview = client.get("/api/overview")
+    assert overview.json()["totals"]["submissions"] == 1 and overview.json()["recent"][0]["status"] == "published"
+    cached = client.get("/api/overview", headers={"If-None-Match": overview.headers["etag"]})
+    assert cached.status_code == 304 and not cached.content
+    assert client.get("/api/queue").json()["pending"][0]["content_hash"] == digest
+    for i in (1, 2):
+        spool = root / "spool" / f"pair-{i}"
+        state = e2e.private(spool / "state")
+        reg = dict(worker_epoch=f"lane-{i}", ready_receipt_digest=str(i)*64, worker_readiness_digest="f"*64,
+                   worker_readiness={"arena_id": root.name})
+        (state / "current-registration.json").write_text(json.dumps(reg))
+        hb = dict(reg, state="idle", time_unix=int(time.time()))
+        (state / "heartbeat.json").write_text(json.dumps(hb))
+        (state / "worker-heartbeat.json").write_text(json.dumps(dict(hb, worker_epoch="lane-2")))
+    request, reservation, result = _retained_request(spool)
+    workers = client.get("/api/health").json()["workers"]
+    assert [w["gpu_heartbeat"]["state"] for w in workers] == ["epoch_mismatch", "idle"]
+    assert all(w["relay_heartbeat"]["fresh"] for w in workers)
+    token = selected.set(sources[default])
+    try:
+        assert [r["worker"] for r in api.spool_requests()] == [2]
+        assert submission_forensics(root / "spool", reservation)[0]["request_id"] == request
+        (result / "result.json").write_text("{}")
+        assert not api.spool_requests()
+    finally:
+        selected.reset(token)
+    reg["worker_readiness"]["arena_id"] = "other"
+    (state / "current-registration.json").write_text(json.dumps(reg))
+    assert client.get("/api/health").status_code == 503
+
+
 @pytest.fixture(name="dashboards")
 def _dashboards():
     """Start ``python -m dashboard.app`` over a deployment; a start returns ``get(path, arena)``."""

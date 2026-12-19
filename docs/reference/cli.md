@@ -361,7 +361,7 @@ The stock entrypoint supports complete finalized intake without a GPU service:
 ```bash
 python -m goldsplit.cli chain-validate \
   --network <network> --netuid <netuid> \
-  --intake-only --once
+  --once
 ```
 
 Intake mode persists finalized order, hardened fetch and re-hash results, private
@@ -373,10 +373,11 @@ spend the hotkey). The audit file is a redacted, fsynced JSONL chronology;
 it does not contain URLs, hotkeys, candidate bytes, or exception messages, and it does
 not replace SQLite as transition authority.
 
-Qualification and settlement do not run in this command; invoking it without
-`--intake-only` refuses to start. The standing supervisor
-(`python -m goldsplit.chain.standing_cpu_supervisor`) owns both against a commissioned
-`ArenaService`; see
+Copies of public reference bundles appear as `validator_reference` rejections
+in the audit journal. Miner-to-miner copies retain the predecessor reservation
+digest. The standing supervisor
+(`python -m goldsplit.chain.standing_cpu_supervisor`) owns qualification
+and settlement against a commissioned `ArenaService`. See
 [Standing CPU supervisor](../validator-guide/chain-loop.md#standing-cpu-supervisor).
 
 ### `chain-snapshot` and `chain-snapshot-verify`
@@ -549,6 +550,11 @@ The `goldsplit.weight-gateway-secrets.v1` and
 output.
 Followers pin that ss58 with `--expected-authority` (or omit the flag to
 auto-pin the on-chain subnet-owner hotkey).
+
+For a joint Ingot offer, pass `--require-ingot` on the single designated
+follower. It verifies the authenticated offer's allocation schema and
+signer. If the source is absent, stale or wrong, this mode refuses to
+publish. See [Joint offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers).
 
 ```bash
 python -m goldsplit.cli mint-push-credentials --path /secret/push-credentials.json

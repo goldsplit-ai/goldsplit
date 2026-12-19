@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from dashboard.forensics import retained_speed
@@ -50,7 +50,7 @@ class SubmissionCard:
     def runtime_label(self):
         """Use the recorded upstream build, rather than the current worker version."""
         if not self.commit:
-            return "SGLang commit unavailable"
+            return "Engine build unavailable"
         return "SGLang " + (self.version + " · " if self.version else "@ ") + self.commit[:7]
 
     @property
@@ -61,8 +61,8 @@ class SubmissionCard:
         if self.ttft is not None:
             measurement += f", TTFT {self.ttft * 1000:,.1f} ms"
         if self.comparison:
-            measurement = (f"{self.gain:+.2f}% throughput improvement over stock SGLang. " + measurement
-                           + f"; stock SGLang {rate(self.stock)}")
+            measurement = (f"{self.gain:+.2f}% throughput improvement over stock. " + measurement
+                           + f". Stock {rate(self.stock)}")
             if self.stock_ttft is not None:
                 measurement += f", TTFT {self.stock_ttft * 1000:,.1f} ms"
             if self.stock_reference_date:
@@ -102,15 +102,21 @@ def stock_reference(qualification, speed):
 
 def submission_card(reservation, api):
     """Read candidate rates from one qualification, with paired or reference stock."""
-    detail = api["submission_detail"](reservation, Response())
-    rid, target = detail["reservation_id"], detail["target_id"]
-    fields = dict(reservation=rid, model=detail["competition"], target=target,
-                  status=" · ".join(filter(None, (detail["status"], detail["decision"]))).upper())
     with closing(api["intake_conn"]()) as con:
+        row = con.execute("SELECT reservation_id,target_id,block,competition_arena,status,decision "
+                          "FROM reservations WHERE reservation_id LIKE ?", (reservation + "%",)).fetchone()
+        if not row:
+            raise HTTPException(404, "reservation not found")
+        rid, target, block, arena, status, decision = row
+        fields = dict(reservation=rid, model=api["competition_label"](block, arena), target=target or "",
+                      status=" · ".join(filter(None, (status, decision))).upper())
         rows = con.execute("SELECT qualification_json, attempt_ref_json FROM settlement_qualifications "
                            "WHERE reservation_id=? ORDER BY reproduction_index", (rid,)).fetchall()
         if not rows:
-            result = detail.get("result")
+            attempt = con.execute("SELECT attempt_ref_json FROM qualification_dispositions "
+                                  "WHERE reservation_id=? ORDER BY decision='PASS' DESC,attempt_index DESC LIMIT 1",
+                                  (rid,)).fetchone()
+            result = result_summary(retained_speed(attempt[0], api["evidence_roots"](con), target)) if attempt else None
             return SubmissionCard(**fields, submission=result["decode_tps"][1] if result else None,
                                   ttft=result["ttft_s"][1] if result else None)
         # Historical paired qualifications retain the lower accepted score.

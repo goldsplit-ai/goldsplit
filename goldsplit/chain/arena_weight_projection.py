@@ -28,8 +28,16 @@ def load_allocation(path: Path) -> ArenaAllocation:
     return ArenaAllocation.from_dict(load_json(path))
 
 
-def require_legacy_projection(store, current_block: int) -> None:
+def require_no_joint_offer(store) -> None:
+    """An activated two-competition store cannot be offered as Goldsplit alone."""
+    if store._db.execute("SELECT 1 FROM metadata WHERE key='ingot_allocation'").fetchone():
+        raise IntakeError("activated Ingot allocation requires its configured producer")
+
+
+def require_legacy_projection(store, current_block: int, *, joint=False) -> None:
     """Do not let removal of an activated configuration silently drop other stores."""
+    if not joint:
+        require_no_joint_offer(store)
     row = store._db.execute("SELECT value FROM metadata WHERE key=?", (_HISTORY,)).fetchone()
     if row and current_block >= json.loads(row[0])["schedule"]["activation_block"]:
         raise IntakeError("activated arena allocation requires its configured producer")
@@ -71,6 +79,7 @@ def _bind_schedule(store, allocation, source_digests, block):
 def build_static_projection(primary, *, allocation, policy, context, netuid,
                             confirmation_journal, capture=None):
     """Reopen all configured authorities before one offer; never sign or push here."""
+    require_no_joint_offer(primary)
     configs = {key: load_config(path) for key, path in allocation.sources}
     paths = [config.intake_db.resolve() for config in configs.values()]
     matches = [key for key, config in configs.items() if config.intake_db.resolve() == primary.path]

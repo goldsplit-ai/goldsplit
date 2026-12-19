@@ -5,11 +5,13 @@ import os
 import sqlite3
 import threading
 import time
+from contextvars import ContextVar
 from typing import Any
 
 BLOCK_SECONDS = 12
 METAGRAPH_TTL = 600
 TEMPO_BLOCKS = 360
+readers = ContextVar("dashboard_timestamp_readers", default=None)
 
 
 class Enrichment:
@@ -71,12 +73,23 @@ class Enrichment:
         """Return {unix, estimated} for a block; exact if cached, else estimate."""
         if not block:
             return {"unix": None, "estimated": True}
-        con = self._cache()
-        row = con.execute(
-            "SELECT unix_time FROM block_times WHERE block=?", (block,)).fetchone()
-        con.close()
+        # One reader per source and HTTP request. A sync route runs in a worker
+        # thread, then the ASGI middleware closes its connection on the event loop.
+        opened = readers.get()
+        if opened is None:
+            con = self._cache()
+        else:
+            if self not in opened:
+                opened[self] = sqlite3.connect(self.cache_db.resolve().as_uri() + "?mode=ro", uri=True,
+                                               check_same_thread=False, timeout=0.25)
+            con = opened[self]
+        try:
+            row = con.execute("SELECT unix_time FROM block_times WHERE block=?", (block,)).fetchone()
+        finally:
+            if opened is None:
+                con.close()
         if row:
-            return {"unix": int(row["unix_time"]), "estimated": False}
+            return {"unix": int(row[0]), "estimated": False}
         with self._lock:
             self._wanted_blocks.add(block)
             tip = dict(self.tip)

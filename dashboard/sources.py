@@ -2,6 +2,7 @@
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import sqlite3
 from urllib.parse import urlencode
 
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+
+from dashboard.enrichment import readers
 
 selected = ContextVar("dashboard_source", default=None)
 _process_tables = ContextVar("dashboard_process_tables", default=None)
@@ -48,6 +51,14 @@ def value(name, fallback):
     """Resolve request-local inputs without mutating shared module globals."""
     source = selected.get()
     return source.values[name] if source is not None and name in source.values else fallback
+
+
+def worker_spools(root):
+    """Use only this plane's registered worker directories, including retained batches."""
+    if not value("WORKER_ARENA", ""):
+        return (root,)
+    return tuple(sorted(path for path in root.glob("*") if not path.is_symlink()
+                        and (path / "state/current-registration.json").is_file()))
 
 
 def worker_heartbeats(heartbeat_path, registration, now):
@@ -99,12 +110,14 @@ def load_sources(path, network, netuid, enrich):
         raise ValueError("enrichment cache cannot be an intake database")
     result, databases, caches, private_roots = {}, set(), set(), []
     for row in raw["sources"]:
-        if set(row) - {"submissions_open", "scale_estimates"} != {
+        if set(row) - {"submissions_open", "scale_estimates", "worker_arena"} != {
                 "key", "slug", "label", "model", "paths", "cache", "evidence_roots", "cutoff_reservation", "processes",
                 "weights_included", "checkpoint"}:
             raise ValueError("dashboard source fields do not match")
         if type(row.get("submissions_open", True)) is not bool:
             raise ValueError("submissions_open must be a boolean")
+        if "worker_arena" in row and (type(row["worker_arena"]) is not str or not row["worker_arena"].strip()):
+            raise ValueError("worker_arena must name one competition")
         scale = row.get("scale_estimates")
         if scale is not None and (
                 type(scale) is not dict or set(scale) != {"note", "speedups"} or not isinstance(scale["note"], str)
@@ -133,7 +146,8 @@ def load_sources(path, network, netuid, enrich):
                 or not any(n.startswith("/") for n in needles) for needles in row["processes"].values()):
             raise ValueError("process checks require command arguments and an absolute source path")
         values = {_PATHS[name]: p for name, p in paths.items()}
-        values.update(QUAL_EVIDENCE_EXTRA=extras, CUTOFF_RESERVATION=row["cutoff_reservation"],
+        values.update(WORKER_ARENA=row.get("worker_arena", ""),
+                      QUAL_EVIDENCE_EXTRA=extras, CUTOFF_RESERVATION=row["cutoff_reservation"],
                       ENRICHER=Enrichment(cache, network, netuid))
         result[key] = DashboardSource(key, row["label"], row["model"], values,
                                       row["processes"], row["weights_included"], row["checkpoint"], slug,
@@ -200,9 +214,12 @@ def scope_reservations(connection):
     if "competition_arena" not in columns:
         return connection
     try:
-        registration = json.loads(source.values["REGISTRATION_PATH"].read_text())
-        arena = registration["worker_readiness"]["arena_id"]
-    except (OSError, ValueError, KeyError) as exc:
+        # A manual arena can have queued work before its first GPU is commissioned.
+        arena = source.values.get("WORKER_ARENA")
+        if not arena:
+            arena = json.loads(source.values["REGISTRATION_PATH"].read_text())["worker_readiness"]["arena_id"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        connection.close()
         raise sqlite3.OperationalError("Arena registration unavailable") from exc
     connection.create_function("dashboard_arena", 0, lambda: arena, deterministic=True)
     # Scope all submission and disclosure queries to the selected arena namespace.
@@ -292,6 +309,10 @@ def _arena_targets(producer_path, sources, block):
     try:
         producer = json.loads(Path(producer_path).read_text())
         stage = json.loads(Path(producer["weights_stage_config"]).read_text())
+        if "ingot" in stage:
+            # A private two-competition plan is not a public target. Only an
+            # actual served offer can attribute a submission to this plane.
+            return {}
         if "arena_allocation_path" not in stage:
             dispatcher = json.loads(Path(producer["screen_dispatcher_config"]).read_text())
             primary = [key for key, source in sources.items()
@@ -328,6 +349,17 @@ def _arena_targets(producer_path, sources, block):
         return {}
 
 
+class DashboardJSON(JSONResponse):
+    """Qualify a source response before serialization, avoiding a full JSON round-trip."""
+
+    def render(self, content):
+        """Attach the plane before encoding the response body."""
+        source = selected.get()
+        if source and isinstance(content, dict):
+            content = {**qualify_response(content, source), "arena": source.public()}
+        return super().render(content)
+
+
 def install_sources(app, api):
     """Bind existing routes to per-request sources and expose all-plane health."""
     path = os.environ.get("GOLDSPLIT_DASH_SOURCES")
@@ -339,12 +371,16 @@ def install_sources(app, api):
     app.state.dashboard_weight_producer_pidfile = settings.get("weight_producer_pidfile")
 
     @app.middleware("http")
-    async def process_table_request(request, call_next):
-        # An arena read checks every role of every source; one fresh table serves this request.
+    async def request_reads(request, call_next):
         token = _process_tables.set({})
+        opened = {}
+        current = readers.set(opened)
         try:
             return await call_next(request)
         finally:
+            readers.reset(current)
+            for connection in opened.values():
+                connection.close()
             _process_tables.reset(token)
 
     @app.get("/{arena}", include_in_schema=False)
@@ -397,20 +433,24 @@ def install_sources(app, api):
             return await call_next(request)
         key = page_source.key if page_source else request.query_params.get("arena", app.state.dashboard_default)
         key = next((source.key for source in sources.values() if source.public()["slug"] == key), key)
-        if key is None and not sources:
-            return await call_next(request)
-        if key not in sources:
+        if (sources or key is not None) and key not in sources:
             return JSONResponse({"detail": "Unknown arena"}, status_code=404)
-        source = sources[key]
-        token = selected.set(source)
+        token = selected.set(sources.get(key))
         try:
             response = await call_next(request)
-            if response.headers.get("content-type", "").startswith("application/json"):
-                payload = json.loads(b"".join([chunk async for chunk in response.body_iterator]))
-                payload = qualify_response(payload, source)
-                payload["arena"] = source.public()
+            if (selected.get() and response.status_code >= 400
+                    and response.headers.get("content-type", "").startswith("application/json")):
                 headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
-                return JSONResponse(payload, status_code=response.status_code, headers=headers)
+                content = json.loads(b"".join([chunk async for chunk in response.body_iterator]))
+                return DashboardJSON(content, status_code=response.status_code, headers=headers)
+            if response.status_code == 200 and request.url.path in {
+                    "/api/overview", "/api/submissions", "/api/winners", "/api/miners", "/api/events"}:
+                body = b"".join([chunk async for chunk in response.body_iterator])
+                tag = 'W/"' + hashlib.sha256(body).hexdigest() + '"'
+                headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+                if request.headers.get("if-none-match") == tag:
+                    return Response(status_code=304, headers=headers)
+                return Response(body, media_type="application/json", headers=headers)
             return response
         finally:
             selected.reset(token)

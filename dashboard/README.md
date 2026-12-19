@@ -1,6 +1,11 @@
 # Goldsplit submissions dashboard
 
-Read-only API + web dashboard over the live intake database.
+Read-only API and web dashboard over the live intake database. The overview
+loads its own summary and the arena list in parallel. Metrics code loads on
+the first result or detail view. Hidden tabs pause refresh. The server
+revalidates overview, submissions, winners, miners and events with a private
+ETag and returns 304 for unchanged data. The detail and delayed disclosure
+routes still recheck availability. Public pages use system fonts.
 
 ## Run
 
@@ -36,7 +41,7 @@ then show the estimate marked `est.` and keep the measured number as
 `measured_speedup`; retained attempts, settlement and rewards do not read it. A pair stage
 whose image was built from a SGLang fork may place `sglang-build.json` beside its
 READY receipt (worker image, runtime digest, commit, version); the dashboard shows
-that commit instead of the image label and refuses metadata for another runtime.
+the recorded commit and refuses metadata for another runtime.
 
 The Winners tab places completed PASSes still awaiting earlier queue entries in
 a separate, greyed-out **Potential winners** table above retained rewards. Their
@@ -272,17 +277,11 @@ tok/s, not replay turns/s or settlement credit. A paired stock measurement takes
 precedence. This affects social presentation only; it does not regrade submissions
 or change rewards.
 
-Build metadata is fetched automatically from the commissioned image's
-`ai.sglang.build.commit` and `ai.sglang.image.tag` Docker labels. The submission's
-runtime must match the configured registration; its READY receipt is read from
-the source's `stage` directory or one of its immediate subdirectories. The READY
-digest must match the registration before its immutable `worker_image` is inspected
-over SSH using that registration's host, port, user and known-hosts file. The
-dashboard process needs the existing operator SSH authentication. No container is
-started and no candidate code is executed. Lookups time out after five seconds
-and are cached for five minutes; failures are logged. There is no manually
-maintained commit/version map. Missing metadata or a historical runtime that no
-longer matches the registration displays `SGLang commit unavailable`.
+A page request never opens SSH to a GPU. To label a SGLang build, retain
+`sglang-build.json` with the commissioned READY file. Its `worker_image` and
+`runtime_digest` must match READY and the submission. The build is omitted
+when it cannot be verified. Share links read the selected result directly,
+without expanding worker logs or making remote calls.
 
 Set `GOLDSPLIT_DASH_SOURCES` to an absolute JSON config path. It has `default`
 (the selected source key) and a `sources` array. Every source explicitly names:
@@ -323,10 +322,28 @@ point to an intake DB. Configure separate spool, log and evidence roots too.
 For replaceable GPU workers, point `heartbeat` and `registration` at the durable
 CPU spool's current files, which the worker handoff updates, and `stage` at the
 directory containing its worker generations. Process checks may name that
-common deployment directory. The header and supervisor cards show green
-`active` only while a fresh worker heartbeat reports a live evaluator and an
-active request; otherwise they show yellow `idle`. A live CPU relay alone does
-not imply GPU activity. Weight publication status remains separate.
+common deployment directory. The process table reports whether a supervisor
+is running. A fresh worker heartbeat with a live evaluator and an active
+request establishes evaluation activity. Weight publication remains separate.
+
+For concurrent workers set `worker_arena` to the exact competition ID in
+that source. This keeps the queue readable even with no rented GPUs. Put each
+registration in `spool/<tag>/state/current-registration.json`, the two
+heartbeats beside it, and the supervisor output in
+`stage/<tag>/logs/supervisor.log`. Keep the spool for each retired worker
+while its results are retained. Health and queue responses list workers in
+tag order. Each worker has an independent epoch and relay. The queue reports
+only outstanding requests. Delayed log disclosure uses the spool containing
+the reservation and request together. A missing worker never implies a loss.
+
+Before the first intake database exists, the `qwen435b` slug serves its
+miner preview when both `submissions_open` and `weights_included` are false.
+Set `GOLDSPLIT_DASH_ENRICH=0` to keep the dashboard off chain. The public
+key endpoint reads the same key as intake. The normal dashboard continues to
+serve historical results for closed arenas with an existing database.
+The dashboard does not derive a public target from joint producer settings.
+Per-submission weights use the allocation evidence in a served offer and
+exclude other rewards earned by the same hotkey.
 The dashboard reads current WAL contents and reports an unreadable DB; it does
 not substitute an immutable snapshot. Config changes take effect after restart.
 

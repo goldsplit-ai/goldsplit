@@ -2,6 +2,7 @@ bundle_id = "node-identity-control"
 abi_version = "goldsplit-op-abi-v0"
 
 [competition]
+arena = "qwen435b-h100-node-v1"
 target = "engine"
 mode = "slot"
 

@@ -166,7 +166,7 @@ loss.
 
 ## Registry and CLI boundary
 
-Run one finalized `chain-validate --intake-only` process with a shared store.
+Run one finalized `chain-validate` process with a shared store. It performs intake only.
 Each arena runs the same dispatcher/supervisor with its own manifest, READY,
 registration, worker, spool and evidence paths. Exactly one supervisor enables
 settlement, and the standalone `weight_offer_service` aggregates eligible arena
@@ -194,7 +194,11 @@ separate supervisor runs settlement with `enable_qualification=false`, so long
 evaluations do not stop finalization. The sealed standing config has no screen
 or weights gate; a config that carries `enable_screen` or `enable_weights` is
 refused. The sealed service's
-`max_active_qualifications` bounds transactional claims. One worker can hold
+`max_active_qualifications` bounds transactional claims. New TP1 commissions
+allow eight concurrent qualifications per arena. Wider tensor-parallel
+commissions and previously sealed four-lease services retain four. Recommission
+all workers together to change a service identity. A GPU belongs to one worker
+at a time. Capacity grants no additional devices. One worker can hold
 only one active job, and one reservation can belong to only one active lease. Recovery reopens by worker owner.
 
 To free an allocation, stop its supervisor with SIGTERM or SIGINT. It stops
