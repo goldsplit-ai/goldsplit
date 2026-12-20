@@ -22,22 +22,9 @@ and the canonical payload is defined by
 
 ## The identity chain
 
-Submission binds several related but non-interchangeable values:
-
-```text
-bundle files --SHA-256--> content_hash --inside canonical payload--> commitment
-      |                         |                              |
- exact proposal bytes      fetch authentication          finalized arrival order
-```
-
-The URL says where to fetch; it does not define the proposal. The content hash says what
-bytes must be recovered; it does not prove the bytes are eligible or correct. The
-finalized reveal gives arrival authority; it does not prove that a fetch or qualification
-succeeded. Later selected-delta, stack, launch, evidence, and settlement digests bind the
-same proposal into progressively narrower decisions.
-
-Keep the printed content hash with your bundle and operator receipts. A bundle name such
-as `alice-silu-v1` is for humans and is not enough to diagnose which bytes were evaluated.
+The URL locates the archive. The content hash identifies the exact proposal
+bytes. The finalized reveal determines arrival order. Keep the printed hash
+with your bundle and receipts to trace the evaluation.
 
 ## Before you sign
 
@@ -60,6 +47,19 @@ is funded via Gamma, and intake enforces a per-hotkey limit of one evaluated
 submission per registered hotkey (infrastructure faults do not spend the hotkey).
 
 ## Step-by-step commands
+
+For [Qwen4](examples.md#qwen4-on-a-single-h100), check the
+[dashboard](https://dash.goldsplit.ai/) and wait for the operator's opening
+block and terms. You can already run `chain-package` to test encryption.
+Use a separate connected Python 3.12 environment for signing. Keep wallets
+off the GPU host. From the repository root, install the SDK explicitly.
+
+```bash
+python3.12 -m venv "$HOME/.venvs/goldsplit-chain"
+source "$HOME/.venvs/goldsplit-chain/bin/activate"
+python -m pip install -e . bittensor==10.3.2
+python -m goldsplit.cli chain-compat
+```
 
 Set the operator's announced values once. Do not edit `my_bundle` after you
 package or publish it.

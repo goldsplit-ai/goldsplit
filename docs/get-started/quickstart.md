@@ -19,13 +19,12 @@ source .venv/bin/activate
 python -m pip install -e ".[cpu,dev]"
 ```
 
-## Read the two targets
+## Choose the arena target
 
-A bundle replaces one of two registered targets. `forward_pass` covers the served
-model: the bundle names the modules it replaces by address, such as
-`model.layers.*.mlp`, and each replacement receives the stock arguments and returns
-what stock returns. `prefix_cache` replaces the scheduler's prefix cache object. See
-the [target catalog](../reference/target-catalog.md).
+For [Qwen4 on H100](../miner-guide/examples.md#qwen4-on-a-single-h100), use
+`engine` even for one module or the cache alone. Other arenas can register
+`forward_pass` for model modules and `prefix_cache` for the scheduler's cache
+separately. Check the [target catalog](../reference/target-catalog.md).
 
 ## Scan without executing code
 

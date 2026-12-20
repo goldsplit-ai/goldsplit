@@ -1,11 +1,9 @@
 # Goldsplit
 
-Goldsplit is an inference-speed competition built around SGLang and vLLM and
-designed to operate as a Bittensor subnet. Miners submit inspectable contributions at
-registered boundaries of a validator-owned engine: modules of the served model,
-or the scheduler's prefix cache. Validators admit those contributions through a
-typed, isolated pipeline and reward only improvements measured end to end on the
-registered agent workload under its speed and quality policy.
+Goldsplit is an inference-speed competition for SGLang and vLLM on Bittensor.
+Miners optimize model modules, prefix caching or scheduler decisions within the
+arena's registered slots. Validators measure end-to-end speed and quality in
+an isolated engine.
 
 This repository—published as [`goldsplit-ai/goldsplit`](https://github.com/goldsplit-ai/goldsplit)—contains
 the miner SDK and examples, validator and chain control plane, evaluation
@@ -17,6 +15,8 @@ runtime, and settlement and incentive machinery.
 > [validator first hour](docs/validator-guide/first-hour.md) for what a deployment must prove.
 
 ## Start here
+
+[Qwen4 on one H100](https://goldsplit.ai/docs/miner-guide/examples/#qwen4-on-a-single-h100) · [Miner kit](examples/arena_inputs/qwen435b/) · [Arena dashboard](https://dash.goldsplit.ai/)
 
 | Goal | Documentation |
 |---|---|

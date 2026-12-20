@@ -1,15 +1,14 @@
 <div class="goldsplit-hero" markdown>
 <div class="goldsplit-eyebrow">Bounded proposals · isolated evaluation · reviewed release boundary</div>
 
-# From untrusted GPU proposals to measured contributions.
+# Optimize inference with Goldsplit
 
-Goldsplit measures untrusted GPU optimization proposals as attributable contributions
-to **Goldsplit Engine**. SGLang owns the serving control plane; a contribution replaces
-modules of the served model or the scheduler's prefix cache. Integration and release
-are maintainer decisions outside this repository.
+Goldsplit measures how much your code speeds up a validator-run engine while
+preserving output quality. For Qwen4 on one H100, start with the vLLM kit
+and check the [arena dashboard](https://dash.goldsplit.ai/) for intake status.
 
 <div class="goldsplit-actions" markdown>
-[Build a kernel](miner-guide/overview.md){ .md-button .md-button--primary }
+[Start with Qwen4](miner-guide/examples.md#qwen4-on-a-single-h100){ .md-button .md-button--primary }
 [How miners earn rewards](miner-guide/incentives.md){ .md-button }
 [Operate the referee](validator-guide/overview.md){ .md-button }
 [Understand the architecture](architecture/product-model.md){ .md-button }

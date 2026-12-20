@@ -31,21 +31,15 @@ implement exactly that boundary, and show that substituting only your delta into
 current incumbent produces a reproducible end-to-end improvement without weakening
 behavior.
 
-That sentence contains the whole discipline:
-
-- **registered boundary** rules out inventing an economic target in the manifest;
-- **matters to the workload** rules out optimizing a fast but irrelevant microkernel;
-- **exactly that boundary** preserves a causal marginal comparison;
-- **current incumbent** rules out benchmarking against a convenient stock baseline;
-- **end-to-end** accounts for dispatch, synchronization, graph mode, and downstream work;
-- **reproducible** requires retained counts, intervals, and correctness evidence that reopen under the sealed policy; and
-- **without weakening behavior** keeps pristine quality evidence outside candidate
-  control.
+The speed comparison includes dispatch, synchronization, graph replay and
+downstream work. Measure the effect on the entire engine.
 
 ## Choose your path before writing code
 
-A bundle changes exactly one of two targets. Kernels and the cache are separate
-submissions.
+Use one registered target per bundle. For [Qwen4 on an H100](examples.md#qwen4-on-a-single-h100)
+that target is `engine`. You can combine disjoint model nodes, `tree_cache`,
+`queue_order` and `batch_policy` in one measurement. Include a model node or
+`tree_cache` for the stock baseline. Other arenas may open separate targets.
 
 - **Model kernels (`forward_pass`).** Name one supported module or several
   disjoint modules in the served model. The bundle replaces each module's
@@ -59,8 +53,8 @@ submissions.
   cache runs outside CUDA graphs. It applies only to arenas that serve with prefix
   caching. See [the prefix cache](slots.md#the-prefix-cache).
 
-Batching, sampling and unrelated serving configuration remain outside the
-contribution.
+Only a declared scheduler slot can change the corresponding scheduling decision.
+Sampling and unrelated engine settings remain under validator control.
 
 ## The three identities to keep separate
 
@@ -71,9 +65,9 @@ them to evaluation and reward policy.
 
 ```toml
 [competition]
-target = "forward_pass"
+target = "engine"
 mode = "slot"
-arena = "<published-arena-id>"
+arena = "qwen435b-h100-node-v1"
 ```
 
 The manifest requests an existing target; it does not grant new authority. See
@@ -113,15 +107,11 @@ For a registered target, the validator constructs an exact marginal comparison:
 - **T**: a candidate-free pristine reference used once the timed candidate boots
   are torn down, beside A on a prefill/decode lane.
 
-The candidate does not choose the rest of the stack. One engine at a time owns
-the whole commissioned lane, and every boot replays the sealed workload for the
-same number of windows. The score compares the API-priced revenue rate per span
-second: the candidate's boots against the commissioned stock reference. The
-candidate passes only when the statistical lower bound on that gain exceeds one
-and all decode, TTFT, ITL, and service-attainment gates hold; the second
-candidate boot always yields PASS or FAIL. An arena may seal a futility margin:
-a first candidate boot that reads more than that much slower fails without
-running the second. There is no separate admission screen.
+Each boot replays the sealed workload on the same lane. The lower confidence
+bound on the speedup must exceed one and the arena's service gates must pass.
+Qwen4 scores streamed output per second with 96 sessions offered and requires
+at least 97% of stock throughput through the final reply. A slow first boot
+can end qualification early. See [scoring](../validator-guide/scoring.md).
 
 After a speed PASS the quality gate takes its stock-drift controls from the
 retained stock reference. Then A supplies the registered sampled slot regrade,
@@ -150,14 +140,9 @@ python -m goldsplit.cli scan my_bundle
 python -m goldsplit.cli verify my_bundle
 ```
 
-`scan` finds manifest and static-policy problems; `verify` adds variant
-registration, import and entry-signature checks. Neither runs candidate math.
-`goldsplit check` in the published arena image runs the audit against stock and a
-graphs-on engine. Profile serving performance in an environment matching the
-published arena contract. Neither the CLI checks nor a contributor-controlled A/B run
-reproduces crown authority: local work does not possess the finalized intake record,
-validator stack manifest, hidden inputs, calibrated policies, immutable publications,
-isolated service, or authoritative qualification evidence.
+`scan` checks the manifest and source. `verify` adds registration, import and
+signature checks. `goldsplit check` runs the audit and graph checks in the
+arena image. Only the validator can qualify a bundle on the sealed workload.
 
 Use the technical guide in this order:
 
@@ -169,17 +154,5 @@ Use the technical guide in this order:
 6. [Submitting](submitting.md) — copy-paste chain-submit sequence and admission rules
 7. [Diagnostics](diagnostics.md)
 
-At the end of the sequence you should be able to answer, with concrete identities:
-
-1. Which arena, stack generation, target, model, architecture, topology, and dtype
-   does the proposal address?
-2. Which exact files and capability domain form the selected delta?
-3. Which `check` audit windows and captured executions covered every claimed
-   address and rank?
-4. Why can this slot-level mechanism move end-to-end critical-path time?
-5. Which local result is diagnostic, and which operator receipt is the last
-   authoritative state?
-
-If any answer is still “whatever the validator chooses,” obtain the published arena
-contract before submitting. A content-addressed proposal cannot be repaired in place
-after reveal.
+Before reveal, verify the arena, source files, audit coverage and graph receipts
+for every claimed address and rank. Revealed bytes cannot be repaired in place.
