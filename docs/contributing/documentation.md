@@ -1,140 +1,82 @@
 # Documentation standards
 
-Goldsplit's documentation is versioned with the implementation it describes.
-`docs/` contains the Markdown source, and `mkdocs.yml` defines the complete
-published navigation. Generated `site/` output is never committed.
+Goldsplit documentation is versioned alongside the code in `docs/` and
+published from `mkdocs.yml`. Generated `site/` output is never committed. When
+prose and implementation disagree, the code, schemas, and tests in the same
+revision take precedence.
 
-## Source-of-truth rules
+## Writing standards
 
-Documentation should identify authority rather than create a second authority.
+- **Lead directly:** Open every page with 1–2 sentences stating what the reader
+  will build, operate, or verify. Place runnable commands or diagrams near the
+  top of tutorials and guides.
+- **Keep sections scannable:** Cap paragraphs at 4–5 lines. Prefer tables,
+  Material tabs (`===`), code annotations, collapsible `??? note` blocks, and
+  Mermaid diagrams over dense prose.
+- **Keep one canonical home:** State each contract, disclaimer, or schema once
+  on its owning page and link to it instead of duplicating text that drifts.
+- **Name exact surfaces:** Use exact CLI commands, field names, exit codes, and
+  failure modes (`FAIL` vs `NO_DECISION`), and use placeholders like `<network>`
+  for operator values.
+- **Avoid unsupported or private syntax:** Do not use raw dollar-delimited LaTeX
+  math (`arithmatex` is disabled) or Material icon/emoji shortcodes
+  (`pymdownx.emoji` is disabled). Never commit usernames, home paths, private
+  hosts, wallet material, unpublished logs, or retired repository URLs.
 
-- Executable behavior comes from the referenced implementation and tests.
-- Normative product, slot, manifest, and policy contracts are named explicitly.
-- Curated results identify their measured scope and retained evidence.
-- Operator guides describe failure behavior and required trust inputs, not only
-  a happy path.
-- Historical sequences belong in `docs/results/`. Task and reference
-  pages should remain neutral, current, and engineering-focused.
+## Navigation and source links
 
-When two pages overlap, choose one canonical explanation and link to it. Do not
-copy a contract into several guides; copied prose drifts independently.
+`mkdocs.yml` `exclude_docs` lists only private local records (`WORKLOG.md` and
+`reference/state-of-record.md`). Every other Markdown file under `docs/` must
+appear **exactly once** in `mkdocs.yml` `nav`—no orphans and no duplicates.
+When moving or removing a page, update `nav` and inbound links in the same PR.
 
-## Writing style
-
-- Lead with the invariant, interface, or operational outcome.
-- Name the component that owns each decision or piece of evidence.
-- State preconditions, outputs, side effects, refusal conditions, and residual
-  limitations.
-- Use exact command, type, field, and file names.
-- Label synthetic, local, GPU, testnet, and production evidence precisely.
-- Avoid chronological narration, launch language, and unsupported readiness
-  claims. Keep operational status and task journals in ignored local records.
-- Do not include usernames, home-directory paths, private hosts, wallet
-  material, unpublished artifact locations, or agent-session paths.
-
-Examples should use placeholders such as `<network>` and repository-relative
-paths. Commands must be safe to copy in the audience and environment stated by
-the page.
-
-## Pages and navigation
-
-Every canonical Markdown file under `docs/` is a published page and must appear
-exactly once in `mkdocs.yml`. When adding, moving, or removing a page:
-
-1. update the navigation in the same change;
-2. update ordinary inbound links instead of leaving compatibility copies;
-3. remove the superseded page when its content has a canonical home; and
-4. run the repository checker and strict build.
-
-This no-orphan rule keeps old drafts from remaining discoverable but invisible
-to maintainers.
-
-A root-level compatibility page is allowed only to preserve an established
-documentation URL or a path embedded in a content-addressed release or example
-input. It must use the exact `docs-redirect` template enforced by
-`scripts/check_docs.py`, contain no independent guidance, and appear in
-`not_in_nav`. The checker derives the permitted set from those typed pages and
-rejects both redirect chains and a manually growing hidden-page allowlist.
-
-## Links to repository source
-
-Use relative links between documentation pages. Link code on the default branch
-with the canonical repository URL:
+Use relative `.md` links between documentation pages. Never link outside `docs/`
+with relative paths; link repository files and directories on `main` with
+canonical GitHub URLs (checked locally by `scripts/check_docs.py`):
 
 ```text
-https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/example.py
-https://github.com/goldsplit-ai/goldsplit/tree/main/examples/example_bundle
+https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py
+https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_node_identity
 ```
 
-The documentation checker verifies that each `blob/main` target is a local file
-and each `tree/main` target is a local directory. Use a commit-pinned link only
-when the historical identity is itself relevant; do not use a commit link for a
-current API reference.
+## Keeping docs in sync with code
 
-## Keeping documentation with code changes
+Update the owning page in the same pull request when changing any public
+surface, or declare no documentation impact in the PR template for pure internal
+refactors and tests:
 
-Update the relevant page in the same pull request when code changes any of the
-following:
-
-| Change | Documentation normally affected |
+| Code change | Update |
 |---|---|
-| CLI command or option | CLI reference and the task guide that invokes it |
-| Manifest, receipt, or wire schema | schema reference, producer, and consumer guides |
-| Slot, target, or seam contract | architecture, miner guide, and reference catalog |
-| Qualification or settlement behavior | validator guide |
-| Security boundary or refusal | threat model and affected operator guide |
-| Environment or compatibility pin | development or compatibility guide |
-| Release artifact or verification | Engine and release-operation guides |
+| CLI command, flag, or env var | [CLI reference](../reference/cli.md) and calling guide |
+| Manifest, receipt, or wire schema | [Bundle & manifest schema](../reference/manifest-schema.md) or owning spec |
+| Slot, target, or seam contract | [Slot contract](../architecture/slot-contract.md), [Slots](../miner-guide/slots.md), [Target catalog](../reference/target-catalog.md) |
+| Qualification, scoring, or weights | [Validator guide](../validator-guide/overview.md) and [Emissions policy](../reference/emissions-policy.md) |
+| Security boundary or refusal | [Threat model](../security/threat-model.md) and affected operator guide |
+| Runtime pin or environment | [Local environment](../dev/environment.md) or [Runtime compatibility](../dev/sglang-tracking.md) |
 
-Pure refactors and tests may have no documentation impact. Select that
-declaration in the pull request template and explain why public behavior and
-engineering contracts are unchanged.
+## Local validation and CI publishing
 
-Structural checks can detect inventory drift, but they cannot safely generate
-semantic documentation from implementation alone. Reviewers still need to
-verify that changed behavior, authority, and limitations are described
-accurately.
-
-## Local validation
-
-Install documentation dependencies separately from the package runtime:
+Install the isolated documentation toolchain and run both gates locally:
 
 ```bash
 python -m pip install -r docs/requirements.txt
-```
-
-Run the repository-specific contract checker:
-
-```bash
 python scripts/check_docs.py
-```
-
-It validates:
-
-- internal file links and Markdown heading anchors;
-- complete, duplicate-free MkDocs navigation;
-- the documented command inventory against `goldsplit/cli.py`;
-- canonical Goldsplit `blob/main` and `tree/main` source targets;
-- retired repository URLs; and
-- host-private and agent-private paths.
-
-Then render with warnings treated as errors:
-
-```bash
 python -m mkdocs build --strict
+python -m mkdocs serve  # optional live preview
 ```
 
-For an interactive preview:
+`scripts/check_docs.py` verifies internal links and heading anchors, complete
+duplicate-free `mkdocs.yml` `nav` coverage and `exclude_docs`, the
+`docs/reference/cli.md` `## Command inventory` table against
+`scripts/surface_baseline/cli.json` (kept synced with
+`goldsplit.cli.build_parser()` by `python scripts/surface_snapshot.py --check`),
+canonical `blob/main` and `tree/main` targets, and the absence of private paths
+or retired repository URLs.
 
-```bash
-python -m mkdocs serve
-```
-
-The same checks run in GitHub Actions. Pull requests build the site without
-deploying it. After those checks pass on `main`, changes under `docs/` or to
-`mkdocs.yml` request a rebuild of the Goldsplit frontend through the
-`GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL` repository secret. Publishing fails closed
-when that secret is missing or Cloudflare does not return an accepted build
-identifier. The workflow then waits for `goldsplit.ai` to report an imported
-Goldsplit revision that contains the triggering commit, so an accepted build that
-fails to reach production cannot silently leave documentation stale.
+`.github/workflows/docs.yml` runs `check_docs.py` and `mkdocs build --strict`
+on pull requests without deploying. On pushes to `main`, if
+`GOLDSPLIT_FRONTEND_DEPLOY_HOOK_URL` is unset, the publish job skips with exit
+code `0`. When the secret is configured and `docs/` or `mkdocs.yml` changed,
+publishing fails closed if Cloudflare rejects the build request or if
+`goldsplit.ai/docs/` does not report a revision containing the triggering commit
+within 10 minutes.

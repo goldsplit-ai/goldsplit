@@ -1,108 +1,75 @@
 # Contributing to Goldsplit
 
-Goldsplit combines contribution tooling, validator-controlled evaluation, chain
-state, settlement, and serving-release construction. A small change can cross a
-security or authority boundary, so contributions should be narrow, testable,
-and explicit about the contracts they affect.
+Goldsplit combines miner contribution tooling, isolated GPU evaluation, chain
+intake, settlement, and weight publication. Because small changes can cross a
+trust or authority boundary, keep pull requests narrow, testable, and explicit
+about the contracts they touch.
 
 ## Development setup
 
-Use Python 3.11 or newer for local development. The CPU extra provides the
-un-pinned Torch dependency used by contract tests; GPU environments should
-install the Torch/SGLang build that matches their CUDA stack first.
+Goldsplit supports **Python >= 3.10** (CI runs 3.11; GPU arena images use 3.12).
+The `cpu` extra installs unpinned PyTorch for local contract tests; on GPU
+hosts, install the CUDA/PyTorch and vLLM or SGLang runtime first.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[cpu,dev]"
 ```
 
-Run a focused test while developing, then the relevant broader suite before
-opening a pull request:
+Run focused tests while iterating, then the full CPU suite before opening a PR:
 
 ```bash
 python -m pytest -q tests/test_validator_end_to_end.py
 python -m pytest -q tests
 ```
 
-GPU validation has additional pinned-environment and evidence requirements. See
-the [development environment guide](docs/dev/environment.md) before interpreting
-a GPU result as project evidence.
+See the [local environment guide](docs/dev/environment.md) for optional extras
+(`dashboard`, `replay`, `object-store`) and GPU runtime rules.
 
 ## Change discipline
 
-- Keep a pull request focused on one coherent behavior or contract.
-- Reuse the existing typed authority boundary instead of adding an alternate
-  source of truth.
-- Preserve fail-closed behavior at candidate-code, evidence, settlement,
-  signing, and release boundaries.
-- Add regression tests for behavior changes and negative tests for refusals.
-- Distinguish local tests, synthetic evidence, GPU measurements, and production
-  operations. One must not be described as proof of another.
-- Never commit credentials, wallet material, private endpoints, host-specific
-  paths, generated runtime state, or unpublished experiment logs.
+- Scope each pull request to one coherent behavior or contract.
+- Reuse existing typed authorities instead of introducing parallel paths.
+- Preserve fail-closed behavior at candidate, evidence, settlement, and weight
+  signing boundaries, and add negative tests for refusals.
+- Keep local tests, synthetic checks, GPU runs, and production claims distinct.
+- Never commit credentials, wallets, private hosts, machine-local paths, runtime
+  state, or generated `site/` output.
 
-Changes to slot or target contracts, candidate execution, evidence authority,
-chain publication, economics, or release construction deserve an especially
-small diff and an explicit statement of the invariant being preserved.
+## Hygiene and code-volume checks
 
-## Code volume and reachability
-
-Every production module must ship with a consumer reachable from a real entry
-point, a registered seam, packaging metadata, repository tooling, or the
-declared capability manifest (`goldsplit/capability_manifest.py`). Scaffolding
-does not merge ahead of its consumer, and a module whose only reader is its
-own test file is not integrated. Repository validation enforces this:
+Every production module must be reachable from a real entrypoint, registered
+seam, packaging metadata, repo tool, or `goldsplit/capability_manifest.py`.
+Run the CI hygiene suite before requesting review:
 
 ```bash
 python scripts/check_islands.py
-```
-
-A module without a consumer must be wired into its production owner, declared
-in the capability manifest, or deleted; growing `scripts/island_baseline.txt`
-is a reviewed last resort. The checker also reports `_part<N>` test files;
-`scripts/check_loc_ratchet.py` holds every Python file at or above 900 lines
-to its reviewed ceiling in `scripts/file_ceilings.txt`, so an oversized file
-can only shrink; `python scripts/surface_snapshot.py --check` freezes the
-identity-bearing surfaces (CLI help, seam table, DDL, digests, exports, codec
-keys) in `scripts/surface_baseline/`, and an intended change runs `--write`
-and explains each changed section with a `surface-change:` line in the pull
-request body. Prefer diffs that delete, state the net
-line impact in the pull request description, and split any change above
-roughly +1,500 net production lines.
-
-The lint gate runs in the same hygiene job:
-
-```bash
+python scripts/check_loc_ratchet.py
+python scripts/check_assert_ratchet.py
+python scripts/surface_snapshot.py --check
 python -m ruff check .
+python -m build --sdist --wheel --outdir dist && python scripts/check_wheel_inventory.py dist/*.tar.gz dist/*.whl
 ```
 
-`ruff` enforces a correctness-only lint floor (pyflakes and runtime-syntax
-rules); formatting and import-sorting are deliberately not enforced yet, and
-the per-file ignores in `pyproject.toml` list the files whose remaining
-findings are deferred cleanup. Shrinking that list is cleanup; growing it is
-a reviewed decision.
+- `check_islands.py` enforces module reachability against `scripts/island_baseline.txt` and rejects `_part<N>` test splits.
+- `check_loc_ratchet.py` enforces per-directory ceilings (`scripts/loc_baseline.txt`) and per-file ceilings for files >= 900 lines (`scripts/file_ceilings.txt`).
+- `check_assert_ratchet.py` enforces per-test-file assertion floors (`scripts/assert_baseline.json`).
+- `surface_snapshot.py --check` freezes identity-bearing surfaces (CLI help, seams, DDL, digests, exports, codec keys) in `scripts/surface_baseline/`; intentional changes run `--write` and explain each section with a `surface-change:` line in the PR body.
+- `ruff check .` runs a correctness-only floor (`select = ["F", "E9"]` in `pyproject.toml`, excluding `examples/`).
+- `check_wheel_inventory.py` checks built sdist and wheel contents for packaging hygiene.
+
+Prefer diffs that delete, state net line impact in the PR description, and split
+changes above roughly +1,500 net production lines.
 
 ## Documentation
 
-Documentation lives in this repository so behavior and its engineering contract
-can be reviewed in the same pull request. Update documentation when a change
-affects a public command, API or schema, operator procedure, security boundary,
-failure mode, compatibility constraint, or stated implementation status.
+Update docs in the same PR whenever a change affects commands, schemas, slot or
+target contracts, operator procedures, security boundaries, failure modes, or
+runtime compatibility. Every PR must declare either updated docs or no
+documentation impact in the PR template.
 
-Not every code change needs prose changes. Every pull request must nevertheless
-select one documentation-impact declaration in the pull request template:
-
-- documentation updated in the same pull request; or
-- no documentation impact, with a short explanation.
-
-Automation catches broken links, missing navigation, stale CLI inventory,
-machine-private paths, retired repository URLs, and missing source targets. It
-cannot determine whether prose accurately describes a new engineering
-behavior; that remains part of code review.
-
-Install the isolated documentation toolchain and run both checks:
+Install the docs toolchain and run both documentation gates:
 
 ```bash
 python -m pip install -r docs/requirements.txt
@@ -110,28 +77,19 @@ python scripts/check_docs.py
 python -m mkdocs build --strict
 ```
 
-The detailed writing, navigation, and source-link rules are in the
-[documentation standards](docs/contributing/documentation.md).
+Full writing, navigation, and CI publishing rules live in
+[Documentation standards](docs/contributing/documentation.md).
 
 ## Pull requests
 
-Before requesting review:
-
-1. Rebase or merge the current target branch and resolve conflicts deliberately.
-2. Run the smallest relevant tests plus any required broader suite.
-3. Run the documentation checks when Markdown, CLI inventory, or `mkdocs.yml`
-   changes.
-4. Complete every applicable pull request template section, including the
-   documentation-impact declaration.
-5. Describe what was tested and what was not tested. Do not promote an unrun
-   check or an older artifact as evidence for the current source.
-
-Generated `site/` output, local databases, model bytes, and build artifacts do
-not belong in a pull request.
+1. Rebase onto the target branch and resolve conflicts cleanly.
+2. Run focused tests, the CPU suite, and all applicable hygiene checks.
+3. Run `scripts/check_docs.py` and `mkdocs build --strict` when Markdown, CLI
+   inventory, or `mkdocs.yml` changes.
+4. Complete the PR template, including the documentation-impact declaration and
+   what was (and was not) tested.
 
 ## License
 
-By contributing repository code or documentation, you agree that it is
-provided under the repository's [Apache-2.0 license](LICENSE). Miner submission
-terms are a separate policy surface and are not changed by ordinary repository
-contributions.
+Contributions are licensed under [Apache-2.0](LICENSE). Miner submissions are
+governed separately by the [draft submission terms](docs/legal/submission-terms.md).

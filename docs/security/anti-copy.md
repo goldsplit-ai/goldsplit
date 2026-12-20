@@ -1,134 +1,75 @@
 # Copy and priority controls
 
-Goldsplit separates three questions:
+Goldsplit protects original miner work through recipient-encrypted bundle transport,
+finalized chain arrival priority, and deterministic submitted-delta fingerprinting.
+Automatic copy rules compare only miner-supplied attributable bytes—never validator
+incumbents or base runtimes—while keeping fuzzy structural similarity strictly advisory.
 
-1. Which proposal arrived first under chain consensus?
-2. Are two submitted deltas authoritatively the same for automatic disposition?
-3. Do two proposals look similar enough to merit human review?
+## Confidentiality and arrival priority
 
-These questions must not be collapsed into a fuzzy plagiarism score.
+- **NaCl `SealedBox` bundle encryption (`chain/bundle_privacy.py`):** `chain-package` and
+  `chain-publish` seal archives to the validator's X25519 public key
+  (`x25519-sealedbox-v1`, header `goldsplit-sealed-v1\0` + 32-byte recipient key, fetched
+  from `GOLDSPLIT_BUNDLE_PUBLIC_KEY` or `GOLDSPLIT_BUNDLE_KEY_URL`) while committing the
+  plaintext `content_hash` on-chain via native timelock commit-reveal. Intake decrypts
+  with the validator's mode-`0600` private key (`GOLDSPLIT_BUNDLE_DECRYPTION_KEY`) before
+  archive validation.
+- **8-hour post-result disclosure delay (`dashboard/disclosure.py`):** Evaluation
+  outcomes remain visible immediately, while bundle download links, raw worker logs, and
+  source-bearing exception messages stay withheld until **8 hours (28,800 s)** after the
+  finalized result block with no active evaluation lease.
+- **Finalized chain priority:** The intake loop reserves the full finalized reveal
+  history in canonical `(block, event, subevent)` order before fetching bytes. Priority
+  comes strictly from chain order—never HTTP latency, scheduling order, or wall clock.
 
-The policy is intentionally asymmetric in time but narrow in content: finalized order
-decides which of two authoritative matches is earlier, while fingerprints compare only
-the miner-supplied attributable delta. The validator-supplied incumbent must not make all
-later proposals look like copies of whichever candidate was evaluated first.
+## Fingerprint scope and automatic decisions
 
-## Finalized priority
+`SubmittedDeltaFingerprint` covers miner-supplied attributable bytes only: product kind
+(`component`), target and target-spec identity, exact members, selected payload and delta
+digests, normalized delta identity, substantial per-file containment fingerprints, and
+advisory AST skeletons. Incumbent stacks, validator adapters, and base runtimes are
+excluded so two miners never match for sharing the same incumbent.
 
-The miner commits a content hash and HTTPS URL through the chain's native timelock
-commit-reveal. While the timelock mechanism holds, other participants cannot read the
-hosted proposal from the on-chain payload before reveal.
+Normalization strips Python comments, docstrings, and cosmetic formatting, normalizes
+declared CUDA text, follows bundle-local Python imports, includes all explicit variants,
+and hashes `weights` by tensor contents independent of file order.
 
-The validator reads finalized reveal history and records canonical block, event, and
-subevent positions before fetching anything. Copy priority therefore comes from chain
-order, not HTTP latency, evaluator scheduling, or the validator's wall clock.
+Assume hotkey A finalizes before hotkey B in the same reward namespace (or B matches a
+validator-published reference):
 
-The complete finalized history is reserved; the current loop does not keep only each
-hotkey's latest reveal.
-
-## Fingerprint scope
-
-`SubmittedDeltaFingerprint` covers miner-supplied attributable bytes only:
-
-- product kind (`component`);
-- registered target and target-spec identity for a component;
-- exact target members;
-- exact selected payload and delta digests;
-- normalized delta identity;
-- substantial per-file containment fingerprints; and
-- advisory structural fingerprints.
-
-The incumbent stack, validator adapters, base runtime, and canonical materialized engine
-bytes are excluded. Two miners must not match merely because the validator assembled both
-against the same incumbent.
-
-## Automatic copy decisions
-
-For an earlier and later delta in the same reward namespace, these comparisons are
-authoritative:
-
-| Match | Automatic result |
-|---|---|
-| Exact selected payload identity | Later delta is a copy |
-| Equal normalized whole-delta identity | Later delta is a copy |
-| Symmetric containment of substantial file fingerprints | Later delta is a copy |
-
-Normalization removes cosmetic Python formatting/comments/docstrings, normalizes
-declared CUDA text, follows bundle-local Python imports, and includes all explicit
-variants. A weights file is identified by its tensors, whatever their order in the
-file. Symmetric containment prevents an extra padding operation or fresh sibling
-variant from hiding a stolen target implementation.
-
-The intake store compares only earlier finalized proposals from another hotkey. Copy
-reconciliation is durable and idempotent. If an earlier fingerprint becomes available
-after a restart window, a later unresolved or even previously qualified copy can be
-corrected before economic settlement.
-
-### Worked comparisons
-
-Assume hotkey A finalizes before hotkey B in the same registered reward namespace:
-
-| A and B relationship | Policy result | Reason |
+| Relationship | Disposition | Why |
 |---|---|---|
-| Byte-identical selected target payload | B is an automatic copy | Exact selected identity |
-| Same implementation with comments, docstrings, and cosmetic formatting changed | B is an automatic copy when normalized whole-delta identity matches | Cosmetic changes do not create new attributable work |
-| A's substantial implementation copied into B with one unused padding file | B is an automatic copy when symmetric containment matches | Padding cannot hide containment |
-| Similar Python control-flow skeleton but different authoritative delta identities | Advisory review signal only | Structural similarity is intentionally non-dispositive |
-| Both candidates include the same validator-supplied incumbent in their materialized engines | No match from that fact | Incumbent bytes are outside submitted-delta scope |
-| Independently convergent deltas normalize identically | B receives the deterministic later-copy disposition | Automatic identity cannot infer intent; finalized priority resolves the tie |
+| Matches any repository bundle in `examples/` or `tests/fixtures/` (`reference_copy_policy.py`) | **Automatic copy (`validator_reference`)** | Published examples and fixtures are unoriginal regardless of arrival order; rejected at CPU intake before GPU spend |
+| Byte-identical selected target payload vs earlier hotkey A | **Automatic copy** | Exact selected payload identity matches |
+| Comments, docstrings, or formatting altered vs A | **Automatic copy** | Normalized whole-delta identity matches |
+| A's substantial file(s) copied with extra padding files or sibling variants | **Automatic copy** | Symmetric containment prevents padding from hiding copied work |
+| Independently convergent deltas normalize identically | **Automatic copy** | Automatic identity cannot infer intent; finalized priority resolves the tie |
+| Similar Python control-flow skeleton, different authoritative identities | **Advisory only** | Structural AST similarity (identifiers/constants blanked) is non-dispositive; CUDA identifier renames also evade it |
+| Both materialized engines include the same validator incumbent | **No match** | Incumbent bytes sit outside submitted-delta scope |
 
-Automatic disposition says nothing about whether A will pass qualification. It prevents B
-from acquiring later economic priority for the same attributable bytes; it does not turn A
-into a winner or into reviewed product source.
+Copy reconciliation compares across distinct hotkeys idempotently: if an earlier
+fingerprint lands after a restart window, a later unresolved or even qualified copy is
+demoted before settlement. Copy disposition never crowns the earlier proposal and does
+not establish authorship, licensing, or copyright ownership.
 
-## Advisory similarity
+## Investigation checklist
 
-Shared fragments and structural Python skeletons are **not** automatic demotion signals.
-They can arise from common utility code, simple contracts, or independent implementation.
-The comparison records them as advisory context for review.
-
-Structural normalization blanks Python identifiers and constants while retaining
-operations and attribute structure. The automatic signal has no equivalent semantic CUDA
-parser. Renaming CUDA identifiers and changing constants can evade that advisory layer.
-
-## What copy detection does not do
-
-- It does not prove legal authorship, license compliance, or copyright ownership.
-- It does not detect every semantic rewrite, obfuscation, generated source, or CUDA
-  near-copy.
-- It cannot distinguish independent convergence when two deltas normalize identically;
-  finalized priority is the deterministic policy in that case.
-- It does not award a crown. Non-copy candidates still need a complete audited
-  qualification and transactional settlement.
-- It does not create reward by splitting one implementation across identities; rewards
-  attach to active target contributions, not raw submission count.
-
-False-positive cost is why fuzzy structural similarity remains advisory. Expanding the
-automatic rule requires a reviewed policy and regression tests, not an operator's ad hoc
-similarity threshold.
-
-## Reviewer and operator checklist
-
-When investigating a suspected copy:
-
-1. Reopen finalized block/event/subevent authority for both proposals before comparing
-   arrival times or evaluator logs.
-2. Confirm both fingerprints use the same product/reward namespace, exact target and
-   target-spec context, and submitted-delta scope.
-3. Separate exact, normalized, and symmetric-containment matches from advisory structural
-   fragments in the report.
-4. Reopen the immutable published bundles and recompute fingerprints; do not compare a
-   mutable hosted URL after the fact.
-5. Exclude validator-supplied incumbent, adapter, and base-runtime bytes from the claimed
-   overlap.
-6. Persist the disposition through the intake state machine and verify it before
-   settlement. Do not hand-edit a crown or weight row.
-7. Route authorship, license, or semantic-plagiarism disputes to human/legal review; the
-   copy policy does not establish those facts.
+1. Verify finalized `(block, event, subevent)` order for both proposals before checking
+   evaluator logs or wall-clock timestamps.
+2. Confirm matching product/reward namespace, target, and target-spec context, and verify
+   incumbent and adapter bytes are excluded.
+3. Separate authoritative matches (exact, normalized, symmetric containment,
+   `validator_reference`) from advisory structural signals.
+4. Recompute fingerprints from immutable published bundles rather than mutable URLs.
+5. Persist dispositions through the intake state machine before settlement, and route
+   authorship or licensing disputes to human review.
 
 ## Source anchors
 
 - [Submitted-delta fingerprints](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/copy_fingerprint.py)
-- [Finalized copy reconciliation](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py)
-- [Validator loop integration](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py)
+- [Bundle encryption](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/bundle_privacy.py)
+- [Validator reference copy policy](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/reference_copy_policy.py)
+- [Delayed dashboard disclosure](https://github.com/goldsplit-ai/goldsplit/blob/main/dashboard/disclosure.py)
+- [Finalized intake reconciliation](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py)
+- [Validator loop](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py)
 - [Copy behavior tests](https://github.com/goldsplit-ai/goldsplit/blob/main/tests/test_validator_hostile_intake.py)

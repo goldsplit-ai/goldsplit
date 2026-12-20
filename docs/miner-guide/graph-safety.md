@@ -1,122 +1,97 @@
-# Graph evidence
+# CUDA graph safety
 
-CUDA-graph behavior is part of the serving contract, not a performance toggle
-the candidate may opt out of. A kernel that works eagerly but fails capture or
-replay cannot replace an incumbent graph path.
+CUDA graphs are part of the scored serving contract. There is no graph metadata key to declare in `manifest.toml` — every captured seam routes your candidate during capture and replay, and fails loudly if capture breaks or if your slot only ran eagerly.
 
-## Capture and replay in plain language
+Verify eager audit and captured execution together in the arena's container image before submitting (`verify` runs no model):
 
-Normal eager execution lets Python and the runtime decide what to launch on every call.
-A CUDA graph records one launch sequence against fixed storage addresses, then replays
-that sequence with new tensor contents. Serving uses this to remove repeated CPU launch
-overhead and stabilize scheduling.
+```bash
+python -m goldsplit.cli check my_bundle --model <MODEL> \
+  --engine-config examples/arena_inputs/qwen435b/engine-config.json \
+  --requests examples/arena_inputs/qwen435b/development-requests.json \
+  --audit-row-floor-ppm 150000 --output /tmp/check-out
+```
 
-For a candidate, the important phases are:
+## Which slots require graph capture
 
-1. **Warmup:** imports, legal lazy initialization, and approved compilation complete
-   before evidence-bearing capture.
-2. **Eager execution:** the callable produces the correct result outside a graph. A
-   failure here is ordinary ABI/math failure, not a graph problem.
-3. **Capture:** operations issued by the callable must be legal on the capture stream.
-   Host synchronization or data-dependent Python decisions break this phase.
-4. **Replay:** serving replays the captured device work with new tensor contents,
-   without rerunning candidate Python. A kernel which captured a stale pointer or
-   first-call value returns a stale answer here.
+Graph capture is a validator-owned property of each seam, never a bundle flag. Model nodes capture on every rank, while scheduler, cache, and weight slots always run outside CUDA graphs:
 
-Graph safety is not synonymous with “uses CUDA.” It means the implementation continues
-to compute the slot contract when Python launch logic is frozen and only device work is
-replayed.
+| Slot | Captured required? | Seam behavior |
+|---|---|---|
+| `model`, `model.*` | **Yes** (except PD prefill `eager_members`) | Served inside model CUDA graphs on every rank (vLLM wraps node dispatchers with `@torch.compiler.disable`). |
+| `logits_processor` | **SGLang: Yes · vLLM: No** | On vLLM, runs in `GPUModelRunner.sample` after graph replay. |
+| `tree_cache` | **No** | Scheduler prefix cache runs outside CUDA graphs. |
+| `queue_order`, `sglang.<path>` | **No** | Scheduler hooks run outside graphs (auto-covered on bind). |
+| `batch_policy` | **No** | vLLM scheduler hook runs outside graphs (requires a real `completed` receipt). |
+| `weights` | **No** | Load-time tensor replacement; no per-step invocation. |
 
-## There is nothing to declare
+## Graph-safe patterns (Do / Don't)
 
-A bundle does not state whether it is graph-safe, and there is no metadata key
-for it. Whether a slot serves from inside the captured region is a property of
-that slot's live seam, owned by the validator. Every slot whose seam is captured
-routes the candidate under capture exactly as it routes it eagerly, and a kernel
-that cannot be captured fails there loudly instead of being quietly skipped while
-the captured graph keeps serving stock.
+CUDA graphs freeze launch structure and buffer addresses while replaying fresh tensor contents every step.
 
-## How qualification proves it
+=== "Host sync & branching"
 
-Qualification has no separate graph test. The proof is taken from the timed run
-and the two checks that already surround it:
+    ```python
+    # DON'T: .item() / .cpu() syncs the capture stream and freezes a data-dependent branch.
+    def forward(state, x):
+        return fast_path(x) if x.sum().item() > 0 else slow_path(x)
 
-- **Captured completion.** The dispatcher, not the candidate, records whether
-  each invocation happened inside a CUDA-graph capture. On a graphs-on run every
-  claimed node address on every rank must have completed inside one. A candidate that
-  only ever ran eagerly, for example because its declared domain excludes the
-  captured shapes, would have been timed as stock; it fails with
-  `never invoked inside a CUDA-graph capture`.
-- **Audit.** The eager, untimed audit role checks each slot's output against the
-  stock computation on live calls.
-- **Quality.** The pristine reference scores the text the timed run produced. A
-  kernel that is captured but replays its capture-time answer passes the first
-  check and fails this one.
+    # DO: branch only on static shapes/dtypes, or predicate on-device with torch.where.
+    def forward(state, x):
+        return decode_kernel(x, state["w"]) if x.shape[0] <= 16 else prefill_kernel(x, state["w"])
+    ```
 
-In short: every selected implementation path must be evidenced. A fallback that
-silently routes every call to stock cannot create a crown. The execution check is in
-[engine_worker.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/engine_worker.py).
+=== "Workspace allocation"
 
-## Local graph diagnostics
+    ```python
+    # DON'T: allocating scratch or compiling during capture breaks capture/replay.
+    def forward(module, x):
+        return run_kernel(x, module.weight, torch.empty((4096, x.shape[-1]), device=x.device, dtype=x.dtype))
 
-`goldsplit check` runs the eager audit engine first and, only when its receipts pass,
-starts a fresh graphs-on engine with the arena's published configuration. The
-graph stage records whether each claimed node address executed inside captured
-graphs on every required rank. Run it on homogeneous GPUs matching the arena
-architecture and topology; a collective inside a node needs the real rank group.
+    # DO: preallocate persistent scratch and pack weights once in prepare(module).
+    def prepare(module):
+        w = module.weight
+        return {"w": w, "scratch": torch.empty((4096, w.shape[0]), device=w.device, dtype=w.dtype)}
 
-`verify` runs no model and cannot produce capture evidence. A local captured-execution
-pass is a developer diagnostic: production takes its proof from the served shapes of
-its own timed run.
+    def forward(state, x):
+        return run_kernel(x, state["w"], state["scratch"])
+    ```
 
-## Common capture failures
+=== "Shape routing"
 
-Graph-safe serving code must avoid:
+    ```python
+    # DON'T: set "max_num_tokens": 16 in metadata/op.json (referenced via metadata = "metadata/op.json" in manifest.toml) — rejected at registration.
+    # DO: route all graph shapes to one entry and branch on x.shape[0] inside Python.
+    def forward(state, x):
+        return small_batch_kernel(x, state["w"]) if x.shape[0] <= 16 else large_batch_kernel(x, state["w"])
+    ```
 
-- `.item()`, device-to-host reads, or synchronizing `.cpu()` calls;
-- Python branches whose path depends on live tensor values;
-- dynamic allocation or compilation during capture/replay;
-- retaining a pointer to one output and writing it on later calls;
-- reading stale tensor values captured from a previous invocation;
-- changing collective order across ranks;
-- creating or destroying process groups in the entry callable;
-- using a different stream or event protocol without capture-safe ownership.
+=== "Triton constexpr"
 
-Prepare layouts, compile approved artifacts, and allocate persistent workspace
-before serving capture. During replay, consume the current dynamic inputs and
-return results computed from them.
+    ```python
+    # DON'T: calling host-only triton.next_power_of_2 inside @triton.jit fails compilation.
+    @triton.jit
+    def bad_kernel(x_ptr, n):
+        block = triton.next_power_of_2(n)  # Flagged statically by goldsplit scan
 
-One subtle failure pattern is a kernel that appears stable because the shape stays fixed
-while values change. CUDA graphs intentionally support that regime: storage addresses
-remain fixed, but sequence lengths, routing IDs, scores, and tensor data can differ on
-each replay. Treat any such value as live device input. Reading it into Python during
-capture freezes one branch and is semantically wrong even if the first replay happens to
-match.
+    # DO: compute power-of-2 sizes on the host and pass them as tl.constexpr.
+    @triton.jit
+    def good_kernel(x_ptr, n, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
 
-## Variable shapes and variants
+    def forward(state, x):
+        good_kernel[(x.shape[0],)](x, x.shape[-1], BLOCK=triton.next_power_of_2(x.shape[-1]))
+    ```
 
-CUDA graphs fix storage addresses, not semantic values. Serving replays fresh
-input values through the captured path. A kernel that bakes in first-replay data
-can appear correct at capture and return stale answers on replay.
+Additional capture invariants:
 
-If algorithms genuinely differ by shape, branch inside the entry on tensor
-shapes, which are fixed for each captured graph. Variants can differ only by
-dtype, last dimension, architecture or graph mode. Do not branch on a host read of
-a runtime tensor. Every claimed node address must complete inside a capture on
-every rank, whichever variant served it.
+- **Treat dynamic inputs as live device data:** Sequence lengths, routing IDs, and tensor values change on every replay even at fixed buffer addresses.
+- **Never cache first-call outputs:** Do not memoize outputs from capture time or assume capture-time tensor values persist across replays.
+- **Keep collective order identical across ranks:** Every TP/DP/EP rank must execute the same collective sequence in the same order.
+- **Stay on the engine's stream and process groups:** Avoid untracked CUDA streams or process-group creation/destruction inside `entry`.
 
-The prefix cache (`tree_cache`) is the one slot SGLang serves outside CUDA
-graphs: it runs in every timed step without a capture, so captured execution is
-not required for it. That is a validator-owned property of the seam, not an
-exemption a bundle can claim.
+## How qualification verifies capture
 
-## Do not benchmark a different regime
+Qualification verifies graph execution directly during the timed graphs-on run ([engine_worker.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/engine_worker.py)):
 
-Disabling CUDA graphs in a contributor-controlled launch can help debug startup or math,
-but it changes the incumbent execution regime and therefore cannot establish a production
-speedup. A graph-on candidate must be compared with the graph-on incumbent under the same
-evaluation stack.
-
-When graph verification fails, use the stage-specific guidance in
-[Diagnostics](diagnostics.md). Narrowing metadata until the candidate never
-executes is not a workaround: a candidate that does not run cannot be crowned.
+- **Captured receipts:** The dispatcher tags every `completed` receipt with `captured=true|false`. Every required slot on every rank must record `captured=true`; running only eagerly ends as `completed(captured=false)` (`never invoked inside a CUDA-graph capture` -> `FAIL`).
+- **Exceptions & stale replay:** Raising during capture stops the run with your candidate's original exception; capturing cleanly but replaying stale capture-time data fails Pristine T quality. Never disable graphs locally to benchmark production speed. See [Troubleshooting and failures](diagnostics.md).

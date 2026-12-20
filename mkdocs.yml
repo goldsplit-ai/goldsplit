@@ -44,9 +44,12 @@ theme:
     - navigation.footer
     - navigation.indexes
     - navigation.instant
+    - navigation.instant.progress
     - navigation.sections
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.top
+    - navigation.tracking
     - search.highlight
     - search.share
     - search.suggest
@@ -100,64 +103,64 @@ extra:
 copyright: Goldsplit contributors
 
 nav:
-  - Home: index.md
-  - Start here:
-      - What Goldsplit is: get-started/concepts.md
+  - Get Started:
+      - index.md
+      - Core concepts: get-started/concepts.md
       - Local quickstart: get-started/quickstart.md
+  - Miners:
+      - Start:
+          - Overview: miner-guide/overview.md
+          - How rewards work: miner-guide/incentives.md
+          - Your first kernel: miner-guide/your-first-kernel.md
+          - Qwen4 & example kits: miner-guide/examples.md
+      - Optimize:
+          - Slots, targets & ABIs: miner-guide/slots.md
+          - CUDA graph safety: miner-guide/graph-safety.md
+          - Finding a win: miner-guide/finding-a-win.md
+      - Submit & Debug:
+          - Submit on-chain: miner-guide/submitting.md
+          - Troubleshooting & failures: miner-guide/diagnostics.md
+  - Validators:
+      - Setup & Operations:
+          - Overview: validator-guide/overview.md
+          - Deployment readiness: validator-guide/first-hour.md
+          - Arena service: validator-guide/arena-service.md
+          - Commission a new arena: validator-guide/new-arena.md
+          - Model provisioning: engine/model-provision.md
+          - Testnet: validator-guide/testnet.md
+      - Qualification & Scoring:
+          - Qualification protocol: validator-guide/qualification.md
+          - Speed & service scoring: validator-guide/scoring.md
+          - Audit & pristine quality: validator-guide/fidelity.md
+      - Chain & Weights:
+          - Finalized intake loop: validator-guide/chain-loop.md
+          - Settlement & weights: validator-guide/settlement-and-weights.md
   - Architecture:
       - Product model: architecture/product-model.md
       - Evaluation pipeline: architecture/pipeline.md
-      - Target and slot contract: architecture/slot-contract.md
-      - Stacks and manifests: architecture/stacks.md
+      - Slot contract: architecture/slot-contract.md
       - Runtime injection seam: architecture/seam.md
-  - Miner guide:
-      - Overview: miner-guide/overview.md
-      - How miners earn rewards: miner-guide/incentives.md
-      - Your first kernel: miner-guide/your-first-kernel.md
-      - Choose a target: miner-guide/slots.md
-      - Bundle format: miner-guide/bundle-format.md
-      - Kernel ABI and variants: miner-guide/kernel-abi.md
-      - Graph correctness: miner-guide/graph-safety.md
-      - Finding an improvement: miner-guide/finding-a-win.md
-      - Example bundles: miner-guide/examples.md
-      - Submit on-chain: miner-guide/submitting.md
-      - Why submissions fail: miner-guide/why-submissions-fail.md
-      - Troubleshooting: miner-guide/diagnostics.md
-  - Validator guide:
-      - Overview: validator-guide/overview.md
-      - Deployment readiness: validator-guide/first-hour.md
-      - Arena service: validator-guide/arena-service.md
-      - Commissioning a new arena: validator-guide/new-arena.md
-      - Finalized intake: validator-guide/chain-loop.md
-      - Qualification: validator-guide/qualification.md
-      - Scoring: validator-guide/scoring.md
-      - Fidelity and pristine T: validator-guide/fidelity.md
-      - Settlement and weights: validator-guide/settlement-and-weights.md
-      - Verification and diagnostics: validator-guide/running-evals.md
-      - Testnet: validator-guide/testnet.md
-  - Goldsplit Engine:
-      - Model provisioning: engine/model-provision.md
   - Security:
       - Threat model: security/threat-model.md
       - OCI isolation: security/isolation.md
       - Evidence authority: security/evidence.md
-      - Anti-copy and attribution: security/anti-copy.md
+      - Anti-copy & attribution: security/anti-copy.md
   - Reference:
       - CLI: reference/cli.md
       - Target catalog: reference/target-catalog.md
-      - Bundle manifest: reference/manifest-schema.md
+      - Bundle & manifest schema: reference/manifest-schema.md
       - Stack manifests: reference/stack-manifests.md
       - Emissions policy: reference/emissions-policy.md
       - Codebase map: reference/codebase-map.md
       - Glossary: reference/glossary.md
-  - Results and development:
-      - DeepSeek-V4.1-Flash prefill/decode arena: results/deepseek-v41-flash-pd.md
-      - Inkling 2 Mini on H200: results/inkling-2-mini-h200.md
-      - GPU setup: dev/gpu-setup.md
-      - Development environment: dev/environment.md
-      - SGLang compatibility: dev/sglang-tracking.md
-  - Contributing:
-      - Documentation standards: contributing/documentation.md
-  - Legal:
-      - Submission terms: legal/submission-terms.md
-  - Source code: https://github.com/goldsplit-ai/goldsplit
+  - Dev & Results:
+      - Empirical Results:
+          - DeepSeek-V4.1-Flash PD arena: results/deepseek-v41-flash-pd.md
+          - Inkling 2 Mini on H200: results/inkling-2-mini-h200.md
+      - Development:
+          - GPU setup: dev/gpu-setup.md
+          - Local environment: dev/environment.md
+          - Runtime compatibility: dev/sglang-tracking.md
+      - Project & Legal:
+          - Documentation standards: contributing/documentation.md
+          - Submission terms: legal/submission-terms.md

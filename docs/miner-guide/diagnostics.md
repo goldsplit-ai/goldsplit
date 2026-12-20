@@ -1,298 +1,165 @@
-# Diagnostics by lifecycle stage
+# Troubleshooting and failure reference
 
-Diagnose a proposal from its last authoritative state. A local PASS cannot
-override a later intake, qualification, or settlement result because
-each stage has different identity and evidence.
+Diagnose any local check error or on-chain rejection from its exact tool output, durable lifecycle status, and typed reason code.
 
-## Decision vocabulary
+## Diagnostic tools
 
-Goldsplit uses three qualification grades:
+Use `explain` on any published qualification product, worker stderr log, or retained evidence directory, and `chain-miner-report` to list every retained submission for a hotkey:
 
-| Decision | Meaning | Miner response |
-|---|---|---|
-| `PASS` | the bound evidence passed this stage | a complete audited qualification PASS becomes `qualified`; settlement is separate |
-| `FAIL` | the candidate or its declared applicability violated a requirement | change the proposal and submit a new content identity |
-| `NO_DECISION` | authority, infrastructure, conditioning, drift, or evidence was insufficient for a safe verdict | preserve the proposal identity and wait/retry under operator policy |
+```bash
+# Plain-English verdict, failure cause, and per-rank kernel execution:
+python -m goldsplit.cli explain qualification-product.json --log worker.stderr
+python -m goldsplit.cli explain --evidence-dir retained-run/
 
-`NO_DECISION` is not a weak pass, and `FAIL` is not converted to a zero-scored
-candidate.
+# Every retained submission for one hotkey (operator-run or on a retained intake DB):
+python -m goldsplit.cli chain-miner-report \
+  --intake-db chain_intake/intake.sqlite3 \
+  --miner-hotkey <SS58_HOTKEY> \
+  --evidence-root /path/to/evidence-store  # optional, repeatable; add --json or --remote-spool-root
+```
 
-## Durable intake states
+### Local CLI exit codes and output layers
 
-The production SQLite state machine currently exposes these statuses:
+Use the point where local output stops to pinpoint the failing layer before running a full GPU check:
 
-| Status | What it means |
+| Command / output | Exit | What happened | Next step |
+|---|---:|---|---|
+| `scan`: TOML or path error before summary | `2` | Manifest syntax, invalid `abi_version` / `mode`, missing file, or traversal/symlink. | Fix bundle-relative paths and manifest fields ([Bundle and manifest schema](../reference/manifest-schema.md)). |
+| `scan`: `[VIOLATIONS]` | `2` | Static policy failed (banned import, undeclared binary/artifact, invalid `.safetensors`). | Fix every reported file/line and remove non-source artifacts. |
+| `scan`: `[BROKEN KERNEL]` | `2` | Static Triton `@triton.jit` compilability defect (e.g. `triton.next_power_of_2` inside kernel). | Move host computations outside `@triton.jit` as `tl.constexpr`. |
+| `verify`: registration or signature error | `2` | Variant domains overlap/conflict, entry failed to import, or callable signature mismatches the slot ABI. | Fix overlapping domains or entry signature ([Slots, targets, and ABIs](slots.md)). |
+| `verify`: `[INTERFACE OK]` | `0` | Entrypoints imported and passed signature smoke test (no GPU math or graph run). | Run GPU `goldsplit check` in the published arena image. |
+| `check`: audit + graph pass | `0` | Every claimed address and rank passed eager audit and captured graph execution. | Profile full-engine throughput against baseline. |
+| `check`: candidate fail or `Early stop: gross numerical audit violation` | `2` | Numerical mismatch (`< bar - 0.03` early-stops before graph phase), capture failure, or exception. | Inspect retained receipts and logs under `--output`. |
+| `check`: incomplete / `NO_DECISION` | `3` | Too few audit windows or missing coverage — not a candidate math failure. | Run with the arena's full `development-requests.json`. |
+
+`check` prints one row per claimed slot and rank after each phase (`audit`, then `graph`):
+
+```text
+NODE ADDRESS | RANK | AUDIT WINDOWS | VIOLATIONS | WORST PASS | CAPTURED
+model.layers.* | 0 | 24 | 0 | 1.0 | True
+```
+
+Inspect `AUDIT WINDOWS` (must meet `--minimum-audit-windows`, default `4`), `VIOLATIONS` (must be `0`), `WORST PASS` (lowest passing-row fraction across 256-row windows, bar `0.75`), and `CAPTURED` (`True` on the `graph` phase for every captured slot).
+
+## Verdicts and lifecycle states
+
+```mermaid
+flowchart LR
+    I["Intake<br/>fetch & decrypt"] --> Q["Published<br/>queue"]
+    Q --> S["Speed<br/>Policy 24/25"]
+    S --> A["Audit A<br/>eager + KV"]
+    A --> T["Pristine T<br/>8 metrics"]
+    T --> P["qualified<br/>(hotkey spent)"]
+    S -. "below bar / slower" .-> F["failed<br/>(hotkey spent)"]
+    A -. "audit_not_covered" .-> N["no_decision<br/>(hotkey preserved)"]
+    T -. "stock_drift" .-> N
+```
+
+| Verdict | Meaning | Hotkey spent? | Miner action |
+|---|---|---:|---|
+| `PASS` | Speed, service, audit, graph, and Pristine T gates all passed | Yes | Enters `qualified`; settlement and reward credit run separately. |
+| `FAIL` | Candidate code, packaging, speed, audit, or quality violated a requirement | Yes | Fix source, package a new `content_hash`, and submit from a fresh hotkey. |
+| `NO_DECISION` | Validator infrastructure, coverage, or stock-drift uncertainty | **No** | Preserve the proposal identity; wait for operator retry or resubmit. |
+
+### Submission lifecycle states
+
+All 11 durable states in [intake.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py) (`chain-status` shows public reveals only, not this private state machine):
+
+| Status | Meaning |
 |---|---|
-| `reserved` | finalized reveal admitted and waiting for a fetch lease |
-| `fetching` | HTTPS fetch/extract/hash/publication work is active |
-| `transport_retry` | transient transport failure is eligible for another fetch attempt |
-| `published` | immutable worker publication and selected-delta identity exist; waiting in the qualification queue |
-| `qualifying` | one authority-bound version-3 attempt—candidate boots against the retained stock reference, then registered eager audit A and pristine T—is active |
-| `qualified` | one complete audited PASS is retained; settlement is separate |
-| `no_decision` | retryable qualification evidence/failure product was retained |
-| `held` | automatic progress stopped under retry, capacity, or safety policy; operator action is required |
-| `failed` | terminal invalid/rejected/failed candidate |
-| `expired` | terminal finalized-block SLA expiry; wall-clock age is not the authority |
+| `deferred` | Queue reached `max_pending = 256`; waits in FIFO order and activates automatically as capacity opens. |
+| `reserved` | Finalized reveal admitted and waiting for a fetch lease. |
+| `fetching` | Validator is downloading, decrypting `.sealed`, extracting, and verifying `content_hash`. |
+| `transport_retry` | Transient DNS, timeout, or 5xx fetch error; eligible for automatic retry under the same hash. |
+| `published` | Immutable worker tree and fingerprint exist; waiting in the arena qualification queue. |
+| `qualifying` | Policy 24/25 speed boots against retained stock reference, then eager Audit Role A and Pristine T. |
+| `qualified` | Complete audited `PASS` retained; eligible for settlement and v1.7 credit. |
+| `no_decision` | Retryable infrastructure, coverage, or stock-drift uncertainty; hotkey preserved. |
+| `held` | Automatic progress paused by retry, capacity, or safety policy; requires operator release. |
+| `failed` | Terminal candidate rejection or qualification `FAIL`. |
+| `expired` | Terminal finalized-block SLA expiry (`500,000` blocks) or closed-target park before claim; hotkey preserved. |
 
-These transitions are implemented in
-[intake.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py).
-The command `chain-status` shows revealed chain commitments, not this private
-state machine. Obtain lifecycle receipts through the operator's published
-surface.
+## Failure mode and fix playbook
 
-## 1. Manifest and target resolution
+### Intake, packaging, and target rejections
 
-Start with:
-
-```bash
-python -m goldsplit.cli scan my_bundle
-```
-
-`scan` parses paths and the component manifest and checks the source tree. It
-does not reproduce production target resolution or trusted rebuild-feature
-observation. For a target error, use the intake receipt and compare the parsed
-manifest with the active catalog; `verify` additionally preflights variant
-domains but is still not the intake resolver.
-
-Common failures and fixes:
-
-| Symptom | Likely cause | Fix |
+| Code / symptom | Verdict & hotkey | Cause & fix |
 |---|---|---|
-| unsupported ABI | `abi_version` is not a supported identifier | author new bundles with the published `goldsplit-op-abi-v0` component ABI |
-| unsafe/missing path | absolute path, traversal, symlink, or undeclared file | make every declaration bundle-relative and source-only |
-| competition mode mismatch | the mode is not `slot` | use `mode = "slot"` with `forward_pass` or `prefix_cache` |
-| `node addresses must sit under ...` | a node-address row names a module outside the roots, or is malformed | name modules under `model` or `logits_processor`, or the prefix cache `tree_cache`; `*` stands for one whole segment |
-| `tree_cache entry ... must be a function accepting the runtime cache` or `... must be callable with only the runtime cache` | the entry is not a synchronous function in the declared source, or needs other arguments | define `entry(cache)` and return `type(cache)` or a subclass of it; do not supply a constructor or `prepare` |
-| `tree_cache: the cache served a page that does not hold the KV the engine computed for its prefix` | a served prefix's slots held other bytes: a stale or reused slot, a page kept across a flush, a host copy not brought back, or a page from another namespace | serve only slots whose bytes the engine computed for that exact prefix, and drop every page at a flush |
-| `tree_cache: it replaced match_prefix on the instance ...` or `... on its class, which skips the check` | the cache assigned or deleted a protected handoff method after binding | override methods in the subclass returned by the factory |
-| `tree_cache: state validation is unavailable for this hybrid pool` | the engine's sliding-window pool has a layout the validator does not recognize, or the engine holds recurrent state, which is not validated | this is missing validator coverage, not a failed miner contribution |
-| `tree_cache: this hybrid runtime disables prefix caching` | the arena's engine configuration turns radix caching off | the prefix cache is not a target on that arena; use an arena that serves with prefix caching |
-| `... overlap; claim the wider node alone` | two rows of one bundle name a node and a node inside it | keep the wider address and drop the narrower one |
-| feature not allowed | `setup` or an unknown extra is outside policy; `override points are retired` names a row that sets `base_kernel` or `override_point` | remove it; both targets admit declared CUDA sources and the registered rebuild |
-| incomplete feature evidence | intake could not independently observe the rebuild feature set | use only registered rebuild declarations and complete source inventory |
-| duplicate slot requires variants | repeated rows omit explicit unique `variant` | name every variant |
-| overlapping domains | two variants can route the same live call | make capability domains provably disjoint |
+| `fetch` (URL / TLS / timeout) | `FAIL` (spent) | Non-canonical HTTPS, private/loopback IP, credentials/fragment in URL, > 5 redirects, or > 60 s DNS/TLS/transfer deadline. Use `chain-publish` or verify anonymous HTTPS reachability ([Submit on-chain](submitting.md)). |
+| `fetch` (decryption / hash / bounds) | `FAIL` (spent) | `.sealed` encrypted with wrong key, bundle edited after packaging, or limits exceeded (64 MiB archive, 256 MiB extracted, 4,096 files, 16 MiB file, 8 MiB inspectable, 32 MiB total). Freeze the tree and re-run `chain-publish`. |
+| `manifest` / `candidate_kernel_does_not_compile` | `FAIL` (spent) | Unsupported `abi_version`, `mode != "slot"`, overlapping parent/child addresses, duplicate slots without unique `variant`, `num_tokens`/`max_num_tokens` on `forward_pass` roots, or untraceable `@triton.jit`. Run `scan` and `verify`. |
+| `target_unavailable:<target>` | Parked (**not** spent) | **Scheduler-only intake gate:** an `engine` or `engine_weights` bundle claimed only unaudited scheduler slots (`queue_order`, `batch_policy`, `sglang.*`) on a stock baseline with no crowned model/cache (for example `target_unavailable:engine` or `target_unavailable:engine_weights`). Pair scheduler slots with a model node or `tree_cache` ([Slots, targets, and ABIs](slots.md)). |
+| `copy_of:<id>` (`miner_copy`) | `FAIL` (spent) | Containment-based copy check matched an earlier miner submission over the import closure. Renaming or reformatting does not bypass fingerprinting ([Anti-copy](../security/anti-copy.md)). |
+| `copy_of:validator_reference:<name>` (`validator_reference`) / `duplicate_of` | `FAIL` (spent) | Matched a published validator example bundle or a byte-identical prior loser. Submit original optimization code, not repackaged controls. |
+| `hotkey_already_evaluated` | Rejected (already spent) | Hotkey already reached a finalized `PASS` or candidate `FAIL` (`max_evaluated_per_hotkey = 1`). Register a new hotkey. (`NO_DECISION`, `target_unavailable:*`, and `finalized_block_sla_expired` preserve the hotkey.) |
 
-A missing `[competition]` resolves by node roots, but declare the target
-explicitly for new submissions.
+### Speed and service gates
 
-### Do not collapse every local error into “scan failed”
+Qualification runs up to 2 fresh candidate boots on the same physical lane as the retained 2-boot stock reference and grades the **slower** candidate boot:
 
-The point at which output stops identifies the layer:
+| Reason code | Cause & fix |
+|---|---|
+| `below_payment_bar` | Slower-boot speedup fell below `1.015x` over the best paid `PASS` (or stock), or boot 1 tripped the futility margin. Audit A and Pristine T are skipped; submit a larger gain. |
+| `speed_threshold_not_met` | Statistical lower bound `exp(estimate - z * se)` stayed inside the noise band (`<= 1.0`). Increase real serving gain or reduce boot-to-boot variance. |
+| `candidate_slower` | Timed windows measured candidate slower than baseline beyond the noise band. Profile on the exact arena hardware and workload. |
+| `service_floor_not_met` / `service_tail_floor_not_met` | Pooled per-user decode throughput dropped below the sealed p50 floor (`service_floor_not_met`) or p10 tail floor (`service_tail_floor_not_met`). |
+| `service_ttft_not_met` / `service_itl_not_met` | Exceeded sealed TTFT p95 or streaming ITL p99 ceiling at a sealed load. |
+| `service_contract_not_met` / `load_regression` | Pooled service attainment regressed (`service_contract_not_met`) or a single load's upper bound regressed beyond its margin (`load_regression`). |
+| `service_revenue_zero` | Effective API-priced revenue under the sealed service promise was zero. Check that replies finish within contract. |
+| `service_drain_regression` / `service_long_turns` | **Qwen4 streamed-output gates:** full-replay through-drain throughput dropped below `97%` of stock (`service_drain_regression`), or replies over `2,000` tokens missed the promise (`service_long_turns`). Balance `batch_policy` concurrency against long-turn completion. |
+| `lost_potential` *(not a failure)* | Evaluation passed (`PASS`), but speedup did not clear the `1.5%` reward margin over the best earlier paid `PASS` in the reward group ([How rewards work](incentives.md)). |
 
-| Last output | What has actually happened | Next check |
+### Audit Role A, prefix cache, and CUDA graphs
+
+| Code / symptom | Verdict & hotkey | Cause & fix |
 |---|---|---|
-| TOML/path exception before the bundle summary | manifest parsing or declared-path validation stopped | syntax, required fields, identifier spelling, file existence, relative path containment |
-| bundle summary plus `[VIOLATIONS]` | the manifest loaded, but one declared or recursive-tree source policy failed | every printed file/line and any undeclared executable material |
-| clean `scan`, then a variant registration error in `verify` | static source is clean, but the rows cannot register unambiguously | JSON types, manifest/metadata intersection, duplicate or overlapping variants, token-count constraints |
-| `[INTERFACE OK]` | the entry imports and its signature accepts the module, prepared state or runtime cache | run `check` in the published image for the audit and captured execution |
+| `slot_audit_failed` | `FAIL` (spent) | **Zero-tolerance:** any single 256-row window with `< 75%` passing rows fails. Row tolerance is `clamp(max(row_floor, 3 * twin_p90), row_floor, 0.40)`. vLLM has no `forward_native` twin (runs stock twice) and relies on the arena's `row_floor_ppm` (e.g. `150000` = 15% on Qwen4). Match stock formula, scaling, mask, dtype, and KV/state writes at live shapes. |
+| `audit_not_covered` | `NO_DECISION` (**not** spent) | Too few audited calls/windows ran to grade the slot. Validator re-evaluates; locally, use the arena's full development requests. |
+| `completed(captured=false)` / `never invoked inside a CUDA-graph capture` | `FAIL` (spent) | Claimed node ran only eagerly on at least one rank. Remove shape filters that exclude captured batches and fix capture blockers ([CUDA graph safety](graph-safety.md)). |
+| `candidate_never_executed` | `FAIL` (spent) | Every rank loaded the slot, but no call routed to your candidate (or `tree_cache` returned `None` on every engine). Ensure node domains only constrain `dtype`, `last_dim`, `architecture` (`sm90`/`sm103`), or `graph_mode`, and `tree_cache` declares no filters. |
+| `tree_cache` KV content or handoff error | `FAIL` (spent) | Served stale/reused KV bytes, retained pages across flush, moved a request's own slots, used non-whole-page lengths, or replaced a protected handoff on the instance/class. Override methods in the subclass returned by `entry(cache)`. (`state validation is unavailable for this hybrid pool` is validator-side `NO_DECISION`; `this hybrid runtime disables prefix caching` means `tree_cache` is unavailable on that arena.) |
+| `VLLM_ENGINE_READY_TIMEOUT_S` / `candidate_exception` | `FAIL` (spent) | Candidate raised at load/run time or exceeded vLLM's startup timeout (commonly from slow cold JIT/compilation). Inspect worker stderr via `goldsplit explain --log`. |
 
-`check` reports `Early stop: gross numerical audit violation` as soon as a valid
-rolling receipt proves a large numerical mismatch. It stops the owned engine
-and ranks, retains the receipts and logs, and skips graph execution. Near misses,
-comparison/reference errors and incomplete receipts do not trigger this early
-stop; they retain their normal terminal handling.
+??? note "Capability routing checklist (`CallDescriptor`)"
+    If a claimed node loads but never executes (`candidate_never_executed` or zero audit windows in `check`), inspect its declared routing filters:
 
-Run `scan` separately even though `verify` repeats recursive policy checks. The separate
-command gives the cheapest no-import result; `verify` then registers the variants and
-imports the entries. Neither command performs production target feature resolution or
-runs candidate math, so a local clean result cannot overrule a later catalog rejection.
+    - Live node routing populates **only** `dtype`, `last_dim`, `architecture`, and `graph_mode`.
+    - Constraining any other key (such as `model`, `phase`, `head_dim`, or `tp_size`) fails closed and leaves stock serving every call; remove it.
+    - Use canonical GPU architecture names (`sm90`, `sm103`), not marketing names.
+    - Check that manifest `dtypes` and `metadata` JSON intersections are non-empty.
+    - `tree_cache` binds once with an empty descriptor and must declare no `dtypes`, `architectures`, or `metadata`.
 
-## 2. Capability routing
+??? note "Exact `tree_cache` error strings"
+    - `tree_cache entry ... must be callable with only the runtime cache`: define a synchronous `entry(cache)` returning `type(cache)`, a concrete subclass, or `None`; omit `prepare`.
+    - `tree_cache: the cache served a page that does not hold the KV the engine computed for its prefix`: stale/reused slot, page retained across flush, missing host-tier restore, or cross-namespace page (`FAIL`).
+    - `tree_cache: it replaced match_prefix on the instance ...` / `... on its class, which skips the check`: never monkey-patch or delete guarded handoffs after binding; override them in the returned subclass (`FAIL`).
+    - `tree_cache: state validation is unavailable for this hybrid pool`: validator lacks coverage for that hybrid/recurrent layout (`NO_DECISION`, hotkey preserved).
+    - `tree_cache: this hybrid runtime disables prefix caching`: arena engine config disables radix caching; `tree_cache` is not an open target on that arena.
 
-The node binder describes each live call by four fields only: dtype, last
-dimension, GPU architecture and graph mode. A row that constrains any other field,
-such as `model`, `phase`, `head_dim` or `tp_size`, never matches, so stock serves
-every call. Neither `scan` nor `verify` evaluates routing. In `check`, a claimed
-address with no audit windows or no captured execution is the symptom.
+### Pristine T quality
 
-If a claimed address never runs, check:
+After the timed engine tears down, Pristine T scores paired rollouts against the pristine reference across up to 8 calibrated metrics:
 
-- canonical architecture spelling (`sm103`, not an informal GPU name);
-- dtype intersection between manifest and metadata;
-- `last_dim` and `graph_mode` values, if declared;
-- any other declared field, which must be removed.
+| Metric family | Exact metrics | What it catches |
+|---|---|---|
+| Paired entropy & residual | `entropy_delta`, `entropy_residual` | Distribution shift or logit sharpening (two-sided `±0.009` on Qwen4 `entropy_delta`). |
+| Negative log-likelihood | `mean_nll`, `worst_nll` | Average and worst-prompt log-likelihood degradation. |
+| Tail behavior | `tail_excess_nll`, `tail_rate` | Rare catastrophic token-level errors masked by the mean. |
+| Seeded token match | `pick_mismatch`, `pick_excess` | Token-selection divergence on seeded temperature-1 replays. |
 
-Qualification requires every claimed address to complete on every rank, so a row
-that routes to stock cannot pass. The prefix cache is selected once at engine start with an
-empty descriptor; a `tree_cache` row declares no dtypes, architectures or metadata.
+- **`quality_regression` (`FAIL`, terminal, no retry):** A candidate metric interval breached its calibrated bound (or cumulative `added_delta` on weight-bearing bundles). Check numerical precision, quantization scales, and graph-replay staleness.
+- **`<metric>.stock_drift` (`NO_DECISION`, hotkey preserved):** The stock reference itself drifted beyond `stock_envelope`. Never attributed to your bundle ([Quality decisions](../validator-guide/fidelity.md#quality-decisions)).
 
-## 3. Interface and numerical checks
+### Optional arena bundle review
 
-Run the cheapest relevant check first:
+**Applies only on arenas whose operator enables `pruning_review_root`.** Before a bundle's first GPU claim on those arenas, an operator source review can reject with:
 
-```bash
-python -m goldsplit.cli verify my_bundle
-```
+- `routed_expert_pruning`: served code drops routed experts that stock keeps (fails even when numerical audit tolerances pass).
+- `repackaged_upstream_pr`: submission repackages an existing upstream runtime PR instead of original work.
 
-`verify` scans the bundle and imports each entry in a spawned child. It catches a
-wrong entry name, a signature that cannot take the node's stock arguments, and
-import errors. It runs no forward math: numerical truth is the stock module in the
-running engine.
+Unreviewed bundles wait in queue without failing until the review verdict is recorded.
 
-Then run `goldsplit check` in the published arena image with the arena's development
-inputs (see [Your first bundle](your-first-kernel.md)). Its table has one row per
-claimed node address and rank: audit windows, violations, the worst passing
-fraction, and captured execution. Typical failures:
+## Reporting an issue to an operator
 
-- **wrong positional signature:** compare with [Kernel ABI](kernel-abi.md);
-- **violations on every audited call:** the result differs from stock beyond the
-  honest-twin bound; confirm formula, scale, mask, dtype and returned structure;
-- **violations on some calls only:** compare those calls' shapes and phases with
-  your tiling, ragged-tail and stride assumptions;
-- **engine-state rows differ:** a node that writes KV or recurrent state must
-  write the same rows stock writes for that batch;
-- **no audited calls (exit 3):** the claimed address bound nothing the requests
-  exercise, or the inputs are too short; use the arena's real development inputs;
-- **one rank hangs/fails:** ensure all ranks issue collectives in the same order
-  and do not hide an exception before a peer collective;
-- **prepared representation wrong:** keep `prepare` deterministic, input-pure,
-  and consistent with the live dtype/quantization binding.
-
-A CPU `verify` pass is never a numerical, distributed, graph, or throughput pass.
-
-## 4. Graph evidence
-
-Qualification has no separate graph stage; a graph problem shows up in one of
-three places:
-
-- the candidate raises while the engine captures its graphs: the timed run
-  stops with the candidate's original error;
-- `never invoked inside a CUDA-graph capture`: every claimed slot completed,
-  but at least one only ever ran eagerly, usually because the declared domain
-  excludes the captured shapes. The candidate would have been timed as stock,
-  so this is a `FAIL`;
-- a captured kernel that replays a stale answer passes execution and fails the
-  pristine quality gate.
-
-A local `goldsplit check` starts a graphs-on engine after its audit passes and
-reports captured execution per address and rank. The prefix cache runs outside
-CUDA graphs, so `tree_cache` needs no captured execution.
-
-Common causes are host synchronization, data-dependent Python branching,
-capture-time compilation/allocation, stale pointers, partial replay writes, or
-collective ordering changes.
-
-Do not “fix” graph failure by disabling CUDA graphs in a local profile; that changes the
-serving regime. See [Graph evidence](graph-safety.md).
-
-## 5. Chain payload, fetch, and publication
-
-If the commitment is not accepted locally, use `chain-submit --dry-run` and
-check the exact HTTPS URL and 64-character lowercase hash. If intake rejects a
-reveal as `hotkey_already_evaluated`, that hotkey has already spent its
-evaluated-submission allowance.
-
-After reveal, transport failures divide into two classes:
-
-- transient DNS/timeout/selected server failures may enter `transport_retry`;
-- canonical URL, public-route, TLS, size, archive-shape, or content-hash failures
-  are terminal candidate failures.
-
-Check that:
-
-- the hosted object is still the archive produced by `chain-package`;
-- the bundle directory was not edited between package and submit;
-- redirects also resolve to valid public HTTPS destinations;
-- the URL has no credentials or fragment;
-- the server returns the full object within current limits;
-- the archive is gzip-compressed tar with one valid wrapper/root and only
-  permitted identity-bearing files;
-- no regular file exceeds 16 MiB, no inspectable source/configuration file
-  exceeds 8 MiB, and all inspectable files remain within the 32 MiB aggregate
-  budget.
-
-Publication/storage faults after a valid fetch are validator-side
-`NO_DECISION`, not candidate failure. The transport boundary is implemented in
-[fetch.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py)
-and immutable publication in
-[publication.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publication.py).
-
-## 6. Full qualification
-
-Qualification aggregates mandatory graph, marginal speed, registered eager
-audit A when required by the plan, and pristine T quality evidence. The current
-speed order is the candidate boots against the retained stock reference, then A
-and T. Any FAIL makes the attempt fail; any `NO_DECISION` prevents PASS.
-
-Speed problems:
-
-- the gain has not cleared the sealed statistical boundary by the second boot:
-  candidate FAIL (`speed_threshold_not_met`, or `candidate_slower` when the
-  estimate falls below the mirrored bound);
-- the first candidate boot reads slower than the arena's sealed futility margin:
-  candidate FAIL without the second boot;
-- replay windows or the physical-lane identity fail their bound consistency
-  checks: authority/infrastructure uncertainty, never a candidate pass;
-- C clears the speed bound but misses service attainment: candidate FAIL
-  (`service_contract_not_met`);
-- C clears the speed bound below the payment bar (1.5% over the best paid PASS on
-  its baseline, or over stock): candidate FAIL (`below_payment_bar`) without
-  the quality controls, A or T;
-- C's pooled per-user decode rate falls below the sealed floor at
-  any sealed load: candidate FAIL (`service_floor_not_met`, naming the load when the arena
-  seals several);
-- arm identities/resources differ: authority mismatch, never a valid speedup;
-- candidate falls back for material calls: no positive marginal effect.
-
-Quality problems:
-
-- required fidelity/task metric regresses: candidate FAIL. Where the arena accepts
-  weights, a bundle that keeps the current best's is held to the
-  [tighter of two limits](../validator-guide/fidelity.md#quality-decisions);
-- the candidate's quality interval overlaps a limit under the DeepSeek arena's
-  `teacher-familywise-upper-bound-v1` calibration: terminal FAIL
-  (`quality_regression`), with no retry;
-- stock/reference drift overlaps the calibrated boundary: `NO_DECISION`;
-- referenced pristine-T identity or raw quality artifact cannot reopen:
-  authority/infrastructure failure;
-- a contributor-controlled quality check differs: local flags and prompts are not the
-  bound reference policy.
-
-Contributor-controlled matched A/B profiling can reproduce a mechanism, but it cannot
-contest a retained validator grade or create qualification authority.
-
-## 7. Qualification acceptance
-
-One complete audited PASS becomes `qualified`. The same attempt's speed, graph,
-audit, and pristine-quality evidence backs settlement; no mandatory repeat runs.
-A crown still requires the separate transactional settlement step.
-
-## 8. Settlement and reward
-
-`qualified` means one complete audited PASS is retained; settlement can still wait
-for older overlapping arrivals, a cohort lease, and retained-evidence reopening.
-Transactional settlement may:
-
-- crown a registered-target candidate;
-- hold a candidate when authority cannot safely advance.
-
-Weight publication is a separate reconciled action. Under V1 a PASS earns
-decaying credit when it beats the best earlier rewarded PASS in its reward group
-by the required margin; a crown is not required. V1 promises no fixed per-slot or
-token payout. See [Incentives](incentives.md).
-
-A crown is not integration: adopting crowned source into maintained code is a
-maintainer decision outside this repository.
-
-When reporting a problem, include the content hash, target ID, arena/evaluation
-stack digest, last durable status, decision/reason, and evidence/receipt digest.
-Do not include wallet secrets, private URLs, or validator filesystem paths.
-
-### Baseline admission closed
-
-Historical `baseline_closed_at_submission` rows were rejected before their first
-qualification claim, with `NO_DECISION`, not a failed evaluation, and did not
-spend the hotkey. These records remain readable; current admission no longer
-rejects a commitment because another contribution crowned. A miner can resubmit
-against the same commissioned baseline after the validator installs the
-open-admission rule.
-
-The commissioned baseline remains fixed until an explicit operator commission.
-Later submissions can pass against it while failing the separate comparison with
-the preceding rewarded result; see [emissions policy](../reference/emissions-policy.md#legacy-v1).
-
-`lost_potential` means evaluation passed, but the completed comparison did not clear
-the required margin. The detail notice distinguishes a reward comparison against the
-best earlier rewarded PASS in the reward group from a champion comparison. The PASS and measured throughput
-remain visible; this is not an execution or correctness failure.
+Include your `content_hash`, target ID, arena/stack digest, last durable status, reason code, and receipt or product digest — never wallet secrets or private bucket credentials. Reference implementations: [miner_feedback.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/miner_feedback.py) and [explain.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/explain.py).

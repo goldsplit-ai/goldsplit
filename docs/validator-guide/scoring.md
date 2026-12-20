@@ -1,230 +1,120 @@
-# Measurement and decision policy
+# Speed and service scoring
 
-Production Goldsplit does not reduce a proposal to one self-reported score. It derives a
-three-way qualification decision from retained execution, graph, speed, and pristine
-quality evidence, then reopens that complete audited PASS for settlement.
-
-## Marginal comparison
-
-For a registered target, the production version-3 evidence protocol constructs
-one exact marginal comparison:
-
-- B: the exact frozen incumbent stack; and
-- C: that same stack with one registered target replaced.
-
-B and C run one engine (policy 24) or prefill/decode engine pair (policy 25)
-at a time on the whole commissioned lane and replay the same sealed agent slice
-(see [Finite agent replay](qualification.md#finite-agent-replay)). B is measured
-once as a retained stock reference pair of fresh boots of N windows each; C gets
-up to two fresh boots of N windows on the same lane.
-The controller fixes the slice, the operating loads and the output budgets,
-releases a cold round together and every later request in a closed loop, and
-timestamps every request on the host. The durable resident
-witness retains each boot's turn records, physical-lane authority, operational
-timing, and budget. After the speed lifetimes are quiescent, qualification runs
-registered eager audit A when the plan requires it, destroys candidate lifetimes,
-and then runs pristine T. Reopen recomputes the costs and the frozen decision
-from the retained records, not from raw session frames. Candidate-reported
-aggregate throughput is never accepted as authority.
-
-Speed policies 24 (one engine that owns the lane) and 25 (a prefill/decode pair)
-grade commercial API-revenue rate per span second across one or more sealed loads
-(for example low, mid, and high session concurrencies, replayed highest first):
+Speed policies **24** (single engine owning one lane) and **25** (prefill/decode pair on
+one lane) grade candidates on commercial API-revenue rate per span second against a
+retained stock reference pair, subject to hard per-load service gates. Policies below
+24 are refused.
 
 ```text
-cost(boot)  = mean over loads l of log(mean (duration_s / list_usd) over the boot's N windows at l)
-speedup     = exp(mean reference boot cost - slower candidate boot cost)
-PASS        = exp(log speedup - z * SE) > 1 at a sealed look (with all latency/decode/attainment gates passing)
+cost(b)     = (1 / L) * sum_l log(mean_w (duration_s / list_usd))
+variance(b) = (1 / L^2) * sum_l max(null_noise^2 / (2 * N), jackknife_l) + boot_noise^2 / 2
+log_speedup = mean(stock_costs) - max(candidate_costs)            # slower candidate boot
+SE          = sqrt(sum(stock_vars) / B_ref^2 + slower_cand_var)   # B_ref = 2 stock boots
+PASS        = exp(log_speedup - z * SE) > 1                       # plus payment bar & gates
 ```
 
-A boot's variance is the larger of `null_noise²/N` and its within-boot jackknife
-variance, plus `boot_noise²`; requests sharing a window are not treated as
-independent replications. The reference variance is shared across candidates.
-Looks fall at candidate boot boundaries and spend the fixed 12.5% error budget
-(90% one-sided at the final look). After boot 1 the stage can end only on the
-sealed `futility_margin` (FAIL); a PASS needs both boots and the pooled
-attainment bound.
+For a single-load arena (`L = 1`), `variance(b)` reduces to
+`max(null_noise^2 / (2 * N), jackknife) + boot_noise^2 / 2`.
 
-The goodput policy's `decode_floors` maps each load to its own per-user decode
-floor (`service_floor_not_met` names the load), falling back to the contract's
-`decode_floor_tps` when empty; a stock reference below it is a mis-sealed load
-and yields `NO_DECISION`. An optional `load_margin` fails a candidate from its
-second boot when one load's throughput ratio has its upper bound under
-`1 - load_margin` (`load_regression` names the load).
+## Revenue-rate model and slower-boot rule
 
-The Qwen4 RL profile offers 96 concurrent sessions on one GPU. Both input
-prices are zero. The score counts output delivered on the host through the
-busy interval, including partial replies. Each candidate must also retain
-at least 97% of stock throughput over the complete replay. Compare total
-decoded tokens divided by total elapsed time across each arm's two boots.
-Every turn must complete. Long replies have no separate latency requirement.
+Each timed boot replays `N` windows at every sealed load (highest concurrency first) on
+the commissioned lane ([Finite agent replay](qualification.md#finite-agent-replay)). The
+retained stock reference is **1 stock pair (2 fresh boots)**; a candidate runs up to **2
+fresh boots**.
 
-This profile omits both per-load decode tables and disables both stall
-bounds. The required positive contract values are 0.000001 tokens/s and
-the 2,400-second replay deadline for first-token latency. Every completed
-multi-token reply fits these bounds. The raw timing measurements remain
-available. Pristine T uses two-sided `entropy_delta` and tail checks.
+- **API-priced revenue (`api_prices`):** Each window's cost is `duration_s / list_usd`,
+  valuing completed turns with `input_per_m`, `cached_input_per_m`, and `output_per_m`
+  using validator-sealed `ideal_cached_tokens` (never candidate-reported cache hits).
+  Zero effective revenue fails the candidate (`service_revenue_zero`); zero stock
+  revenue is an infrastructure error.
+- **Slower-boot scoring:** Pristine T grades only the last candidate boot's text, so the
+  candidate's speedup uses its **slower boot** (`max(terms)`) and that boot's variance
+  against the stock mean. A candidate cannot win by running fast on an unchecked boot 1
+  and slower on boot 2. Per-load guards, attainment, and latency/decode gates pool both
+  candidate boots.
+- **Half-arm variance and shared reference:** Sealed `null_noise` and `boot_noise` bound
+  the stock/candidate log ratio, so each arm carries half of the variance (`/(2 * N)`
+  and `/2`). Requests sharing a window are never treated as independent replicates, and
+  shared reference variance never divides by candidate boot count.
+- **Alpha spending and futility (`ERROR_RATE = 0.125`):** Looks fall at boot boundaries
+  and spend the 12.5% one-sided error budget (`0.10` at boot 1, `0.80` at boot 2, giving
+  the 90% one-sided normal quantile `z` on the final look). Boot 1 can stop early only
+  on `FAIL` when below `1 - futility_margin` vs stock, or — with `bar_futility=1` —
+  below `payment_bar * (1 - futility_margin)` (`below_payment_bar`). A `PASS` requires
+  both boots and `exp(log_speedup - z * SE) > 1`.
 
-Other profiles can apply the following revenue and streaming controls.
+## Payment bar and speed verdicts
 
-- `api_prices` (`input_per_m`, `cached_input_per_m`, `output_per_m`) replaces raw
-  elapsed seconds with `duration_s / list_usd` per load window, where each
-  completed turn's list value uses only validator-sealed ideal prefix-cache
-  overlap (`ideal_cached_tokens`, never candidate-reported cache hits) without
-  per-turn quality-weight amplification. Zero revenue grades candidate `FAIL`
-  (`service_revenue_zero`). Each load's 95th-percentile TTFT is hard-gated at
-  `contract.ttft_bound_s` (`service_ttft_not_met`) on both `open_reference` and
-  candidate reads.
-- A candidate's speedup is its slower lifetime's ratio against the reference
-  mean, with that lifetime's variance. Pristine T judges only the last
-  lifetime's text, so the mean of both paid half the gain of a lifetime that
-  was fast because nothing judged it. The per-load guard, the attainment bound
-  and the per-load gates still pool both lifetimes.
-- `decode_p10_floors` enforces a hard 10th-percentile per-user decode floor per
-  load (`service_tail_floor_not_met`) so a candidate cannot sacrifice slow-tail
-  users to lift the median.
-- `itl_bound_s` enforces a hard 99th-percentile host-observed inter-token gap
-  bound (`service_itl_not_met`), timed strictly on the trusted host from
-  token-verified streaming progress frames (`phase_latency.HostTokenClock`).
-- Temperature-1 sampled replay requires two-sided `mean_nll`, `entropy_delta` or
-  `entropy_residual` ($-\log p_t(y_t) - H^*_t$, where $H^*_t$ is the teacher's mean
-  $-\log p_t$ over the served top-p nucleus renormalized, $H(p_t)$ at top_p 1) calibration
-  (`MetricCalibration(..., two_sided=True)`) so Pristine `T` rejects both
-  degraded outputs and greedy/logit-sharpening cheats that lower teacher NLL
-  (`.lower_bound`) to inflate draft acceptance. The candidate's
-  `entropy_residual` bound is on the mean over graded tokens: each selected
-  prompt counts by its token count, because speed is earned per generated token
-  and one vote per prompt lets short turns set the noise. A mean alone can be
-  balanced: sharpened sampling offset by a few improbable tokens reads zero. An
-  arena therefore also seals `tail_rate` and `tail_excess_nll` two-sided at a
-  low tail threshold, where sharpening shows as the missing tail.
-- `entropy_delta` compares the same residual with stock on each graded turn,
-  weighting by the output token count. A two-sided limit bounds both
-  sharpening and degradation relative to stock even when both absolute
-  residuals fall inside the allowed range. Its stock envelope checks the
-  absolute difference between two stock observations per turn.
-- A seeded arena (`GOLDSPLIT_SEEDED_SAMPLING` in its sealed engine environment)
-  also seals `pick_mismatch`. The metrics above grade a distribution, and
-  tokens sampled fairly at another time meet them. A seeded engine instead
-  serves each sampled token as the request's seeded pick, the argmax of the
-  logits plus noise that is a function of the request's seed, the position and
-  the token, with or without speculation. The host derives the seed from the
-  nonce it draws for the request, Pristine `T` reports the same pick for every
-  graded position, and `pick_mismatch` is the share of served tokens that are
-  not it. The candidate is bound on its difference from stock, prompt by
-  prompt; stock's own rate is held to the envelope outright, so a stock engine
-  that stopped sampling by seed voids the run instead of grading candidates
-  against itself. That mean passes a few turns that were not drawn by their
-  seeds, so the arena may seal `pick_excess` beside it: a turn's misses beyond
-  half of what a fresh draw of the same tokens would miss, which is the sum
-  over its graded tokens of one minus the reference's probability of the
-  served token. A seeded engine misses about a tenth of that sum and text drawn
-  at any other time all of it, so the value is zero on nearly every honest turn
-  and large on a stored one. It is bound the same way.
+Reward credit uses the point estimate `ratio = exp(log_speedup)` (not the lower bound),
+paid only when `ratio >= 1.015 * q`, where `q` is the best prior rewarded `PASS` on that
+arena and incumbent stack (or `1.0` for the first `PASS`). The dispatcher seals that
+`payment_bar` into each request so a statistical `PASS` below it exits terminally at the
+speed stage as `FAIL` (`below_payment_bar`), skipping Audit Role A and Pristine T.
 
-The exact thresholds come from a frozen `CalibrationManifest` bound to the
-measured reference, arena, runtime, model, hardware, workload, and verifier.
-Provenance still records the exact controller, but measurement reuse is not
-invalidated by an unrelated controller revision. Invalid or incomplete
-measurement yields `NO_DECISION`, never a fabricated miner loss or reward.
-Retained evidence regrades under the version that produced it. Evidence sealed
-below version 24 (retired arenas' policies) is refused rather than regraded.
+| Verdict | Reason code | Trigger |
+|---|---|---|
+| `PASS` | — | Both boots complete, lower bound `> 1`, `ratio >= payment_bar`, and every service gate passes |
+| `FAIL` | `below_payment_bar` | Statistical `PASS` below `1.015x` bar, or boot 1 below `payment_bar * (1 - futility_margin)` |
+| `FAIL` | `candidate_slower` | Measured ratio falls below the mirrored bound `1 - u` (for statistical bar `1 + u`) |
+| `FAIL` | `speed_threshold_not_met` | Did not clear the statistical bar within sealed boots, without measuring slower than `1 - u` |
+| `NO_DECISION` | *(infrastructure)* | Missing host boundary, stock reference fault, budget expiry, or unverified identity |
 
-Timed replay requests collect no log-probabilities (`top_logprobs_num` 0):
-quality is teacher-NLL-only. The pristine engine
-teacher-force-scores the exact retained token stream (target NLL and the
-teacher's own argmax/seeded pick per position) — the text the candidate was fast at is the
-text it is judged on, and no candidate code executes during scoring. A replay
-decodes greedily or samples at temperature 1, the distribution the teacher
-scores; other temperatures are refused at commission. Sampling noise shows as
-stock-control drift, which above its frozen envelope yields `NO_DECISION`.
-Distribution-level numerics coverage remains with the in-engine slot audit
-stage. Evaluation work never shares the clock with a speed measurement.
+## Hard service gates
 
-## Complete qualification decision
+Every hard service gate grades host-observed `TurnRecord` timing; breaching any active
+gate fails the candidate at any speedup:
 
-A candidate can pass only when all required products agree:
+| Gate | Policy field | Failure reason | Rule |
+|---|---|---|---|
+| **Decode median** | `decode_floors` (or `contract.decode_floor_tps`) | `service_floor_not_met` | Per-load pooled `decode_p50` meets floor (stock below floor yields `NO_DECISION`) |
+| **Decode tail** | `decode_p10_floors` *(optional)* | `service_tail_floor_not_met` | Per-load `decode_p10` meets tail floor so slow users cannot be starved |
+| **TTFT tail** | `contract.ttft_bound_s` | `service_ttft_not_met` | Per-load `ttft_p95` (queueing + prefill + first token) stays within bound on stock and candidate |
+| **ITL stall tail** | `itl_bound_s` *(optional)* | `service_itl_not_met` | Per-load `itl_p99` timed by host `phase_latency.HostTokenClock` stays within bound |
+| **Attainment** | `contract.attainment`, `attainment_tolerance`, `attainment_margin` | `service_contract_not_met` | From boot 2: `a_cand - a_ref - attainment_margin >= -attainment_tolerance` across all turns |
+| **Per-load guard** | `load_margin` *(optional)* | `load_regression` | From boot 2: each load's throughput-ratio upper bound stays `>= 1 - load_margin` |
+| **Revenue floor** | `api_prices` | `service_revenue_zero` | Positive effective API revenue on every load and window |
 
-| Product | Failure meaning |
-|---|---|
-| Execution evidence | Wrong/missing role, launch, device, protocol, or completion; current source requires complete per-rank execution evidence before grading, and on a graphs-on run a completion counts only when the dispatcher recorded the candidate inside a CUDA-graph capture |
-| Speed evidence | Below the calibrated bar, or missing/unfit evidence that prevents a valid decision |
-| Audit-only evidence | Missing slot × rank/PID coverage, retained violation, or protocol error |
-| Pristine quality evidence | Regression against frozen metric envelopes |
-| Identity checks | Evidence does not describe the committed arena, stack, target, or delta |
+## Qwen4 streamed-output profile
 
-Attributable violations yield `FAIL`. Infrastructure, missing evidence, or stale
-identity yields `NO_DECISION`; no window is ever discarded. Only complete green
-evidence yields `PASS`.
+For output-only RL rollout arenas such as Qwen4 35B on 1x H100 (96 offered sessions),
+the commission sets `input_per_m = 0`, `cold_span = 1`, `steady_span > 0`, and
+`drain_ratio = 0.97`:
 
-## One qualification per bundle
+- **Host-delivered streamed output:** The host records `LoadRead.stream_credit` — all
+  output tokens delivered through the steady-span cutoff, including partial output from
+  unfinished replies and MTP draft bursts on host receipt. Window cost is
+  `1e6 * duration_s / (delivered_output_tokens * output_per_m)`.
+- **Through-drain floor (`service_drain_regression`):** Every turn must finish. Across
+  both boots, total decoded tokens divided by total elapsed replay time must reach at
+  least `97%` (`drain_ratio`) of stock's full-replay throughput.
+- **Long-turn attainment (`service_long_turns`):** Replies over `2000` output tokens
+  must meet `contract.attainment` at the sealed contract.
+- **Diagnostic per-user timings:** Per-load decode tables and `itl_bound_s` are omitted,
+  and the contract uses permissive positive sentinels (`0.000001` tok/s decode floor,
+  `2400` s TTFT bound) so every completed multi-token reply passes them while raw
+  timings stay recorded for inspection.
 
-One complete audited `PASS` becomes `qualified` and supplies the settlement
-candidate. No independent second qualification is scheduled. Settlement reopens
-the exact speed, graph, audit, and pristine-quality artifacts before accepting
-its score.
+## Quality and settlement handoff
 
-## Settlement cohort over one incumbent authority
+After a speed `PASS`, qualification runs eager **Audit Role A** and candidate-free
+**Pristine T** (all 8 teacher metrics, including two-sided `entropy_delta`,
+`entropy_residual`, `pick_mismatch`, and `pick_excess`, are defined in
+[Audit and pristine quality](fidelity.md#quality-decisions)).
 
-The store leases one economically unblocked group sharing a qualification authority and
-one exact incumbent stack. Stale candidates are held. Across all current registered rows
-in that leased group—even rows for non-overlapping targets—the planner selects one winner
-by conservative speedup and uses finalized arrival order as the tie-break. The shared
-incumbent advances once, so every other current row is held for a fresh qualification
-against the new stack rather than treated as an independent per-target argmax.
+One complete audited `PASS` feeds settlement without a second qualification. Settlement
+picks the winner by slower-boot speedup (finalized arrival breaks ties) and computes
+v1.7 marginal log credit from `ratio / q`, stall bonus, and half-life decay. See
+[Settlement and weights](settlement-and-weights.md) and
+[Emissions policy](../reference/emissions-policy.md).
 
-The winning transaction may emit crown, retirement, adoption, and stack
-transition events. Targets have disjoint node roots; manifest order and bundle
-packaging never decide overlap.
-
-## Reward policy
-
-Under standing-reward authority, each active registered target defines one
-reward family. The policy derives standing credit from qualified marginal
-improvement and age. The normative conversion, decay equation, and integer
-rules live in
-[Emissions policy](../reference/emissions-policy.md#legacy-v1).
-
-A qualified PASS earns reward only when its speedup beats the best earlier
-rewarded PASS against the same arena and incumbent stack by the reward margin:
-1.5%. The first PASS
-against a commissioned baseline must beat stock by the same margin; see
-[Settlement and weights](settlement-and-weights.md). Qualification ends a speed PASS
-below this bar at the speed stage as `FAIL` (`below_payment_bar`).
-
-Standing-claim age begins at the proposal's finalized submission block, which
-settlement stores as `crowned_block`. Qualification or settlement delay
-never resets reward age.
-
-Packaging, integration, and release records do not create additional families.
-
-The final multi-arena projection is exact integer ppm and is built only after
-every active family reopens against current stack and metagraph authority. A
-stale, incompatible, or unreopenable claim holds the complete projection. If a
-valid active claimant is merely absent from the current metagraph, that family's
-allocated ppm is sent to the validator hotkey for the tick; other families keep
-their allocations, and the claimant resumes receiving its decayed share if it
-returns. See [Emissions policy](../reference/emissions-policy.md).
-
-## What a result means
-
-A crown means: under the registered arena, workload, and calibration, one complete
-audited qualification found that the exact delta improved the exact incumbent with
-acceptable measured quality.
-
-It does not mean:
-
-- the contribution improves every model, topology, or traffic mix;
-- the measured speedup is a service-level capacity guarantee;
-- the proposal is licensed, maintainable, reviewed, or ready to ship; or
-- any score produced outside registered, retained qualification has economic effect.
+!!! note "Economic scope"
+    At fixed basket value `V`, duration `T`, and GPU count `g`, revenue capacity per
+    GPU-hour is `3600 * V / (g * T)`. A gain holds for the sealed workload, arrival
+    schedule, and price table; it does not certify universal quality or an absolute SLA.
 
 ## Source anchors
 
-- [Speed grade](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py)
-- [Reward comparison](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py)
-- [Frozen calibration](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/calibration.py)
-- [Qualification runner](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py)
-- [Resident crossover](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/crossover_runtime.py)
-- [Settlement](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py)
-- [Economics](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py)
+- [Service capacity grader](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py) and [API revenue math](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/api_revenue.py)
+- [Goodput policy and runtime](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py) and [host token clock](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/phase_latency.py)
+- [Reward ordering](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py), [settlement](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), and [emissions math](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py)

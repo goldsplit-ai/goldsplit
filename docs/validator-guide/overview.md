@@ -1,206 +1,105 @@
 # Validator and operator guide
 
-This repository implements the **referee plane**: it accepts proposals, measures
-marginal improvements, retains evidence, settles target ownership, and projects
-rewards. Integration, release, and serving are separate authorities outside this
-repository. A crowned miner bundle is still hostile proposal material. It is not a
-production release, and a serving fleet never needs chain access or a miner-hosted URL.
+Run Goldsplit's decoupled validator stack to ingest finalized chain reveals, qualify
+bundles on isolated SGLang or vLLM GPU lanes, settle target ownership, and publish
+Bittensor weights. Integration, release signing, and serving remain separate authorities
+outside this repository; see
+[Crown and ship are different decisions](../architecture/product-model.md#crown-and-ship-are-different-decisions).
 
-!!! important
-    The public `goldsplit chain-validate` command runs finalized **intake only**.
-    Qualification and settlement run in the standing supervisor against a commissioned
-    `ArenaService`. This repository defines the typed interface and enforcement logic;
-    it does not ship a production arena provider.
+## Production topology
 
-## Deployment topology
-
-The production design is a set of authorities, not one privileged daemon. A practical
-deployment has at least four independently supervised roles:
+Each authority runs in its own process with isolated credentials. `intake.sqlite3` is the
+exclusive single-writer join point for intake, qualification, settlement, and weight-offer
+projection; chain signing runs in a separate `follow-weights` process with its own
+`--journal-db`.
 
 ```mermaid
 flowchart LR
-    Chain["Finalized chain history"] --> Intake["Intake controller<br/>no wallet"]
-    Origin["Miner HTTPS origin"] --> Intake
-    Intake --> Private["Private 0700 fetch tree"]
-    Private --> Publication["Immutable worker publication"]
-    Publication --> Arena["Injected arena service<br/>trusted provider"]
-    Arena --> OCI["Replay speed stage<br/>single engine (v24) or PD pair (v25)"]
-    OCI --> Audit["Audit-only role"]
-    Audit --> T["Pristine T reference<br/>candidate-free"]
-    T --> Evidence["Content-addressed evidence"]
-    Evidence --> Store["Single-writer SQLite authority"]
-    Store --> Recovery["Private recovery object store<br/>not live authority"]
-    Publication -. "snapshot" .-> Recovery
-    Evidence -. "referenced artifacts" .-> Recovery
-    Store --> Signer["Weight reconciler<br/>hotkey only"]
-    Signer --> Chain
-    Store -. "never automatic" .-> Integration["Integration, release, serving<br/>outside this repository"]
+    Chain["Finalized chain +<br/>Miner HTTPS"] --> Intake["chain-validate<br/>(intake only, no wallet)"]
+    Intake --> Store["intake.sqlite3 +<br/>Immutable publications"]
+    Store --> Sup["standing_cpu_supervisor<br/>(per-worker qual + 1 settlement)"]
+    Sup --> GPU["Remote GPU workers<br/>(SGLang or vLLM: TP1 x8 / multi-GPU)"]
+    GPU --> Store
+    Store --> Offer["weight_offer_service<br/>(single / multi-arena / Ingot)"]
+    Offer --> Gateway["serve-weights<br/>(HMAC HTTP + object store)"]
+    Gateway --> Follow["follow-weights<br/>(own --journal-db signer)"]
+    Follow --> Chain
+    Store -. "online backup" .-> Snap["chain-snapshot<br/>(private recovery mirror)"]
 ```
 
-The boxes imply operational boundaries:
+`weight_reveal_monitor` observes chain reveals, activation status, and dashboard state
+without wallet access.
 
-- **Intake host:** reads finalized chain state and untrusted HTTPS, owns the private
-  tree and SQLite scope, but needs no wallet.
-- **Arena control plane:** owns the registered service manifest, provider implementation,
-  capacity policy, selection secrets, and qualification construction. Candidate metadata
-  cannot select any of them.
-- **Execution fleet:** receives immutable, content-addressed inputs and runs hostile
-  engines under the OCI controller. It receives neither wallet material nor release keys.
-- **Signer:** opens the same durable authority only for a coordinated reconciliation
-  window, refreshes live metagraph state, and uses the validator hotkey. The store's
-  nonblocking process lock prevents concurrent controllers from silently sharing it.
-- **Recovery mirror:** receives consistent, digest-bound snapshots from a separate job.
-  It is private off-pod storage, not a live database, evidence filesystem, or wallet
-  store, and restore always stages into a fresh root for review.
-- **Release and serving plane:** starts only from reviewed integrated source. It does not
-  mount proposal publications, evidence roots, the intake database, or chain credentials.
+## Roles and operator surfaces
 
-They can be colocated for development, but colocation does not merge their authority.
-For example, putting the signer on the intake host does not permit `chain-validate` to
-open the wallet, and putting a release builder beside the worker fleet does not make a
-crown deployable.
+| Role | Command / entrypoint | Owns | Isolation boundary |
+|---|---|---|---|
+| Finalized intake | `goldsplit chain-validate` | Finalized cursor, canonical priority reservations, HTTPS fetch + X25519 decrypt, immutable publication, copy reconciliation | No wallet, no `ArenaService`, no settlement; retries brief SQLite lock holds |
+| Qualification supervisor | `python -m goldsplit.chain.standing_cpu_supervisor --config <JSON>` (`enable_settlement=false`) | Admission, FIFO lease claim, pinned-SSH durable spool dispatch, same-request restart recovery (one supervisor per GPU worker) | No chain signer; remote-only proxy fails closed locally |
+| Settlement supervisor | `python -m goldsplit.chain.standing_cpu_supervisor --config <JSON>` (`enable_qualification=false`) | Reopens audited `PASS` evidence, commits target/stack transitions in one SQLite transaction | Clocked by finalized `settlement_network`; never opens a wallet |
+| Remote GPU worker | `b300_remote_worker_adapter --serve` + CPU relay (`remote_worker_service.py`) | Policy 24 (single engine) or 25 (PD pair) replay speed, eager Audit A, candidate-free Pristine T under OCI isolation | Receives immutable publications only; no wallet or intake DB |
+| Weight-offer producer | `python -m goldsplit.chain.weight_offer_service --config <JSON>` | Projects single-store, static multi-arena, or Joint Ingot offers every `max(1, refresh_blocks // 2)` blocks; HMAC PUTs to gateway | Never signs extrinsics; atomic `.rewards.json` checkpoint in standalone mode |
+| Weight gateway | `goldsplit serve-weights` (+ `mint-weight-gateway`, `mint-push-credentials`) | Verifies HMAC PUTs, stores current offer in object store (`s3`/`minio`/`hippius`/`local`), serves permit-gated `/v1/current-weights` | Cheap object-backed HTTP layer; never opens `intake.sqlite3` |
+| Weight signer | `goldsplit follow-weights --journal-db <DB>` | Polls gateway, signs hotkey extrinsics, confirms on `block_inclusion`; optional `--require-ingot` enforces live joint offers | Holds validator hotkey only; never opens `intake.sqlite3` |
+| Reveal monitor | `python -m goldsplit.chain.weight_reveal_monitor` | Tracks weight reveals, activation, and dashboard state | Read-only, wallet-free |
+| Recovery mirror | `goldsplit chain-snapshot` / `chain-snapshot-verify` | Online SQLite backup, redacted audit journal, DB-referenced publications/evidence, explicit sealed inputs | Private off-pod mirror; restores into a fresh staging root, never live state |
+| Legacy direct signer | `goldsplit set-weights` | Single-host direct signing and `--burn-to-subnet-owner` / `--burn-hotkey` bootstrap before the first crown | Requires exclusive `intake.sqlite3` window; superseded by split-role weights |
 
-## Production flow
+Use `compat`, `chain-compat`, `chain-status`, `chain-reservation-status`,
+`chain-miner-report`, and `model-provision` for compatibility, diagnostics, and checkpoint
+sealing. Contributor tools (`scan`, `verify`, `check`) are local checks only; validator
+qualification decides speed and quality.
 
-The current validator path is deliberately staged:
+## Durable state and failure ownership
 
-1. Read every newly finalized reveal in canonical chain-event order.
-2. Reserve that order durably in a single-writer SQLite store.
-3. Fetch the committed archive over HTTPS, enforce transport and extraction limits,
-   and rederive the committed content hash.
-4. Resolve the submitted delta to one registered target and compute copy
-   fingerprints over submitted bytes only.
-5. Copy the private intake tree into an immutable worker publication.
-6. Admit the publication to its arena's qualification queue at first claim:
-   duplicate FAIL replay, closed-target release, and capacity limits apply here.
-   There is no separate screen.
-7. Qualify admitted candidates under the version-3 protocol: fresh candidate
-   boots against a retained stock reference on one lane (speed policy 24/25), then
-   audit and pristine T.
-8. Reopen the complete audited PASS and apply target and evaluation-stack changes
-   in one settlement transaction.
-9. Reconcile the global reward projection from a separate signer process.
+`FinalizedIntakeStore` binds `intake.sqlite3` to one `(genesis_hash, netuid)` scope in WAL
+mode with full synchronous writes and an exclusive filesystem lock. Immutable publications
+and retained qualification evidence are consensus dependencies — deleting them breaks
+reopening and reward projection.
 
-One reservation therefore crosses three different kinds of state:
-
-| Phase | Durable state or product | Who may advance it |
+| Failure class | Economic treatment | Operator action |
 |---|---|---|
-| Arrival | Finalized cursor and `reserved` row | Intake controller |
-| Transport | `fetching` → `transport_retry`, `failed`, or `published` | Intake controller |
-| Admission | `published` queue; duplicate replay `failed`, closed target `expired`, or capacity `held` | Registered arena service through the controller |
-| Qualification | `qualifying` → `qualified`, `failed`, or `no_decision` | Qualification authority plus transactional store projection |
-| Settlement | Leased candidate, event journal, stack generation, active claims | Pure planner plus SQLite transaction |
-| Emissions | Legacy V1 standing projection and append-only publication journal | Separate weight reconciler |
-| Shipping | Integration record and signed release | Release authority, never the settlement loop |
+| Invalid payload, hotkey already evaluated, unsafe archive, hash mismatch, attributable qualification fault | Candidate `FAIL` | Retain reason and evidence; never auto-retry |
+| DNS/TLS/storage fault, controller crash, baseline drift, missing evidence authority, pod/transport outage | `NO_DECISION`, bounded retry, or `held` | Repair infrastructure; use bounded retry or `chain-release-hold` |
+| Queue depth/age or cohort limit exceeded | Queue within bounds, else `held` | Add capacity or review bounds; never reorder finalized arrival |
+| Commissioned incumbent differs from durable stack, or settlement journal head changed | Refused before GPU work / aborted with no partial commit | Recommission from the crowned stack or re-plan from current authority |
+| Weight readback missing or divergent | Publication `held` (auto-releases if chain never saw the attempt) | Preserve signer journal, audit chain state, release explicitly after review |
 
-`FAIL` and `NO_DECISION` are intentionally different. `FAIL` is an attributable terminal
-candidate disposition under a frozen rule. `NO_DECISION` means the validator lacks fair,
-complete authority and may retry or hold the work. Operators must preserve that distinction
-in alerts, dashboards, and manual procedures.
+## Next steps
 
-Read [The chain loop](chain-loop.md), [Arena service](arena-service.md),
-[Qualification](qualification.md), and
-[Settlement and weights](settlement-and-weights.md) in that order.
+<div class="grid cards" markdown>
 
-## Authorities that must stay separate
+-   **Start a validator host**
 
-| Authority | Owns | Must not trust |
-|---|---|---|
-| Chain intake controller | Finalized order, reservations, private fetch, publication, durable state | Network arrival order, miner paths, mutable hosted bytes |
-| Arena service | Runtime/model/topology/workload identity, capacity, qualification-plan construction | Submission-provided module paths or commands |
-| OCI execution controller | Lane binding, engine boots and windows, mounts, deadlines, device observations, protocol, teardown | Candidate process, candidate clocks, candidate quality claims |
-| Audit-only role | Exact slot × rank/PID witness graded by the trusted host | Candidate-side audit or framework output |
-| Pristine reference T | Untimed teacher-forced quality evidence | Candidate C or the incumbent engine as grading oracle |
-| Settlement store | Reopened audited PASS evidence, target transitions, reward claims | An unreopened report or stale incumbent identity |
-| Weight signer | Wallet, live metagraph, publication journal, chain readback | An SDK “submitted” return value as confirmation |
-| Release authority | Integration review, model seal, release key, deterministic artifacts | A crown as automatic permission to ship |
+    Verify contracts, runtime seams, `0700` storage, intake, snapshots, and split-role weights.
 
-## Operator surfaces
+    [Deployment readiness](first-hour.md)
 
-| Task | Supported surface |
-|---|---|
-| Inspect SGLang seam and SDK compatibility | `goldsplit compat`, `goldsplit chain-compat` |
-| Publish and submit a proposal | `goldsplit chain-publish`, `goldsplit chain-submit` |
-| Inspect chain state | `goldsplit chain-status` |
-| Inspect private reservation/miner outcomes | `goldsplit chain-reservation-status`, `goldsplit chain-miner-report` |
-| Run bounded finalized public intake | `goldsplit chain-validate` |
-| Run the standing qualification/settlement loop | `python -m goldsplit.chain.standing_cpu_supervisor --config <SEALED_CONFIG>`; deployment supplies sealed capabilities and transport identities |
-| Run the standing weight-offer producer | `python -m goldsplit.chain.weight_offer_service --config <SEALED_CONFIG>` |
-| Publish a private recovery snapshot | `goldsplit chain-snapshot` |
-| Verify or stage a recovery snapshot | `goldsplit chain-snapshot-verify` |
-| Reconcile legacy V1 rewards | `goldsplit set-weights`, optionally `--watch`, in a separate control-plane process |
-| Project an all-uncrowned V1 bootstrap | `goldsplit set-weights --burn-hotkey <REGISTERED_HOTKEY>` |
-| Burn continuously to the subnet owner | `goldsplit set-weights --burn-to-subnet-owner --watch` (journaled bootstrap; stops at the first CROWN; `--dry-run` to stop before signing) |
-| Seal model bytes | `goldsplit model-provision` |
+-   **Commission an arena**
 
-`scan`, `verify`, and `check` are contributor diagnostics. Contributor-controlled
-profiling is useful before submission and during integration, but its output is not a
-crown, a settlement record, or weight authority. See
-[Verification and diagnostics](running-evals.md).
+    Bind SGLang or vLLM workers, TP1/multi-GPU pools, GPU reservations, and off-chain twin proofs.
 
-## Durable state
+    [Arena service](arena-service.md) · [Commission a new arena](new-arena.md)
 
-Production referee state lives in `FinalizedIntakeStore`. The store binds its database to
-a chain genesis hash and netuid, records finalized
-priority, and carries each reservation through fetch, qualification,
-settlement, and weight-publication state. WAL mode, full synchronous
-writes, a process lock, and explicit restart recovery make partially completed work
-visible rather than silently replaying it.
+-   **Operate intake & qualification**
 
-The SQLite database is also the join point between intake, settlement, and weight
-publication. It is not a generic shared database service: one `FinalizedIntakeStore`
-owner holds an exclusive filesystem lock while open. Schedule signer runs between
-validator passes or stop the controller cleanly for reconciliation; do not add a second
-writer, copy a live WAL database into place, or remove the lock file to force access.
+    Run `chain-validate`, `standing_cpu_supervisor`, reservation diagnostics, and Policy 24/25 + A + T.
 
-Immutable publications and evidence roots are durable dependencies of standing state.
-Deleting them after a crown can make later settlement reopening or reward projection
-fail closed. Treat retention, backup, and restore as part of consensus
-operations, not log rotation.
+    [Finalized intake loop](chain-loop.md) · [Qualification protocol](qualification.md)
 
-`chain-snapshot` supplies the implemented off-pod recovery format: a SQLite online
-backup, the redacted chain journal, database-referenced worker publications and retained
-qualification artifacts, and only explicitly named sealed inputs. Blobs and the closed
-manifest are digest-bound and reopened after upload. `chain-snapshot-verify` stages and
-semantically reopens them without replacing live state. Models and OCI images are not
-included; object-store privacy, encryption, versioning/object lock, lifecycle, and
-restore-cutover policy remain operator responsibilities.
+-   **Settle & publish weights**
 
-## Failure ownership
+    Configure `weight_offer_service`, `serve-weights`, `follow-weights`, Joint Ingot offers, and testnet drills.
 
-Use the authority boundary to decide who absorbs a failure:
+    [Settlement and weights](settlement-and-weights.md) · [Testnet runbook](testnet.md)
 
-| Failure | Economic treatment | Operator action |
-|---|---|---|
-| Invalid payload, committed-hash mismatch, unsafe archive, attributable qualification violation | Candidate `FAIL` | Retain reason/evidence; no automatic retry |
-| DNS/TLS timeout, publication storage fault, controller crash, excessive baseline drift, missing evidence authority | `NO_DECISION`, retry, or `held` | Repair validator infrastructure, then use the bounded retry/release path |
-| Queue or cohort capacity exceeded | Queue while within policy; otherwise `held` | Add capacity or review the registered bounds; never reorder by fetch completion |
-| Settlement incumbent or journal head changed | Abort/hold; no partial transaction | Reopen current authority and re-plan |
-| Commissioned qualification incumbent differs from the durable evaluation stack | Refused before any lease, request, or GPU action; no candidate signal | Recommission from the current crowned stack |
-| Weight readback missing or divergent | Publication `held`; a hold over an attempt the chain never saw releases itself | Preserve journal, audit chain state, append an explicit release only after review |
-
-Developer-local state and profiler output do not describe production economics and cannot
-replace any durable intake, qualification, settlement, or weight-publication product.
-
-## What the implementation does not claim
-
-- It does not provide a turnkey production arena provider or fleet scheduler.
-- It does not make direct diagnostic execution safe for crownable work.
-- It does not make a single validator's measurement globally trustworthy; validator
-  consensus and deployment policy remain external system concerns.
-- It does not eliminate workload overfitting, GPU/driver vulnerabilities, denial of
-  service, or release-key operational risk.
-- It does not automatically ship a crowned proposal.
-- It does not construct, sign, or serve an Engine release.
-
-Security assumptions and residual risks are detailed in
-[Threat model](../security/threat-model.md) and [Isolation](../security/isolation.md).
+</div>
 
 ## Source anchors
 
-- [Product model](../architecture/product-model.md)
 - [Finalized validator loop](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py)
 - [SQLite intake authority](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py)
-- [Private validator archive](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/archive.py)
+- [Standing CPU supervisor](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/standing_cpu_supervisor.py)
+- [Weight-offer producer](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py)
 - [Arena service contract](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_service.py)
 - [Settlement planner](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py)

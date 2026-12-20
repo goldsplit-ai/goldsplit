@@ -1,153 +1,87 @@
-# What Goldsplit is
+# Core concepts
 
-Goldsplit is an open inference-acceleration system built around a pinned SGLang runtime.
-It uses a permissionless market to discover GPU optimizations, a hostile-code referee
-to measure them, and a separate integration and release process to turn selected work
-into a product.
+Goldsplit is an inference-optimization competition for **vLLM** and **SGLang**.
+Miners submit target-scoped GPU and scheduler bundles, validators evaluate them
+in isolated containers on real workloads, and product maintainers decide
+separately what ever ships to production.
 
-The chain is useful for proposal ordering, attribution, and rewards. It is not a runtime
-dependency of Goldsplit Engine.
+```mermaid
+flowchart LR
+    B["Local bundle<br/>scan · verify · check"] --> E["Encrypted .sealed<br/>X25519 + chain commit"]
+    E --> S["Speed (Policy 24/25)<br/>single lane vs baseline"]
+    S --> A["Audit Role A<br/>eager + KV check"]
+    A --> T["Pristine T<br/>candidate-free quality"]
+    T --> W["Settlement & weights<br/>credit + crown"]
+```
 
-## A useful mental model
+## Targets and slots
 
-Goldsplit is a compiler contest whose winning patches must still pass through a product
-release process. That separation answers three questions that otherwise get mixed
-together:
+A **slot** is the runtime hook a bundle replaces; a **target** assigns economic
+identity in the arena catalog. Each bundle modifies only its declared slots, and
+unrouted calls execute stock runtime code.
 
-- **Who arrived first?** Finalized chain ordering and durable intake answer this.
-- **What was actually faster and faithful?** Validator-owned qualification evidence
-  answers this.
-- **What may run in production?** Review, integration, signing, and release verification
-  answer this.
+| Target | Registered slot families | Runtimes |
+|---|---|---|
+| `forward_pass` | `model`, `model.*` (incl. draft/MTP layers), `logits_processor` | vLLM, SGLang |
+| `prefix_cache` | `tree_cache` (`KVCacheManager` on vLLM; `BasePrefixCache` on SGLang) | vLLM, SGLang |
+| `engine` | All `forward_pass` and `prefix_cache` slots, plus `queue_order`, `batch_policy` (vLLM), and `sglang.*` (SGLang) | vLLM, SGLang |
+| `engine_weights` | All `engine` slots plus `weights` (bundle-supplied weight tensors) | SGLang (weights refused on vLLM) |
 
-## Two systems, three operational surfaces
+See [Slots, targets & ABIs](../miner-guide/slots.md) for exact slot signatures,
+runtime differences, and scheduler-slot pairing rules.
 
-At the highest level, Goldsplit separates the chain-independent product from the
-market that improves it. Inside the market system, the subnet control plane and
-the hostile-code referee remain distinct operational surfaces.
+## Proposal lifecycle
 
-### Goldsplit Engine
+1. **Local checks:** Run `scan` and `verify` on CPU, then `goldsplit check` in
+   the arena container to verify numerical accuracy against stock and CUDA-graph
+   capture on every claimed node and rank.
+2. **Encrypted submission:** `chain-package` and `chain-publish` encrypt the
+   archive with X25519 (`SealedBox`) to the validator's public key as a
+   `.sealed` object (`chain-package`/`chain-publish` refuse plaintext;
+   validator intake can still read legacy plaintext archives). `chain-submit`
+   commits the content hash and HTTPS URL on-chain with a timelock.
+3. **Single-lane speed (Policy 24 / 25):** After reveal, the validator decrypts
+   and verifies the bundle, then runs fresh candidate boots on the entire
+   commissioned lane—one engine (Policy 24) or one prefill/decode pair (Policy
+   25)—against a retained stock baseline measured on that lane.
+4. **Audit Role A and Pristine T:** A registered eager, untimed audit role
+   (**A**) checks per-node outputs and KV cache content. After timed boots exit,
+   a candidate-free pristine reference (**T**) grades output quality so no
+   optimization ever acts as its own quality oracle.
+5. **Settlement and weight credit:** One complete audited PASS qualifies for
+   settlement, which reopens retained evidence to establish a **crown**.
+   Independently of the crown, a PASS earns validator weight credit when it
+   beats the best earlier rewarded PASS on that arena and incumbent by the
+   required margin; see [How rewards work](../miner-guide/incentives.md).
 
-Goldsplit Engine is the chain-independent serving product. Integration into maintained
-source, release signing, and serving are maintainer decisions outside this repository,
-which contains no release tooling. Miner URLs, wallets, chain state, and the live
-evaluation incumbent are not serving dependencies.
+## Proposals, crowns, and stacks
 
-### The subnet and referee
+This repository tracks two objects: a **proposal** (one target-scoped bundle
+delta) and a **crown** (retained measurement evidence from one complete audited
+PASS). Integration into maintained source and serving releases are separate
+authorities outside this repository; see the
+[product model](../architecture/product-model.md).
 
-The subnet is a market for proposals. The referee is the measurement system that:
-
-1. preserves finalized proposal priority;
-2. fetches and republishes hostile bytes immutably;
-3. rejects invalid, unregistered, and copied work without creating economic authority;
-4. evaluates each admitted proposal as one exact marginal substitution;
-5. retains and reopens the evidence;
-6. reopens the complete audited qualification before settlement; and
-7. projects rewards for active, verifiable contributions.
-
-The referee may update the untrusted evaluation incumbent. It cannot update a signed
-serving release.
-
-## The two objects
-
-A **proposal** is hostile input: a miner asks the validator to evaluate one target-scoped
-delta. A **crown** is retained measurement evidence that one complete audited
-qualification improved one registered arena and target. Integration into maintained
-source, release, and serving are separate authorities outside this repository; the
-[product model](../architecture/product-model.md) is the normative statement of each.
-
-No transition is implicit. In particular, a crown is not permission to run miner source
-in production.
-
-## A proposal, worked end to end
-
-Suppose a miner profiles a published arena and finds that the MLP blocks are on the
-critical path. They build a source-only bundle that names `model.layers.*.mlp` under
-the `forward_pass` target and declares that it applies to BF16 calls on `sm90`.
-
-1. Locally, `scan` checks the tree without importing the candidate, and `verify` imports
-   each entry in a fresh child process and checks its signature. `check`, in the
-   published arena image, binds the node in a real engine and audits every sampled call
-   against the stock module. These are development checks, so even a clean GPU result
-   does not establish priority or a win.
-2. The miner packages the tree. The proposal identity is a SHA-256 over the sorted
-   identity-bearing relative paths and bytes, not over gzip timestamps or archive
-   compression. They host that archive on public HTTPS and commit the hash and URL with
-   a hotkey-signed timelock submission.
-3. After finalized reveal, the validator fetches the archive, safely extracts it,
-   recomputes the hash, republishes an immutable tree, and resolves the claimed target
-   against the active catalog. It observes the actual proposal features rather than
-   trusting the manifest to grant itself permissions.
-4. Version-3 qualification measures every candidate under speed policy 24 (single
-   engine) or 25 (prefill/decode engine pair): one engine or pair at a time owns
-   the whole commissioned lane, and fresh candidate boots
-   replay the sealed agent workload against a retained stock reference measured
-   on that lane. A registered eager, untimed audit role
-   (**A**) then checks the candidate delta; after the timed candidate boots are
-   torn down, the pristine reference (**T**) supplies candidate-free quality
-   evidence, beside A on a prefill/decode lane.
-5. One complete audited PASS becomes `qualified` and eligible for settlement.
-   Settlement reopens its retained evidence and may create the target crown;
-   it does not schedule another qualification.
-6. Independently of the crown, the PASS earns credit for the miner's hotkey if it
-   beats the best earlier rewarded PASS against the same arena and incumbent by the
-   required margin. The active incentive policy determines how that credit
-   contributes to the validator's weight vector, which a separate publisher later
-   submits and confirms on-chain. Product integration remains a separate maintainer
-   decision. See [How miners earn rewards](../miner-guide/incentives.md).
-
-If the implementation is wrong at step 1, the miner changes the bundle. If its HTTPS
-server times out at step 3, the validator may retry the same identity. If the candidate
-is slower at step 4, that exact identity fails; a revised kernel is a new proposal. This
-is why the last authoritative lifecycle state matters more than the last local command.
-
-## Slots, targets, and engines
-
-These terms describe different layers:
-
-- A **slot** is the address a manifest row replaces: a node address such as
-  `model.layers.*.mlp`, or `tree_cache` for the prefix cache.
-- A **target** assigns economic identity: `forward_pass` for model nodes,
-  `prefix_cache` for the cache.
-- A **materialized engine** is the complete content-addressed tree executed for an arm.
-
-The candidate engine can contain the full incumbent stack, but the validator constructs
-it. The miner contributes only the selected delta.
-
-The distinction also explains fallback. A narrowly specialized proposal does not replace
-the entire engine. For a live call outside its declared capability domain, stock SGLang
-serves the call. That is safe, but an implementation which never routes onto material
-arena calls cannot contribute measurable speedup.
-
-## One stack and a reference
-
-The referee's `EvaluationStackManifest` may carry crowned but unintegrated hostile
-proposals and runs only inside isolation; the pristine `ReferenceManifest` contains no
-proposal and never competes for speed, so the fastest current proposal is never its own
-correctness oracle. See [Stacks and manifests](../architecture/stacks.md).
+During evaluation, the validator builds the candidate engine from a **candidate
+evaluation stack** (the active incumbent plus the candidate delta, run only
+inside isolation) while keeping the **pristine reference stack** strictly
+candidate-free; see [Stack manifests](../reference/stack-manifests.md).
 
 ## Authority levels
 
-Goldsplit exposes contributor diagnostics that do not create crowns:
+Local commands share code with the harness, but authority comes from the
+validator's sealed identities, no-egress isolation, and retained evidence:
 
-- `scan` checks static policy without loading a bundle;
-- `verify` imports each entry and checks its signature, without running it;
-- `check`, in the published arena image, audits the bundle against stock in a real
-  engine and checks captured execution; and
-- contributor-controlled matched A/B profiling can investigate full-engine behavior and
-  throughput without producing validator evidence.
-
-Production authority begins only after finalized intake, immutable publication, a closed
-arena service, isolated qualification, retained evidence, and audited qualification.
-See [Proposal to release](../architecture/pipeline.md) for the complete sequence.
-
-Use this rule when reading the rest of the documentation: a command is not authoritative
-merely because it performs similar math. Authority comes from the identities, isolation,
-policies, evidence, and audited qualification bound to the production path.
+| Command / stage | Where it runs | What it proves | Creates crown or weight? |
+|---|---|---|---|
+| `goldsplit scan` | Local CPU (no import) | Valid `manifest.toml`, static policy clean, advisory Triton/weights checks | No |
+| `goldsplit verify` | Local CPU (child process) | Entrypoints import cleanly and match slot call signatures | No |
+| `goldsplit check` | Arena GPU container | Per-node numerical audit against stock and CUDA-graph capture | No |
+| Validator qualification | Validator no-egress OCI lane | End-to-end speed (Policy 24/25), Audit A, Pristine T, retained evidence | Yes (via settlement) |
 
 ## Read next
 
-- [See why miners participate and how rewards work](../miner-guide/incentives.md)
-- [Run the CPU quickstart](quickstart.md)
-- [Understand the product model](../architecture/product-model.md)
-- [Choose a registered target](../miner-guide/slots.md)
+- [Local quickstart](quickstart.md) — install on CPU and run `scan`, `verify`, and `pytest`
+- [How rewards work](../miner-guide/incentives.md) — credit formula, margins, and Ingot splits
+- [Slots, targets & ABIs](../miner-guide/slots.md) — exact signatures for vLLM and SGLang slots
+- [Evaluation pipeline](../architecture/pipeline.md) — full state transitions from reveal to settlement

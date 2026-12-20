@@ -1,51 +1,42 @@
 # CLI reference
 
-The CLI is a thin operator and contributor surface over Goldsplit's typed APIs. A
-command's output has only the authority listed here; human-readable output is not a
-qualification, settlement, or release receipt.
+Run every Goldsplit contributor, submission, and validator command through `python -m goldsplit.cli` (or the installed `goldsplit` script). Use module invocation on GPU hosts so spawned SGLang and vLLM worker processes inherit the entry guard.
 
 ```bash
 python -m goldsplit.cli <command> [options]
 python -m goldsplit.cli <command> --help
 ```
 
-Use module invocation on GPU hosts because SGLang starts child processes. The
-installed `goldsplit` console script resolves to the same parser.
-
 ## Command inventory
 
 | Command | Audience | Authority | Purpose |
 |---|---|---|---|
-| `compat` | operator | diagnostic | Check the installed SGLang seam surface against the pin |
-| `chain-compat` | operator | diagnostic | Check the installed Bittensor SDK surface without chain access |
-| `scan` | contributor | local gate | Parse a bundle and apply recursive static policy |
-| `verify` | contributor | local gate | Scan and import/signature smoke for node bundles |
-| `check` | contributor | GPU diagnostic | Run the production node binder, eager audit and captured execution in the published image |
-| `explain` | all | read-only | Say in plain language what an evaluation product records about a bundle |
-| `chain-package` | contributor | packaging | Build a canonical archive and print its content hash |
-| `chain-publish` | contributor | object-store mutation | Package, publish, and anonymously verify a content-addressed proposal archive |
-| `chain-submit` | contributor | chain mutation | Commit a bundle hash and HTTPS fetch location through timelock reveal |
-| `chain-status` | all | read-only | Inspect public subnet, registration, and reveal state |
-| `chain-reservation-status` | validator operator | read-only private diagnostics | Explain one retained reservation without taking the validator write lock |
-| `chain-miner-report` | validator operator | read-only private diagnostics | Report every retained submission for one miner hotkey with its stated cause and next step |
-| `chain-evaluation-lease` | validator operator | one-shot evaluation lease transition | Preview, claim, or requeue store-selected work from sealed file authority |
-| `chain-register` | operator | chain mutation | Burn-register a hotkey and run the SDK preflight |
-| `chain-validate` | validator | production intake | Consume finalized reveals; a deployment may inject qualification services |
-| `chain-snapshot` | validator | private object-store mutation | Publish and reopen a consistent validator recovery snapshot |
-| `chain-snapshot-verify` | validator | recovery verification | Download and semantically reopen one snapshot, optionally into fresh staging |
-| `chain-release-hold` | validator | durable state transition | Return one held or no-decision reservation to its queue under a stated reason |
-| `set-weights` | signer | production control plane | Reconcile the journaled V1 projection, including bounded burn bootstrap/watch operation, or run the subnet-owner burn bypass |
-| `mint-push-credentials` | operator | weight-share push auth | Create/rotate HMAC secrets for eval → serve-weights |
-| `mint-weight-gateway` | operator | weight-share deploy | Create a dedicated HTTP authority wallet (and optional push credentials) for serve-weights |
-| `serve-weights` | weights gateway | peer weight distribution | Serve/store the offer; optional authenticated PUT from eval |
-| `follow-weights` | signer | peer weight publication | Fetch the shared offer and publish through the commit-reveal reconciler |
-| `model-provision` | validator operator | production artifact | Seal model bytes into a content-addressed publication and receipt |
+| `compat` | operator | diagnostic | Check installed SGLang or vLLM (`vllm:<ver>`) seams against the exact pin |
+| `chain-compat` | operator | diagnostic | Check the installed Bittensor SDK API without connecting to chain |
+| `scan` | miner | local gate | Validate `manifest.toml`, static Python/tree policy, Triton heuristic, and `weights` tensors |
+| `verify` | miner | local gate | Run `scan` plus fresh-process import and signature smoke checks |
+| `check` | miner | GPU diagnostic | Run production binder, eager audit, and CUDA-graph capture in the arena image |
+| `explain` | all | read-only | Render an evaluation product, worker log, or failed run directory in plain language |
+| `chain-package` | miner | packaging | Build a canonical NaCl-encrypted `.sealed` archive and print its tree `content_hash` |
+| `chain-publish` | miner | object-store mutation | Encrypt, upload to miner S3-compatible storage, and verify exact ciphertext over HTTPS |
+| `chain-submit` | miner | chain mutation | Commit bundle `content_hash` and HTTPS URL on-chain via timelock reveal |
+| `chain-status` | all | read-only | Inspect public subnet block, registrations, permits, and revealed submissions |
+| `chain-register` | operator / miner | chain mutation | Run `burned_register` for a hotkey and execute SDK preflight |
+| `chain-reservation-status` | validator | read-only diagnostics | Inspect one durable reservation without taking the intake write lock |
+| `chain-miner-report` | validator | read-only diagnostics | Report every retained submission for one miner hotkey with outcomes and causes |
+| `chain-evaluation-lease` | validator | one-shot lease op | Preview, claim, or requeue FIFO evaluation leases from a sealed JSON config |
+| `chain-validate` | validator | production intake | Finalized reveal intake, private fetch/decryption, publication, and copy checks |
+| `chain-snapshot` | validator | private backup | Publish a consistent online SQLite, evidence, and publication snapshot to S3 |
+| `chain-snapshot-verify` | validator | recovery check | Download and semantically reopen one snapshot, optionally into fresh staging |
+| `chain-release-hold` | validator | durable state op | Return one `held` or `no_decision` reservation to its queue with a stated reason |
+| `set-weights` | signer | weight publication | Reconcile journaled V1 weights, including journaled all-uncrowned burn bootstrap |
+| `mint-push-credentials` | operator | push auth | Create or rotate HMAC credentials for `weight_offer_service` → `serve-weights` |
+| `mint-weight-gateway` | operator | gateway setup | Create a dedicated HTTP signing hotkey (and optional push credentials) for `serve-weights` |
+| `serve-weights` | gateway | weight distribution | Serve permit-gated signed weight offers over HTTP from a swappable object store |
+| `follow-weights` | signer | peer weight publication | Fetch signed current weights and publish via the commit-reveal reconciler |
+| `model-provision` | validator | arena artifact | Seal an exact model directory into a content-addressed tree and receipt |
 
-There is no local command that grants qualification or settlement authority. Complete
-engine qualification begins at the deployment-injected arena boundary; a local evaluator
-or JSON ledger is not an alternate production interface.
-
-## Contribution commands
+## Miner development
 
 ### `scan`
 
@@ -53,21 +44,7 @@ or JSON ledger is not an alternate production interface.
 python -m goldsplit.cli scan path/to/bundle
 ```
 
-Loads `manifest.toml` as data and recursively applies the Python policy to declared and
-vendored `.py` files. Manifest-declared CUDA sources are admitted as a separate
-reviewed-build tier; `.patch`/`.diff` files, undeclared executable files, binaries, and symlinks
-are rejected. Static scanning is defense in depth; a clean result does not make contribution
-code trusted.
-
-`scan` also runs a separate Triton compilability heuristic over each declared
-op source. A known host-only helper inside `@triton.jit` prints
-`BROKEN KERNEL` and makes this local command exit 2. That is deliberately not a
-production verdict: Triton compiles each kernel only when first invoked, and the
-static heuristic cannot tell whether a flagged helper is reachable from the
-declared entry. In the retained 2026-08-18 corpus it also flagged dead kernels
-inside bundles that had demonstrably compiled. Only sandboxed execution of the
-reachable entry can support an attributable compile `FAIL`; treat the local
-finding as an inexpensive reason to inspect or fix the source before submission.
+Parses `manifest.toml` as data, recursively scans `.py` sources and tree allowlist rules (rejecting symlinks, binaries, `.patch`/`.diff`), validates declared `weights` `.safetensors` files (`entry_weights.check`), and runs an advisory Triton `@triton.jit` check (exits `2` on known host-only helpers inside a kernel). Local check only; see [Bundle & manifest schema](manifest-schema.md).
 
 ### `verify`
 
@@ -75,11 +52,7 @@ finding as an inexpensive reason to inspect or fix the source before submission.
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-Scanning and a fresh-process import/signature smoke establish that declared
-entry and prepare functions can be resolved. No model, fake
-module or synthetic forward result is used. Preparation, numerics and CUDA
-graph behavior need `check` in the arena image. A wrong node implementation
-can pass this interface check.
+Runs `scan`, then spawns a fresh child process to import declared modules and check `entry` / optional `prepare` signatures. Runs no model or forward math; use `check` for numerics and CUDA graphs.
 
 ### `check`
 
@@ -89,25 +62,16 @@ python -m goldsplit.cli check /bundles/my_bundle \
   --requests /arena/development-requests.json --output /work/check-001
 ```
 
-Run inside the published arena image with the exact model and GPU topology.
-The requests file is a nonempty JSON array of `Engine.generate` keyword-argument
-objects. The command preserves the supplied engine configuration for the graph
-pass and uses a separate eager engine for the audit. Logs and raw per-address,
-per-rank receipts remain under the new output directory even on failure.
+Runs inside the published arena image for either SGLang or vLLM (`engine_env.GOLDSPLIT_ENGINE_BACKEND=vllm`). Executes an eager audit pass first (early-stopping on gross mismatch) and then a fresh graphs-on pass verifying captured execution on every claimed node and rank. Exit codes: `0` pass, `2` fail/error, `3` incomplete (`NO_DECISION`).
 
-`--timeout-seconds` defaults to 1,800 per engine including load;
-`--minimum-audit-windows` defaults to four per address/rank and `--seed` to 7.
-Use the arena's published development values. A failed or under-covered audit
-stops before graph execution. Exit 0 means the diagnostic passed, 2 is failure
-or execution error, and 3 is `NO_DECISION` from incomplete audit coverage.
-During the audit, a well-formed receipt proving a gross numerical mismatch stops
-the engine and its child ranks early with `FAIL` (exit 2). Logs and raw receipts
-remain in the output directory. Clean or incomplete evidence never ends a run
-early as `PASS`; the command does not shorten the supplied request list.
+| Option | Default | Notes |
+|---|---|---|
+| `--model`, `--engine-config`, `--requests`, `--output` | required | Local model dir, published engine options JSON, `Engine.generate` JSON array, new output dir |
+| `--audit-row-floor-ppm` | `20000` | Arena's sealed node-audit row floor (`150000` for Qwen4 35B on H100) |
+| `--minimum-audit-windows` | `4` | Minimum audit windows per claimed address and rank |
+| `--seed` / `--timeout-seconds` | `7` / `1800` | Shared audit seed; per-engine wall bound including load |
 
-This command uses the serving binder and audit; it does not produce an
-end-to-end quality verdict, speed claim, qualification or crown. See the
-[miner walkthrough](../miner-guide/your-first-kernel.md#6-move-to-the-matching-gpu-environment).
+Local check only; validator qualification decides speed and quality. See [Your first kernel](../miner-guide/your-first-kernel.md) and [Qwen4 & example kits](../miner-guide/examples.md#qwen4-on-a-single-h100).
 
 ### `explain`
 
@@ -117,202 +81,89 @@ python -m goldsplit.cli explain collected-result.json --log worker-stderr.log
 python -m goldsplit.cli explain --evidence-dir retained-failed-run/
 ```
 
-Renders one evaluation product — or a validator's collected result, which
-embeds it — as plain language: whether the kernel ran, whether it was correct,
-and whether it was faster, with the disqualifying fact stated before any
-number. What the GPUs did comes from the product's `qualification.execution`
-artifact when the run published one; `--log` supplies a retained worker stderr
-for runs that did not, and is the only source of the per-shape kernel trace.
-When a failed run produced no product, `--evidence-dir` reads its retained
-`*.stderr` artifacts directly and reports the candidate bundle hash, source
-file, line, callable phase, exception, affected GPU/ranks, and failing call
-chain.
+Prints a plain-language verdict for a qualification product or collected result, stating any disqualifying fact before numbers. Pass `--log` for per-shape kernel traces from retained worker stderr, or `--evidence-dir` to diagnose failed runs that emitted no product. See [Troubleshooting & failures](../miner-guide/diagnostics.md).
 
-## Submission commands
+## On-chain submission
 
-### Package
+### `chain-package`
 
 ```bash
-python -m goldsplit.cli chain-package path/to/bundle --out bundle.tar.gz
+python -m goldsplit.cli chain-package path/to/bundle --out bundle.sealed
 ```
 
-The command writes one canonical wrapper archive and prints the deterministic content
-hash of the extracted bundle tree. Host the exact archive at a stable HTTPS URL. The URL
-is transport; the hash is proposal identity.
+Builds the canonical archive, prints the plaintext tree `content_hash`, and **always encrypts** the archive with NaCl `SealedBox` (`goldsplit-sealed-v1\0`) so public hosting never exposes plaintext source. Never falls back to plaintext.
 
-### Publish
+| Option / Env | Default | Notes |
+|---|---|---|
+| `--out` | `<bundle>.tar.gz` | Output path for the encrypted `.sealed` wire bytes |
+| `--encrypt-for` | published key | Validator X25519 hex public key; falls back to `GOLDSPLIT_BUNDLE_PUBLIC_KEY` or HTTPS `GOLDSPLIT_BUNDLE_KEY_URL` (`https://dash.goldsplit.ai/api/bundle-encryption-key`) |
+
+### `chain-publish`
 
 ```bash
-set -a
-source .env
-set +a
-
 python -m pip install -e ".[object-store]"
-python -m goldsplit.cli chain-publish path/to/bundle \
-  --out bundle.tar.gz
+python -m goldsplit.cli chain-publish path/to/bundle --out bundle.sealed
 ```
 
-The command reads `GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID`,
-`GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY`, and
-`GOLDSPLIT_OBJECT_STORE_BUCKET`. It uses generic S3 by default. Set
-`GOLDSPLIT_OBJECT_STORE_ENDPOINT_URL` for any S3-compatible service; that endpoint
-selects the service without a provider name and defaults to path-style
-addressing. `GOLDSPLIT_OBJECT_STORE_REGION` and
-`GOLDSPLIT_OBJECT_STORE_ADDRESSING_STYLE` override its signing region and URL
-style. Only the `GOLDSPLIT_OBJECT_STORE_*` names are read.
-`GOLDSPLIT_OBJECT_STORE_PROVIDER=hippius` and `minio` are optional presets,
-not validator protocol identities. The miner's credentials authorize the
-upload only; they are not written into the archive, URL, on-chain payload, or
-validator configuration.
+Packages, encrypts with NaCl `SealedBox`, uploads to miner-owned S3-compatible storage at `<prefix>/<content_hash>/<ciphertext_sha256>.sealed`, makes the object publicly readable, and verifies exact ciphertext bytes anonymously over HTTPS using the production fetcher.
 
-The object key defaults to the stable storage-compatibility prefix
-`goldsplit/miner-bundles/sha256/<content_hash>.tar.gz`; the prefix is not rewritten
-as product branding. Publication refuses an
-existing object that does not extract to the same committed hash, makes the
-object anonymously readable, and verifies the resulting URL with the same
-production HTTPS fetcher used by validator intake. `--dry-run` packages and
-prints the planned key and URL without a remote change. `--create-bucket` is an
-explicit bucket mutation; otherwise the miner must create the bucket first.
-Custom S3-compatible services use `--object-store-endpoint` and optionally
-`--object-store-region` / `--object-store-addressing`; a known
-`--object-store-provider` preset merely fills those defaults. Public validator
-URLs must still resolve to canonical HTTPS.
+| Option / Env | Default | Notes |
+|---|---|---|
+| `--encrypt-for` | published key | Same validator recipient key resolution as `chain-package` |
+| `--object-store-bucket` / `GOLDSPLIT_OBJECT_STORE_BUCKET` | required | Miner-owned bucket (`--create-bucket` creates if absent) |
+| `--object-store-prefix` | `goldsplit/miner-bundles/sha256` | Content-addressed object prefix |
+| `--object-store-provider` / `--object-store-endpoint` / `--object-store-region` / `--object-store-addressing` | `s3` / unset / unset / `auto` | Presets: `s3`, `hippius`, `minio`; env `GOLDSPLIT_OBJECT_STORE_{PROVIDER,ENDPOINT_URL,REGION,ADDRESSING_STYLE}`; custom endpoint selects any S3-compatible host |
+| `--object-store-access-key` / `--object-store-secret-key` | env | Reads `GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY`, falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` |
+| `--public-base-url` | derived from bucket/endpoint | Optional canonical HTTPS bucket or CDN base URL |
+| `--verify-timeout` / `--dry-run` | `60`s / off | Anonymous HTTPS verification bound (`(0, 600]`); `--dry-run` prints planned key/URL without uploading |
 
-### Submit
+### `chain-submit`, `chain-status`, and `chain-register`
 
 ```bash
 python -m goldsplit.cli chain-submit path/to/bundle \
-  --url https://artifacts.example/bundle.tar.gz \
-  --network <network> --netuid <netuid> \
-  --wallet <wallet> --hotkey <miner-hotkey> \
-  --blocks-until-reveal 10
+  --url https://bucket.example/.../<ciphertext_sha256>.sealed \
+  --network <network> --netuid <netuid> --wallet <wallet> --hotkey <miner> \
+  --blocks-until-reveal 10 [--dry-run]
+
+python -m goldsplit.cli chain-status --network <network> --netuid <netuid> [--wallet <w> --hotkey <h>]
+python -m goldsplit.cli chain-register --network <network> --netuid <netuid> [--wallet <w> --hotkey <h>]
 ```
 
-`chain-submit` re-hashes the local bundle before constructing the v1 payload. Use
-`--dry-run` to print it without signing. Full commands:
-[Submitting a proposal](../miner-guide/submitting.md#step-by-step-commands).
-Intake enforces a per-hotkey limit of one evaluated submission per registered
-hotkey (infrastructure faults do not spend the hotkey; GPU evaluation is funded
-via Gamma).
+`chain-submit` re-hashes the local tree and commits the canonical 1,024-byte v1 JSON payload (`--dry-run` prints without signing). `chain-status` reads public subnet registrations, permits, and revealed commitments. `chain-register` executes `burned_register` and SDK preflight. See [Submit on-chain](../miner-guide/submitting.md).
 
-### Inspect public chain state
+## Validator intake and diagnostics
+
+### `chain-validate`
 
 ```bash
-python -m goldsplit.cli chain-status \
+python -m goldsplit.cli chain-validate \
   --network <network> --netuid <netuid> \
-  --wallet <wallet> --hotkey <hotkey>
+  --intake-db chain_intake/intake.sqlite3 [--interval 12 | --once]
 ```
 
-The wallet arguments add registration information. This command does not expose the
-validator's private intake, qualification, or settlement database.
-
-### Register a hotkey
-
-```bash
-python -m goldsplit.cli chain-register \
-  --network <network> --netuid <netuid> \
-  --wallet <wallet> --hotkey <hotkey>
-```
-
-This is a chain mutation and may burn registration cost. It checks for existing
-registration first, then runs the SDK preflight.
-
-## Validator commands
+Intake-only loop (holds no wallet and runs no qualification or settlement): reads finalized reveals, reserves canonical arrival order (`max_evaluated_per_hotkey = 1`), fetches and decrypts `.sealed` archives into `--private-root`, publishes immutable worker trees under `--publication-root`, reconciles miner and `validator_reference` copies, and appends redacted records to `--audit-log`. Qualification and settlement run in `python -m goldsplit.chain.standing_cpu_supervisor`; see [Standing CPU supervisor](../validator-guide/chain-loop.md#standing-cpu-supervisor).
 
 ### `chain-reservation-status`
-
-Run this command on the CPU validator host while `chain-validate` is running:
 
 ```bash
 python -m goldsplit.cli chain-reservation-status \
   --intake-db /srv/goldsplit/state/intake.sqlite3 \
-  --audit-log /srv/goldsplit/state/chain-audit.jsonl \
-  --reservation-id <64-HEX-RESERVATION-ID>
+  --reservation-id <64-HEX-ID> [--audit-log chain-audit.jsonl] [--json]
 ```
 
-`--content-hash` and `--miner-hotkey` are alternative exact selectors. The command
-refuses either selector when it matches more than one row; use the reservation ID to
-remove that ambiguity. Add `--json` for a machine-readable support record.
+Opens SQLite read-only without taking the intake write lock. Selectors: `--reservation-id`, `--content-hash`, or `--miner-hotkey` (exact match; refuses ambiguous multi-row matches). Redacts URLs, private paths, and raw exceptions. See [Operator reservation diagnostics](../validator-guide/chain-loop.md#operator-reservation-diagnostics).
 
 ### `chain-miner-report`
-
-Answers the question a miner actually asks — what happened to everything I sent —
-which `chain-reservation-status` cannot, because it refuses a selector matching
-more than one row:
 
 ```bash
 python -m goldsplit.cli chain-miner-report \
   --intake-db /srv/goldsplit/state/intake.sqlite3 \
   --miner-hotkey <SS58> \
-  --remote-spool-root /srv/goldsplit/remote-worker
+  --evidence-root /srv/goldsplit/evidence \
+  --remote-spool-root /srv/goldsplit/remote-worker [--json]
 ```
 
-Each submission is reported with its typed outcome, the persisted reason code, a
-stated cause, and a next step. Reasons that are not the candidate's fault —
-queue-window expiry and validator-side infrastructure holds — say so explicitly
-rather than reading as a verdict. Add `--json` for the machine-readable record.
-
-Pass `--evidence-root <dir>` (repeatable, one per worker generation) to reopen
-the retained qualification evidence behind each attempt. The report then renders
-what the attempt measured and, when that evidence carries a
-`qualification.execution` artifact, what every GPU did with the kernel: whether
-it loaded, how often each slot was called, whether those calls were inside the
-CUDA graph the timed reads replay, whether it raised, and why any call routed
-to SGLang's kernel instead. An attempt whose store is not configured is reported
-as not retained rather than omitted.
-
-Pass `--remote-spool-root <dir>` once per retained worker epoch to join the
-immutable lease/recovery history with request transport events and the result's
-request-scoped `worker_log`. That artifact contains adapter phases and the
-bounded engine/native output routed to OCI stderr, plus sidecar identity for
-every OCI lifetime in the request. A crash report therefore names the last completed
-phase, observed component, exception chain, file and line, and retained raw-log
-hash without searching VM or pod logs.
-
-The submissions dashboard consumes this same reader. Its detail drawer shows the
-plain-English explanation and offers one raw `.log` containing the exact
-request-scoped adapter diagnostics and retained OCI diagnostic streams. The OCI
-worker reserves stdout for framed protocol and redirects ordinary Python/native
-stdout into that retained stream. Section headers mark missing or truncated bytes;
-a bounded prefix is never labeled complete.
-
-A candidate-owned load or invocation error is retained as its own qualification
-failure product. With the corresponding `--evidence-root`, this command prints
-the offending reservation and candidate arm, exact error, and diagnostic
-stream hash. Fresh registered qualification binds one target, so a
-proved candidate exception is terminal `FAIL` without a retry or a cohort guess.
-
-The report never derives a decision. A row carrying no typed decision is reported
-as having none. It reads the same durable rows through the same read-only
-snapshot and redaction helpers as `chain-reservation-status`, so the two views
-cannot disagree about a verdict.
-
-### `chain-reservation-status` internals
-
-The command opens the live WAL database read-only and takes one consistent SQLite read
-snapshot. It does not acquire the `FinalizedIntakeStore` process lock, mutate a row, or
-interrupt the intake daemon. Its queue position is a position among work that is
-actually selectable in finalized arrival order, and active qualification is reported
-as active rather than assigned a fictitious queue rank. Work held by an active remote evaluation lease is
-reported as `leased`, is excluded from waiting position and depth, and includes the
-lease ID, stage, generation, cohort position, and expiry block. The private worker
-owner is not printed.
-
-Human and JSON output omit the submitted URL, private publication paths, evidence-root
-paths, and raw exception text. A redacted reason includes its digest so an operator can
-correlate it with private incident material without disclosing that material. The
-record includes the finalized arrival key, qualification
-decisions and artifact references, retained settlement qualification references, and
-whether referenced evidence is available on the host.
-
-This is an evidence reader, not a promise that every historical failure has complete
-evidence. Some infrastructure `NO_DECISION` paths in the current durable schema retain
-only a failure digest. Those rows are labeled
-`qualification_failure_retained_by_digest_only`; the digest proves which failure
-product was recorded but cannot reconstruct its contents. Do not turn such a row into a
-candidate `FAIL` or invent a cause. See the
-[operator diagnostics procedure](../validator-guide/chain-loop.md#operator-reservation-diagnostics)
-for the exact support interpretation and current retention boundary.
+Lists every retained submission for `--miner-hotkey` with its typed outcome, reason code, stated cause, and next step (reading the same read-only snapshot helpers as `chain-reservation-status`). Repeatable `--evidence-root` reopens `qualification.execution` artifacts showing per-rank load, call counts, CUDA-graph capture, and stock routing across both SGLang and vLLM; repeatable `--remote-spool-root` joins lease/transport history and request-scoped `worker_log` crash diagnostics.
 
 ### `chain-evaluation-lease`
 
@@ -321,341 +172,105 @@ python -m goldsplit.cli chain-evaluation-lease \
   --config /srv/goldsplit/sealed/evaluation-lease.json preview
 ```
 
-The owner-controlled JSON file is the sole authority for the absolute intake database
-path, exact intake policy and chain scope, owner, stage, lease duration, qualification
-cohort maximum, and bounded lock-retry policy. The command has no environment fallback
-or target, model, hotkey, netuid, mission, endpoint, or path default.
+One-shot store operator driven solely by `--config <ABS_JSON>` (no env fallbacks or path defaults):
 
-Each invocation performs exactly one operator request and exits. It is not an
-evaluation worker, daemon, or scheduler.
-
-The operations are `preview`, `claim`, and
-`requeue-expired --authority <SEALED_JSON>`. Preview is non-mutating. Claim
-ordering, qualification cohorts, lease generation, and
-the finalized block clock remain owned by `FinalizedIntakeStore`; every other
-lease transition is recovery-owned, so there is no operator heartbeat or
-release. This command does not evaluate or settle work.
-Every success prints canonical JSON bound to the retained finalized cursor.
-
-`requeue-expired` is the narrow validator-downtime recovery. Its owner-only
-authority file must use the closed
-`goldsplit-validator-downtime-requeue-authority-v1` schema, the exact reason
-`validator_worker_unavailable`, a nonempty reservation-ID cohort, and a disjoint
-list of retained-result reservation IDs. It atomically restores only exact
-expired rows that retain a worker publication to the `published` queue and
-starts a fresh finalized-block SLA without erasing prior evidence. One ordinary
-refresh is allowed if the cohort expires again; a further refresh requires the
-authority to set the explicit boolean `allow_repeat_refresh`. This is not a
-generic resurrection or a way to rerun a favorable terminal result.
-
-For claim, the durable store mutation and canonical JSON emission are not one
-transaction. A process or output failure after the store commits can therefore
-leave the result ambiguous. Claim has no process-level idempotency promise:
-inspect the authoritative durable lease state before deciding whether to issue
-another exact operation.
-
-### `chain-validate`
-
-The stock entrypoint supports complete finalized intake without a GPU service:
-
-```bash
-python -m goldsplit.cli chain-validate \
-  --network <network> --netuid <netuid> \
-  --once
-```
-
-Intake mode persists finalized order, hardened fetch and re-hash results, private
-retention, immutable worker publication, and copy disposition. Storage and loop controls
-are `--intake-db`, `--private-root`, `--publication-root`, `--audit-log`,
-`--interval`, and `--once`. Admission enforces the `IntakePolicy` per-hotkey limit
-(default one evaluated submission per registered hotkey; infrastructure faults never
-spend the hotkey). The audit file is a redacted, fsynced JSONL chronology;
-it does not contain URLs, hotkeys, candidate bytes, or exception messages, and it does
-not replace SQLite as transition authority.
-
-Copies of public reference bundles appear as `validator_reference` rejections
-in the audit journal. Miner-to-miner copies retain the predecessor reservation
-digest. The standing supervisor
-(`python -m goldsplit.chain.standing_cpu_supervisor`) owns qualification
-and settlement against a commissioned `ArenaService`. See
-[Standing CPU supervisor](../validator-guide/chain-loop.md#standing-cpu-supervisor).
-
-### `chain-snapshot` and `chain-snapshot-verify`
-
-Install the optional S3 client on the validator host, then publish a private snapshot:
-
-```bash
-python -m pip install -e ".[object-store]"
-
-goldsplit chain-snapshot \
-  --intake-db chain_intake/intake.sqlite3 \
-  --audit-log chain_intake/chain-audit.jsonl \
-  --object-store-bucket <PRIVATE_BUCKET> \
-  --object-store-endpoint <S3_COMPATIBLE_HTTPS_ENDPOINT> \
-  --object-store-region <SIGNING_REGION> \
-  --sealed-input qualification-inputs=/srv/goldsplit/sealed-inputs
-```
-
-Credentials come from `GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID` and
-`GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY` (or the equivalent flags). Generic S3 is
-the default. `--object-store-provider hippius` or `minio` is only a convenience
-preset for endpoint, region, and addressing defaults; a custom endpoint needs no
-provider name. Archive keys default below the stable private
-`goldsplit/validator-archive/v1` compatibility prefix, overridable with
-`GOLDSPLIT_VALIDATOR_ARCHIVE_PREFIX` or `--object-store-prefix`.
-
-The command uses SQLite's online backup API and uploads digest-addressed blobs plus
-a closed snapshot manifest. It automatically includes:
-
-- the consistent SQLite image and redacted audit journal;
-- every immutable worker publication referenced by the database;
-- each retained qualification artifact referenced by
-  `settlement_qualifications`; and
-- only sealed-input roots explicitly named with repeatable
-  `--sealed-input NAME=PATH`.
-
-It does not discover or upload models, OCI images, wallets, credentials, caches,
-unredacted logs, or unrelated evidence directories. Use a private bucket—or an
-explicitly policy-isolated private prefix—not the anonymous miner-publication
-namespace. Bucket encryption, versioning/object lock, lifecycle, and access policy
-remain deployment responsibilities.
-
-Verify every scheduled backup with a temporary semantic reopen:
-
-```bash
-goldsplit chain-snapshot-verify \
-  --manifest-key <KEY_PRINTED_BY_CHAIN_SNAPSHOT> \
-  --object-store-bucket <PRIVATE_BUCKET> \
-  --object-store-endpoint <S3_COMPATIBLE_HTTPS_ENDPOINT> \
-  --object-store-region <SIGNING_REGION>
-```
-
-Add `--restore-root /fresh/private/staging/path` for a retained restore drill.
-The destination must not exist. Restore verifies the SQLite image, audit journal,
-worker publication receipts/content hashes, and evidence references, then writes a
-private `restore-map.json`. It never replaces the live database or original
-absolute evidence/publication paths. The staged database and restored files become
-authoritative only through a separately reviewed recovery cutover.
+| Subcommand | Behavior |
+|---|---|
+| `preview` | Read the next canonical FIFO member IDs without mutating the store |
+| `claim` | Claim the next canonical FIFO lease (not idempotent across output crashes — inspect store before retrying) |
+| `requeue-expired --authority <JSON>` | Restore an exact expired cohort carrying worker publications under `goldsplit-validator-downtime-requeue-authority-v1` (`reason = validator_worker_unavailable`); repeat refresh requires `allow_repeat_refresh` |
 
 ### `chain-release-hold`
 
 ```bash
 python -m goldsplit.cli chain-release-hold \
-  --network <network> --netuid <netuid> \
-  --intake-db chain_intake/intake.sqlite3 \
-  --reservation-id <reservation-id> \
-  --reason "lane repaired; rerun"
+  --network <network> --netuid <netuid> --intake-db chain_intake/intake.sqlite3 \
+  --reservation-id <64-HEX-ID> --reason "lane repaired; rerun"
 ```
 
-Returns one `held` or `no_decision` reservation to the queue position its
-retained state supports (`published` when a worker publication exists, otherwise
-`transport_retry`). The operator reason is persisted on the row. It never signs,
-settles, crowns, or touches evidence.
+Returns one `held` or `no_decision` reservation to `published` (if a worker publication exists) or `transport_retry`, persisting `--reason`. Never signs, settles, crowns, or modifies evidence.
+
+### `chain-snapshot` and `chain-snapshot-verify`
+
+```bash
+python -m goldsplit.cli chain-snapshot \
+  --intake-db chain_intake/intake.sqlite3 --audit-log chain_intake/chain-audit.jsonl \
+  --object-store-bucket <PRIVATE_BUCKET> --sealed-input inputs=/srv/goldsplit/sealed-inputs
+
+python -m goldsplit.cli chain-snapshot-verify \
+  --manifest-key <MANIFEST_KEY> --object-store-bucket <PRIVATE_BUCKET> \
+  [--restore-root /fresh/private/staging]
+```
+
+`chain-snapshot` uploads a consistent SQLite online backup, redacted audit journal, DB-referenced worker publications and settlement evidence, plus explicit repeatable `--sealed-input NAME=PATH` roots (never models, OCI images, wallets, or caches). Default prefix: `goldsplit/validator-archive/v1` (`GOLDSPLIT_VALIDATOR_ARCHIVE_PREFIX`); supports `--object-store-*` and `GOLDSPLIT_OBJECT_STORE_*` / `AWS_*` keys. `chain-snapshot-verify` semantically reopens the snapshot (or stages a verified restore plus `restore-map.json` into a nonexistent `--restore-root` without touching live state). See [Finalized intake loop](../validator-guide/chain-loop.md).
+
+## Weight publication and distribution
+
+Production deployments split weight production (`python -m goldsplit.chain.weight_offer_service`), HTTP distribution (`serve-weights`), and chain signing (`follow-weights`). Direct `set-weights` remains for single-host reconciliation and all-uncrowned bootstrap.
 
 ### `set-weights`
 
 ```bash
 python -m goldsplit.cli set-weights \
-  --network <network> --netuid <netuid> \
-  --half-life-blocks <blocks> \
-  --refresh-blocks <blocks> \
-  --dry-run
+  --intake-db chain_intake/intake.sqlite3 --network <network> --netuid <netuid> \
+  --half-life-blocks <blocks> --refresh-blocks <blocks> [--dry-run | --watch --interval 60]
 ```
 
-The command reopens settled state and computes a pure global projection. `--dry-run`
-creates no publication intent and submits nothing; stable stdout reports the projection
-digest, `status=dry_run`, `chain_matches`, and `submitted=False`. It does not print the
-projected UID/weight vector or the complete projection inputs. A live reconciliation
-journals intent before submission and confirms it only through later chain observation.
-`--release-hold REASON` appends an audited release of the held publication and does not
-submit. `--reconcile-only --validator-hotkey <hotkey>` confirms or releases without
-constructing a signer.
+| Option | Behavior |
+|---|---|
+| `--half-life-blocks`, `--refresh-blocks` | Required V1 emissions half-life and refresh cadence |
+| `--dry-run` | Compute projection and print digest/status without journaling or signing |
+| `--reconcile-only --validator-hotkey <SS58>` | Confirm pending publications from readback without loading a signer (exit `3` if stale refresh due) |
+| `--release-hold <REASON>` | Append an audited release of a held publication without submitting |
+| `--burn-hotkey <SS58>` | All-uncrowned bootstrap: project full pool to a registered burn hotkey; refuses once any crown or active claim exists |
+| `--burn-to-subnet-owner` | Chain-resolved all-uncrowned bootstrap: resolves subnet owner from finalized metagraph and publishes through the durable intent/pending/confirmed journal (`require_current_crown=False`); refuses on any crown, active claim, activated composition, or foreign in-flight head; does not publish shared offers |
+| `--wallet`, `--hotkey`, `--wallet-path` | Signer wallet and optional Bittensor wallets root (`bt.Wallet(path=...)`) |
+| `--watch --interval <S>` / `--fallback-endpoint <WSS>` | Continuous loop (stops on nonretryable refusal); repeatable failover/archive `wss://` endpoints |
+| `--weight-offer-path` / `--object-store-*` | Write publishable offer locally (`<intake-db>.current_weights.json`) and synchronously to an object store (`hippius|s3|minio|local|none`) |
 
-`--burn-hotkey <hotkey>` is available only while retained authority is completely
-uncrowned and has no active reward claim. It projects the complete pool
-to that registered bootstrap identity and fails closed as soon as normal reward authority
-exists. `--watch --interval <seconds>` runs repeated reconciliations with bounded retry
-rules; it cannot be combined with dry-run, reconcile-only, or hold release. Remove the
-burn hotkey before restarting after the first CROWN.
+Every live submission stamps `max(WeightsVersionKey, pinned_floor)` (refusing to sign if the chain hyperparameter is unreadable) and prints one `SET-WEIGHTS-PAYLOAD` line with the exact UID/weight vector.
 
-`--burn-to-subnet-owner` is the **chain-resolved all-uncrowned bootstrap**.
-Each pass resolves the burn sink from the finalized metagraph RuntimeAPI
-(owner coldkey matches; prefer `SubnetOwnerHotkey`, else lowest UID), builds
-the crownless `{hotkey: 1.0}` projection against the intake database's empty
-settlement state, and publishes it through the durable
-intent/pending/confirmed journal with `require_current_crown=False` (or stops
-before signing with `--dry-run`). It refuses the moment any active reward
-claim or crowned evaluation arena exists, and it
-refuses a foreign in-flight journal head (its own in-flight head — same
-scope, signer, policy, and vector — is resumed and reconciled instead);
-those refusals are nonretryable, so a `--watch` loop stops with a typed
-error at the first CROWN — restart without the flag to publish settlement
-weights. It does not publish shared
-weight offers. It cannot be combined with `--burn-hotkey`,
-`--reconcile-only`, `--release-hold`, `--weight-offer-path`, or an
-object-store provider. Emissions policy flags and `--intake-db` are required.
-
-```bash
-python -m goldsplit.cli set-weights \
-  --burn-to-subnet-owner \
-  --network <network> --netuid <netuid> \
-  --intake-db chain_intake/intake.sqlite3 \
-  --half-life-blocks <blocks> \
-  --refresh-blocks <blocks> \
-  --wallet default --hotkey validator \
-  [--wallet-path <wallets-root>] \
-  --dry-run
-```
-
-```bash
-python -m goldsplit.cli set-weights \
-  --burn-to-subnet-owner \
-  --network <network> --netuid <netuid> \
-  --intake-db chain_intake/intake.sqlite3 \
-  --half-life-blocks <blocks> \
-  --refresh-blocks <blocks> \
-  --wallet default --hotkey validator \
-  [--wallet-path <wallets-root>] \
-  --watch --interval 60
-```
-
-Only a live signer pass whose reconciliation returns `pending` or `confirmed`
-writes the exact publishable projection to `<intake-db>.current_weights.json`
-(or `--weight-offer-path`) and, when configured, to a swappable object store
-(`--object-store-provider hippius|s3|minio|local`). Dry-run, reconcile-only,
-and held passes do not advance either shared offer. The object-store write is
-synchronous while the intake database's exclusive controller lock is held, so
-a later controller process cannot be overtaken by an older background upload.
-Prefer the eval/serve/follow split below when eval must not hold a chain-signing
-weight path: `weight_offer_service` → `serve-weights` → `follow-weights`.
-
-### `mint-push-credentials` / `mint-weight-gateway` / `serve-weights` / `follow-weights`
-
-Provision a **dedicated** gateway hotkey for HTTP response signatures. Do not
-reuse a follower / `set_weights` hotkey:
+### `mint-weight-gateway`, `mint-push-credentials`, `serve-weights`, and `follow-weights`
 
 ```bash
 python -m goldsplit.cli mint-weight-gateway \
-  --wallet-path /var/lib/goldsplit/wallets \
-  --wallet gateway \
-  --hotkey authority \
+  --wallet-path /var/lib/goldsplit/wallets --wallet gateway --hotkey authority \
   --push-credentials /secret/push-credentials.json
-```
 
-That writes mode-0600 secrets (hotkey mnemonic only) + `AUTHORITY.json`, prints
-`authority_ss58`, and does not print mnemonics. Existing push-credential files
-are refused unless `--force` (which retires active secrets and appends).
-The `goldsplit.weight-gateway-secrets.v1` and
-`goldsplit.weight-gateway-authority.v1` schema labels are write-only informational
-output.
-Followers pin that ss58 with `--expected-authority` (or omit the flag to
-auto-pin the on-chain subnet-owner hotkey).
-
-For a joint Ingot offer, pass `--require-ingot` on the single designated
-follower. It verifies the authenticated offer's allocation schema and
-signer. If the source is absent, stale or wrong, this mode refuses to
-publish. See [Joint offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers).
-
-```bash
-python -m goldsplit.cli mint-push-credentials --path /secret/push-credentials.json
+python -m goldsplit.cli mint-push-credentials --path /secret/push-credentials.json [--retire-active]
 
 python -m goldsplit.cli serve-weights \
-  --object-store-provider hippius \
-  --object-store-bucket goldsplit-weights \
+  --object-store-provider hippius --object-store-bucket goldsplit-weights \
   --push-credentials /secret/push-credentials.json \
-  --network <network> --netuid <netuid> \
-  --wallet gateway --hotkey authority \
-  --wallet-path /var/lib/goldsplit/wallets \
-  --host 0.0.0.0 --port 8080
+  --network <network> --netuid <netuid> --wallet gateway --hotkey authority \
+  --wallet-path /var/lib/goldsplit/wallets --host 0.0.0.0 --port 8080
 
 python -m goldsplit.cli follow-weights \
-  --url http://weights-gateway:8080 \
-  --network <network> --netuid <netuid> \
-  --wallet default --hotkey follower \
-  --refresh-blocks <blocks> \
-  --expected-authority <weights-gateway-hotkey> \
-  --watch
+  --url http://weights-gateway:8080 --journal-db /var/lib/goldsplit/follower.sqlite3 \
+  --network <network> --netuid <netuid> --wallet default --hotkey follower \
+  --refresh-blocks <blocks> --expected-authority <authority-ss58> [--require-ingot] --watch
 ```
 
-The standing weight-offer service (`python -m goldsplit.chain.weight_offer_service`)
-builds the V1 offer from the sealed intake store and HTTP-PUTs it to
-`serve-weights` without opening a weight-signing wallet or calling `set_weights`.
-Credentials resolve from `--push-credentials`, else
-`GOLDSPLIT_WEIGHT_PUSH_CREDENTIALS` (JSON path), else `GOLDSPLIT_WEIGHT_PUSH_KEY`
-(+ optional `GOLDSPLIT_WEIGHT_PUSH_CREDENTIAL_ID`).
-`serve-weights` exposes `GET /v1/current-weights` (permit + hotkey signature)
-and optional `PUT /v1/current-weights` (same credential resolution). A
-credentialed PUT stores an HMAC-authenticated envelope, and a push-enabled
-server verifies that envelope before signing any GET response. The push client
-accepts only a fresh HMAC-authenticated acknowledgement binding its request
-timestamp, credential, offer, and projection digests; an HTTP intermediary
-cannot manufacture success without the push secret. Server-side
-storage/transport failures remain retryable.
+- **`mint-weight-gateway`**: writes mode-0600 secrets (**hotkey mnemonic only**; coldkey is disposable and not written) plus `AUTHORITY.json`; prints `authority_ss58` without printing mnemonics. `--force` overwrites and rotates active push secrets.
+- **`mint-push-credentials`**: creates or rotates mode-0600 HMAC credentials (`--credential-id`, `--retire-active`). Resolved from `--push-credentials`, else `GOLDSPLIT_WEIGHT_PUSH_CREDENTIALS`, else `GOLDSPLIT_WEIGHT_PUSH_KEY`.
+- **`serve-weights`**: exposes permit-gated signed `GET /v1/current-weights` and optional HMAC `PUT /v1/current-weights` backed by `--object-store-provider` (`hippius|s3|minio|local|none`, `--object-store-key` default `current_weights.json`, `--object-store-root` for `local`, `--max-skew-seconds` default `60`).
+- **`follow-weights`**: keeps its own `--journal-db` (never opens the intake DB), pins `--expected-authority` (default: on-chain subnet owner), accepts repeatable `--fallback-endpoint`, and falls back to the last authenticated offer for up to 12 hours before burning to the subnet owner — unless `--require-ingot` is set, which requires a fresh joint Ingot offer and refuses cached or burn fallback.
 
-Push and serve use one `X-Goldsplit-*`/`goldsplit.*` transport format for headers,
-schemas, HMAC domains, offer bytes, and acknowledgements.
+See [Shared current-weights endpoint](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint) and [Joint Ingot offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers).
 
-`follow-weights` rebinds the offer to the follower hotkey and publishes through
-`reconcile_weight_publication` / commit-reveal. A source projection must be no
-more than `--refresh-blocks` old. The journal saves each new authenticated
-source with its first observation time. During gateway failure or stale offers,
-the follower republishes the saved amounts for up to 12 hours, then burns to
-the chain-resolved subnet owner. With no saved source it burns immediately.
-Repeated offers and fallback publications do not renew the clock. Hotkeys bind
-to current UIDs; an absent saved recipient selects burn. Fresh source offers
-restore normal following. Pending transactions and holds retain their existing
-journal semantics. Use one persistent `--journal-db` per signer. See
-[the fallback contract](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint).
-
-`set-weights` and `follow-weights` accept a repeatable `--fallback-endpoint`
-(`wss://` URL) that the SDK client fails over to when `--network` is
-unavailable, and that also serves as an archive endpoint when the primary node
-has discarded a requested historical block; `--watch` additionally turns on
-the client's retry-forever reconnect. Every submission stamps the version key
-the chain will accept: `set_weights` reads the subnet's `WeightsVersionKey`
-hyperparameter, takes the maximum of it and the pinned floor, refuses to sign
-when the hyperparameter is unreadable (commit-reveal drops a low key silently),
-and prints one `SET-WEIGHTS-PAYLOAD` line with the exact UID/weight vector to
-stdout.
-
-Provider swap is config-only via `--object-store-provider` /
-`GOLDSPLIT_OBJECT_STORE_*`; an environment-only
-`GOLDSPLIT_OBJECT_STORE_PROVIDER` is sufficient, while explicit flags take
-precedence over environment values. The optional
-S3-compatible dependency is
-`pip install -e ".[object-store]"` (boto3, Apache-2.0). See
-[Settlement and weights](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint).
-
-## Environment checks
+## Environment checks and model provisioning
 
 ```bash
-python -m goldsplit.cli compat
+python -m goldsplit.cli compat [--sglang-version <ver | vllm:<ver>>]
 python -m goldsplit.cli chain-compat
+python -m goldsplit.cli model-provision /srv/models/model /srv/goldsplit/model-pub \
+  [--expected-content-digest <sha256>] [--workers <n>]
 ```
 
-`compat` checks the exact pinned SGLang version plus registered imports and signatures. A
-version mismatch is a failing result. `chain-compat` checks the Bittensor SDK API used by
-Goldsplit without connecting to a network.
-
-## Release commands
-
-### Provision model bytes
-
-```bash
-python -m goldsplit.cli model-provision \
-  /srv/models/model /srv/goldsplit/model-publication \
-  --expected-content-digest <sha256> --workers <n>
-```
-
-The result is an immutable content-addressed model tree and receipt.
+`compat` verifies installed SGLang seams against the pinned version or runs vLLM seam checks when `--sglang-version vllm:<ver>` is supplied. `chain-compat` validates the installed Bittensor SDK API offline. `model-provision` seals a clean model tree into a content-addressed publication and receipt for OCI arena mounts. See [Runtime compatibility](../dev/sglang-tracking.md) and [Model provisioning](../engine/model-provision.md).
 
 ## Exit behavior
 
-Commands use a non-zero status for parser errors, explicit refusals, and failed local
-checks, but exit `0` is only command completion. It is not always business-state success:
-for example, `set-weights` can complete with a durable `pending` publication that still
-requires later chain observation. Automation must inspect the typed status and retain the
-receipts or durable records emitted by the authoritative subsystem. Console prose and
-process status alone are never settlement or publication evidence.
+Non-zero exit codes indicate parser errors, explicit refusals, or failed local checks (`check` also uses `3` for incomplete `NO_DECISION`; `set-weights --reconcile-only` uses `3` when stale refresh is due). Exit `0` means the command completed, not necessarily terminal on-chain confirmation — automation must inspect typed JSON output, receipts, or durable journal records.
 
 Source: [`goldsplit/cli.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py).

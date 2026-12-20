@@ -1,260 +1,141 @@
-# Fidelity and quality authority
+# Audit and pristine quality
 
-Goldsplit uses different quality checks at different stages. Confusing them creates a major
-security error: a useful development diagnostic is not necessarily safe as a grading
-oracle.
+Goldsplit enforces correctness through untimed **Audit Role A**, **prefix-cache content
+checks**, and candidate-free **Pristine T** teacher scoring. Local `verify` and `check`
+runs provide developer feedback only; validator qualification holds crown authority.
 
-## The quality layers
+| Layer | Where it runs | What it checks | Crown authority |
+|---|---|---|---|
+| `verify` / `check` | Miner container | Entry signatures, local node audit, and graph capture on public prompts | No |
+| **Prefix-cache content check** | Candidate engine (timed and/or Audit A) | Reused KV pages match hashes of engine-computed pages for their prefix | Defense in depth |
+| **Audit Role A** | Fresh eager OCI container (`disable_cuda_graph=True`) | Exact slot x TP-rank live-call numerical comparison vs stock | Yes |
+| **Pristine T** | Candidate-free OCI container (empty stack) | Per-token teacher NLL, entropy, tail, and seeded-pick metrics on timed text | Yes |
 
-| Layer | Purpose | Crown authority? |
+## Registered Audit Role A
+
+When an arena seals a `SlotAuditPolicy`, qualification launches a fresh, untimed, eager
+container (`disable_cuda_graph=True`, including prefill graphs) after a speed `PASS`.
+Validator controls listed in `audit_control_delta_digests` also run Audit Role A after a
+speed non-`PASS` (never Pristine T) so wrong-output controls can be verified end to end.
+
+- **8 GB host KV cap:** `_audit_engine_config` caps host KV to **8 GB** on both runtimes
+  (`hicache_size` on SGLang; `kv_transfer_config` `cpu_bytes_to_use[_per_rank]` on vLLM),
+  avoiding multi-minute host allocation while exercising host eviction and reload.
+- **Shape-preserving batches:** Replays 1 warmup plus the first charged batch of each
+  distinct `(concurrency, request_geometry)` shape (`audit_toplogprobs_num = 0`),
+  preserving DP padding and collectives.
+- **Process controls:** Maps `SlotAuditPolicy` to `GOLDSPLIT_SLOT_AUDIT`,
+  `GOLDSPLIT_SLOT_AUDIT_SEED` (shared across ranks so collectives stay lockstep), and
+  `GOLDSPLIT_SLOT_AUDIT_FLOOR_PPM` (default `20_000` = 2%, max `400_000`; Qwen4 uses
+  `150_000`). Timed sessions leave audit env vars empty; an audit receipt there is an error.
+- **Pre-GPU pruning gate:** When `pruning_review_root` is configured, `pruning_review.py`
+  reads optional operator-written verdict JSON files (`goldsplit-pruning-review-v1`)
+  before first GPU claim—holding unreviewed claims and failing negative verdicts as
+  `routed_expert_pruning` or `repackaged_upstream_pr`
+  ([Pipeline](../architecture/pipeline.md#4-qualification-queue-and-admission)).
+
+```text
+row_tol = clamp(max(row_floor, 3.0 * twin_p90), row_floor, 0.40)
+PASS    when passing_rows / 256 >= 0.75 on every compared call (zero violations)
+```
+
+=== "vLLM"
+
+    `integrations/vllm_plugin.py` has no `forward_native` twin: it snapshots mutated
+    inputs/state, runs stock **twice** to measure stock variance, restores state, runs
+    the candidate, and grades outputs + live state rows under the `0.75` bar. Deterministic
+    ops therefore rely on the sealed `row_floor_ppm` (e.g. `150_000` on Qwen4).
+
+=== "SGLang"
+
+    `integrations/sglang_nodes.py` grades candidate outputs and state rows against stock
+    plus `BaseFusedOp.forward_native` under the same `0.75` bar and `[row_floor, 0.40]`
+    clamp. MoE audits run stock first on original inputs, copy stock outputs before
+    candidate writes, and exclude unused DP padding.
+
+??? note "Production audit canary"
+    Before activating an arena, retain four controls on the production image/model/policy:
+    honest `PASS` with clean reopen; wrong-output control (`audit_control_delta_digests`
+    when speed fails) exiting `slot_audit_failed`; timed sessions with empty audit env and
+    no audit receipt; and mutated copies rejected on reopen.
+
+## Audit outcomes
+
+The trusted host grades canonicalized decimal receipts without importing PyTorch
+(`goldsplit/audit_gate.py`):
+
+| Outcome | Reason | Condition |
 |---|---|---|
-| `verify` and `check` | Interface smoke; audit against stock and captured execution on public requests | No |
-| Contributor-controlled model A/B or in-engine audit | Development feedback and integration diagnosis | No |
-| Prefix-cache content check | Sampled served cache pages hold the KV the engine computed for their prefix | No; a refusal fails the candidate, but the check runs in the candidate's process and is not tamper-proof |
-| Registered audit-only role | Exact slot × TP-rank live-call evidence graded by the trusted host | Yes, when the arena policy requires it |
-| Pristine T over sealed timed trajectories | Candidate-free, retained production quality evidence | Yes, as one required part of qualification |
+| `PASS` | — | Exact slot x TP-rank/PID matrix present, every member meets minimum calls, 0 comparison errors, every compared call `>= 0.75` |
+| `FAIL` | `slot_audit_failed` | Any compared call scores below its bar, or a candidate output is uncomparable (terminal; graded before coverage) |
+| `NO_DECISION` | `audit_not_covered` | Missing, malformed, duplicate-PID, or under-minimum receipts; requeues the bundle as an audit-role shortfall |
 
-## Local checks
-
-There is no hand-written reference math and no standalone slot verifier. `verify`
-checks target resolution, imports and entry signatures only. `check` runs the node audit
-described below in a real engine on the arena's public requests, then a graphs-on engine
-that must complete every bound address inside a capture on every rank. Both catch broken
-bundles cheaply, but they sample finite public work and cannot establish end-to-end model
-behavior or serving quality.
-
-## Development quality evidence
-
-Engine developers may compare aligned rollout distributions, task behavior, and sampled
-dispatcher calls while integrating a contribution. KL-like measurements are interpretable
-only when stock-vs-stock variation is within the setup's calibration; launch
-nondeterminism can otherwise dominate the signal. Tail and argmax-disagreement measures
-help expose sparse corruption that a mean alone can hide.
-
-An in-engine audit samples live candidate calls and compares them with a stock
-calculation. It is valuable for debugging nondeterministic stacks, but the candidate
-process contains the audit machinery and cannot grade a hostile engine. Framework-mode
-token matching has the same limitation. These checks are engineering tools, not a
-registered target or crown authority.
+No near-miss tolerance applies: one call below its bar fails the bundle. A stock
+baseline exception logs `baseline_refused` (lowering coverage, never failing the
+candidate). Composed incumbent slots require rank coverage but are excluded from the
+candidate delta's grade.
 
 ## Prefix-cache content check
 
-A cache contribution does not change the model's arithmetic, but it can fake a hit:
-serve a prefix whose slots do not hold what the engine computed for it, skipping
-prefill and returning wrong tokens quickly. In every engine that serves a candidate's
-cache, the validator records a hash of each page the engine computed, bound to the
-page's prefix, and requires sampled served pages to match a recorded pair; a
-host-memory tier that restores the exact bytes passes. Timed roles check
-full-attention KV. Sliding-window and recurrent state, which a forward pass can
-overwrite, is checked only in the untimed audit role. A refusal stops the engine and
-is receipted as the candidate's. SGLang serves the cache outside CUDA graphs, so it is
-an eager slot whose completions count without a capture.
+A `tree_cache` bundle can skip prefill by returning fake hits whose KV blocks were never
+computed for the served prefix. Both runtimes hash KV pages/blocks bound to their token
+prefix on request finish and require served blocks to match a recorded pair:
 
-The check is defense in depth, not the quality gate. It runs in the candidate's
-process, where the bundle's own code can switch it off, and an entry that declines can
-first alter the stock cache it leaves unchecked. Pristine T, which teacher-forces the
-timed trajectories in a candidate-free engine, is the gate that binds a cache's output
-quality. Mechanics, residuals and the timed-role gap are in
-[The prefix cache](../architecture/slot-contract.md#the-prefix-cache).
+- **SGLang (`sglang_cache.py`, `sglang_cache_state.py`):** Verifies full-attention KV on
+  timed roles and sliding-window/recurrent state in Audit Role A; host-memory tiers that
+  restore exact bytes pass.
+- **vLLM (`vllm_cache_audit.py`):** Wraps `GPUModelRunner.finish_requests` (record) and
+  `update_requests` (check) on every TP worker across MLA, indexer, DSpark, and
+  Mamba-family state groups, folding `matched_ratio` into Audit A receipts.
+- **Audit-only mode (`GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY=1`):** Moves GPU page hashing
+  out of timed speed roles into untimed Audit Role A (used on Qwen4) while keeping cache
+  handoff guards and completion receipts on timed runs.
 
-## Registered audit-only role
-
-An arena may require a sealed audit plan after the resident speed stage. The audit
-normally runs only after a speed `PASS`; for a validator-registered control delta listed
-in the sealed policy's `audit_control_delta_digests` it also runs after a speed non-PASS,
-and pristine T then never runs. This is not the
-candidate-side mechanism above. The audit role has its own plan and runtime identity,
-executes outside the charged, versioned speed reads, and emits an exact slot × TP-rank/PID
-witness. Trusted-host regrading checks expected rank coverage, unique processes, minimum
-call counts, and retained violations or protocol errors without importing PyTorch.
-
-The durable witness canonicalizes live floating-point facts into stable decimal strings
-before computing receipt identity. A missing rank, duplicate/reused process, insufficient
-coverage, tampered decimal fact, or unreopenable audit artifact cannot be waived by a
-candidate-side report.
-
-### Worker controls and comparator margin
-
-The sealed `SlotAuditPolicy` owns the sampling rate, validator seed, expected slots,
-expected TP member count, and minimum calls. For the separate audit-only candidate
-session, the isolated engine worker maps that authority into two process-local controls:
-
-- `GOLDSPLIT_SLOT_AUDIT` is the policy's integer parts-per-million sampling rate converted
-  to a fraction in `[0, 1]`.
-- `GOLDSPLIT_SLOT_AUDIT_SEED` is the policy's validator seed converted to an integer. Every
-  rank receives the same seed so a sampled collective baseline is entered by all ranks
-  rather than deadlocking on rank-divergent sampling.
-
-The worker leaves both values empty when no audit policy is present. Charged
-Timed speed sessions therefore have no audit sampling or audit receipt and retain
-their sealed graph configuration. The audit-only session is eager and untimed; the
-worker disables every CUDA graph for that role, `cuda_graph_backend_prefill` included. An unexpected audit receipt in a charged
-candidate session is a protocol error.
-
-The tensor comparison still occurs inside the candidate engine. The node adapter,
-[`goldsplit/integrations/sglang_nodes.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py),
-grades each row of the candidate's result and engine-state rows against stock's on the
-same call, under the tolerance and 75% window bar the
-[slot contract](../architecture/slot-contract.md) defines, and hands
-[`goldsplit/audit.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit.py)
-the fraction it measured for the rolling receipt. Both operands are the engine's own
-low-precision results, so the tolerance is measured on an honest twin rather than
-declared, above a per-row floor the arena seals as `row_floor_ppm` in its audit policy
-(2% when absent; the worker passes it as `GOLDSPLIT_SLOT_AUDIT_FLOOR_PPM`). The audit is
-attribution and control, not the quality judge: it must pass an honest lossy control
-(validator-built FP8 block-scaled projections on GLM-5.3-Flash) and fail the wrong
-control, and pristine T decides output quality. Changing the floor, the ceiling or the
-bar requires fresh honest-lossy and wrong control evidence and review.
-
-The environment variables and rolling receipt are only worker instrumentation. Running
-that instrumentation during development does not create crown authority. Authority
-requires the independently sealed audit-only plan, a distinct session from every timed
-role, bounded transport out of the worker, and Torch-free host regrading through
-[`goldsplit/audit_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py).
-
-### Audit outcomes
-
-The host grades the receipts into one of three outcomes. A verdict about the kernel
-requires compared calls; an audit that compared too little says nothing about the kernel.
-
-| Outcome | Reason | Condition |
-| --- | --- | --- |
-| `PASS` | — | The exact slot × TP-rank/PID matrix is present, every member meets the per-member minimum, no candidate output was uncomparable, and no compared call scored under its bar. |
-| `FAIL` | `slot_audit_failed` | A compared call scored under its recorded bar, or a candidate output could not be compared. Terminal for the bundle. |
-| `NO_DECISION` | `audit_not_covered` | Receipts are missing, malformed, or under the per-member minimum. The audit role's shortfall; the bundle takes the ordinary requeue path and is not failed. |
-
-There is no near-miss allowance: a call under its bar by any margin fails. Node rows record
-a `0.75` bar; under the retired per-operation audit, honest receipts sat within `0.004` of a
-`0.985` bar and wrong kernels scored `0.18` or lower. Kernel faults are graded before coverage,
-so a wrong kernel on a thinly covered run still fails. The timed role has already proved the
-candidate executes, which is why an under-covered audit is attributed to the audit role.
-
-A stock baseline that raises inside the audit is counted as `baseline_refused`, not as a
-comparison error: no candidate output was compared, so it can reduce coverage but cannot
-fail a kernel. An error while comparing a candidate output remains a comparison error.
-
-### Routed-expert pruning
-
-A bundle that drops routed experts beyond stock saves work by computing less of
-the model rather than computing it faster. Routed-expert pruning is enforced
-before GPU claim by the
-[pruning review](../architecture/pipeline.md#4-qualification-queue-and-admission)
-(`pruning_review.py`), which reads each published bundle's source and fails a
-pruner as `routed_expert_pruning`, backed by the node row bar and Pristine T
-quality gates.
-
-### Production audit canary
-
-Before audit evidence can satisfy a production activation gate, run the complete current
-qualification path on the exact production image, model, topology, target set, audit
-policy, and runtime identities. Retain the following controls:
-
-1. Run an honest candidate through one complete qualification. Every registered slot
-   on every TP rank must meet the sealed minimum call count and grade `PASS` with zero
-   comparison errors, and the retained attempt must reopen independently.
-2. Run the registered residual-drop sabotage candidate through the same audit path. Its
-   typed audit witness must make the aggregate qualification a nonretryable failure.
-   A wrong-output control that cannot pass the speed gate is listed by selected delta
-   digest in the sealed `audit_control_delta_digests`; its audit then runs after the
-   speed failure and must exit as `slot_audit_failed`. A speed stage-exit that carries a
-   passing audit witness means the audit did not reject the control.
-3. Inspect every charged speed session. Both audit environment values must be
-   empty, no audit receipt may appear, and the charged result must retain the graph mode
-   sealed by its speed plan.
-4. In copies of the retained artifacts, remove or alter one slot/rank receipt and alter
-   one audit-policy or request binding. Reopen and downstream settlement validation must
-   reject every mutation rather than accepting an auditless or mismatched report.
-
-The retained canary receipt is evidence only for those exact identities. Passing these
-controls does not close in-process tampering, audit-role fingerprinting, timed-workload
-fingerprinting, or other accepted residual risks; activation binds the canary separately
-from its residual-risk acceptance.
-
-## Pristine T
-
-Production qualification launches a separate candidate-free reference session after the
-resident speed executors are quiescent and the required audit stage completes. T:
-
-- reopens an empty evaluation stack with no proposal contributions;
-- binds the same runtime/model/reference identity and frozen calibration;
-- receives sealed timed-read prompt and trajectory identities from the trusted controller;
-- teacher-forces those trajectories; and
-- emits bounded token-level teacher evidence.
-
-The controller then regrades raw evidence under the frozen metric policy. Candidate C
-does not choose prompts, support tokens, or thresholds. The incumbent
-engine is also untrusted and is never substituted for T. The baseline and control
-rollouts T scores beside the candidate's are the stored stock pair: a commission whose
-incumbent declares any entry is refused, so a bundle that stacks crowned pieces is still
-graded against stock and drift cannot compound.
-
-## Calibration
-
-A crown-authoritative `CalibrationManifest` is content-addressed and frozen. It binds:
-
-- pristine reference manifest;
-- arena, runtime, base engine, model, logical hardware, and workload;
-- verification policy and controller distribution;
-- raw calibration evidence and seeds;
-- speed margin, noise multiplier, and maximum noise; and
-- metric envelopes, candidate deltas, and any absolute floors.
-
-Controls include expected stock/positive passes and negative failure. A provisional,
-stale, incomplete, or context-mismatched calibration is not usable for a crown.
+A content mismatch stops the engine and is receipted to the candidate. Because the check
+runs inside the candidate process, it is defense in depth; Pristine T is the semantic
+gate ([The prefix cache](../architecture/slot-contract.md#the-prefix-cache)).
 
 ## Quality decisions
 
-The registered policy can grade metrics such as argmax disagreement, support coverage,
-teacher NLL, KL-derived measures, tail rate, excess loss and task score. For
-`tail_excess_nll`, each turn contributes the sum of token loss above the sealed
-tail threshold divided by the total tokens in that turn. The grader compares
-the paired turn values across selected prompts. Exact metrics depend on the
-frozen arena calibration; documentation must not present one universal threshold as the
-Goldsplit quality contract.
+After candidate lifetimes are quiescent, **Pristine T** launches a candidate-free engine
+on an empty stack and teacher-forces the retained output tokens of the last candidate
+boot alongside `executions[0]` (stock rollout) and `executions[1]` (independent stock
+control) of the **1 stored stock pair**.
 
-Missing teacher coverage, wrong prompt/trajectory identity, tampered evidence, or
-unreopenable calibration yields `NO_DECISION`. A measured candidate regression yields
-`FAIL`. Quality `PASS` is still only one prerequisite alongside execution, speed, audit,
-and identity evidence. It is also the leg of the graph proof that catches a stale replay:
-a candidate that is captured but returns its capture-time answer passes the execution
-check and fails here.
+Timed replay enforces `top_logprobs_num == 0`; top-k log-probability metrics are
+retired. `reference_quality.py` grades strictly over **8 per-token teacher metrics**:
 
-The sealed calibration algorithm determines how a candidate interval at the quality
-boundary is graded. `teacher-familywise-upper-bound-v1`, used by the DeepSeek arena,
-requires the entire candidate regression interval to meet every delta limit and the
-entire absolute-score interval to meet every floor. Any overlap is terminal `FAIL`
-(`quality_regression`), with no retry. `teacher-familywise-v1` retains `NO_DECISION`
-for candidate overlap. Both algorithms retain `NO_DECISION` for stock-reference drift
-or provisional calibration; an infrastructure failure does not become candidate failure.
+| Metric | Definition | What it catches |
+|---|---|---|
+| `mean_nll` | Mean per-token teacher NLL across a turn | Broad semantic or numerical degradation |
+| `worst_nll` | Maximum single-token NLL in a turn | Isolated token corruption (from `>= 4` prompts, stock-drift bound may drop its 1 most extreme prompt) |
+| `tail_rate` | Share of tokens with `target_nll > nll_tail_threshold` | Sparse corruption and (when `two_sided`) missing tail from sharpening |
+| `tail_excess_nll` | `sum(max(0, nll - nll_tail_threshold)) / token_count` | Severity of high-loss outliers; also `two_sided` against sharpening |
+| `entropy_residual` | `mean_nll - mean(H*_t)`, token-weighted across prompts (`H*_t` = teacher entropy over served top-p nucleus) | Distribution shift and greedy/logit-sharpening cheats under temperature-1 sampling |
+| `entropy_delta` | Token-weighted paired change in `entropy_residual` vs stock per turn (e.g., Qwen4 `±0.009` two-sided) | Sharpening or degradation relative to stock even inside absolute bounds |
+| `pick_mismatch` | Share of tokens disagreeing with T's seeded pick (`GOLDSPLIT_SEEDED_SAMPLING=1`, wire `ORQ5`) | Non-seeded or substituted sampling; stock's own rate is bounded outright |
+| `pick_excess` | Per-turn misses beyond `0.5 * sum(1 - p_t(y_t))` (half a fresh draw's expected misses) | Isolated unseeded or pre-computed turns hidden inside a low mean |
 
-An arena that opens [`engine_weights`](../reference/target-catalog.md#registered-targets)
-can hold a metric to two limits, both measured against stock. `candidate_delta` bounds
-every candidate, so stacked wins never drift further than that from the original model.
-`added_delta` bounds a candidate that serves the current best's weights: it may read at
-most that much worse than the best itself did when it won. Only a candidate that brings
-other weights can spend the whole of `candidate_delta`. A code-only entry returning to stock
-weights starts its `added_delta` allowance at zero. The report records what each
-candidate lost on such a metric as `quality_lost`, and `goldsplit explain` prints it.
+Grading binds a frozen `CalibrationManifest` (reference, arena, runtime, model,
+hardware, workload, `familywise_z`, per-metric bounds) and applies four rules:
 
-## Honest limits
-
-- Finite prompts cannot rule out all shape or workload overfitting.
-- A pristine implementation can contain bugs; it is an independent authority, not a
-  mathematical proof.
-- Calibration is specific to the registered runtime, model, hardware, and workload and
-  must be redone when those identities change.
-- Contributor-controlled KL, task, or audit output is useful evidence for engineers but
-  has no settlement effect.
-- Passing fidelity does not establish license, security review, or release readiness.
-
-See [Evidence and replay](../security/evidence.md) for how raw quality products are
-retained and reopened.
+- **Stock-drift control:** If `stock_drift_upper_bound > stock_envelope`
+  (`<metric>.stock_drift`) or `thresholds_frozen` is false (`calibration.provisional`),
+  the verdict is `NO_DECISION`, never candidate `FAIL`.
+- **Two-sided and floors:** `two_sided=True` tests both regression and `.lower_bound`,
+  catching logit sharpening that lowers teacher NLL to inflate draft acceptance.
+  `absolute_floor` enforces the candidate's absolute interval (`.absolute_floor`).
+- **Cumulative weight cap:** On [`engine_weights`](../reference/target-catalog.md)
+  arenas, `candidate_delta` caps total drift from stock while `added_delta` bounds extra
+  loss over the parent's `quality_lost`: `min(candidate_delta, kept_quality + added_delta)`.
+- **Boundary rule:** `teacher-familywise-upper-bound-v1` fails any interval overlap
+  terminally (`FAIL` / `quality_regression`); `teacher-familywise-v1` returns
+  `NO_DECISION` on candidate overlap. Passing closes the graph proof against stale
+  capture-time replays.
 
 ## Source anchors
 
-- [Node audit against stock](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py)
-- [Prefix-cache content check](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache.py) and [state audit](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache_state.py)
-- [Qualification quality model](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py)
-- [Torch-free audit gate](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py)
-- [Pristine wire protocol](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_protocol.py) and [prefix-sorted teacher execution](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_execution.py)
-- [Calibration authority](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/calibration.py)
+- [Audit authority](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/resident_audit_authority.py), [rolling receipts](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit.py), and [Torch-free audit gate](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py)
+- [SGLang node audit](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py) and [vLLM plugin audit](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_plugin.py)
+- [SGLang cache check](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache.py), [state audit](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache_state.py), and [vLLM cache check](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_cache_audit.py)
+- [Pristine quality scorer](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_quality.py), [wire protocol](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_protocol.py), [prefix-sorted teacher executor](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_execution.py), and [calibration](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/calibration.py)

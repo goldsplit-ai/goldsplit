@@ -1,58 +1,37 @@
-# Submitting a proposal
+# Submit a proposal on-chain
 
-Production submission is a hotkey-signed, timelock commit-reveal containing a
-content hash and an HTTPS fetch URL. The chain carries a reference, not the
-archive bytes.
+Submitting a bundle commits its plaintext tree hash and an anonymous HTTPS URL to its encrypted `.sealed` archive via a hotkey-signed timelock commit-reveal. There is no TAO submission fee; intake admits one evaluated submission per registered hotkey (`max_evaluated_per_hotkey = 1`).
 
-`chain-package` and `chain-publish` encrypt the archive automatically to the
-validator's public key. The publicly revealed HTTPS URL therefore serves
-ciphertext. Intake decrypts before the existing archive and content-hash checks;
-the original bundle identity and evaluation are unchanged.
+```bash
+# Fast path (after registering your hotkey and passing local scan/verify/check):
+python -m goldsplit.cli chain-publish my_bundle --out dist/my_bundle.sealed
+python -m goldsplit.cli chain-submit my_bundle --url "<PRINTED_HTTPS_URL>" \
+  --netuid "$NETUID" --network "$NET" --wallet "$WALLET" --hotkey "$HOTKEY" --dry-run
+python -m goldsplit.cli chain-submit my_bundle --url "<PRINTED_HTTPS_URL>" \
+  --netuid "$NETUID" --network "$NET" --wallet "$WALLET" --hotkey "$HOTKEY"
+```
 
-The dashboard serves the checked plaintext bundle and raw logs **eight hours
-after the final evaluation result**. Queue time does not count; queued, running
-and held bundles remain withheld. Results and performance numbers stay visible.
-Update the miner client before publishing. Previously uploaded plaintext files
-and archives uploaded without the updated packager remain public at their host.
+## Mandatory encryption and disclosure window
 
-The miner-side implementation is in
-[submit.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/submit.py),
-and the canonical payload is defined by
-[payload.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py).
+`chain-package` and `chain-publish` **always** encrypt the gzipped tar archive using X25519 `SealedBox` (header `goldsplit-sealed-v1\0`) to the validator's public key before anything touches public storage. The validator decrypts inside private intake before verifying archive limits and `content_hash`.
 
-## The identity chain
+Recipient key resolution order (fails closed — never falls back to plaintext):
 
-The URL locates the archive. The content hash identifies the exact proposal
-bytes. The finalized reveal determines arrival order. Keep the printed hash
-with your bundle and receipts to trace the evaluation.
+1. `--encrypt-for <HEX>` CLI flag
+2. `GOLDSPLIT_BUNDLE_PUBLIC_KEY` environment variable
+3. `GOLDSPLIT_BUNDLE_KEY_URL` environment variable (HTTPS)
+4. Default: `https://dash.goldsplit.ai/api/bundle-encryption-key`
 
-## Before you sign
-
-Confirm all of the following against the operator's current announcement:
-
-- network, netuid, active arena, target catalog, and evaluation stack;
-- registered target and required target mode;
-- submission window, timelock policy, and per-hotkey admission limits;
-- the designated version of the submission terms;
-- how the operator publishes intake and qualification status.
-
-The repository's
-[submission terms](../legal/submission-terms.md)
-are currently marked draft and become binding only when an operator announcement
-designates a version. Read the designated terms before signing. Ensure you own
-or can grant the required rights to every submitted source fragment.
-
-`chain-submit` is hotkey-signed. There is no TAO submission fee — GPU evaluation
-is funded via Gamma, and intake enforces a per-hotkey limit of one evaluated
-submission per registered hotkey (infrastructure faults do not spend the hotkey).
+!!! info "8-hour post-result disclosure delay"
+    The dashboard withholds decrypted bundle source and raw logs until **8 hours after the final evaluation result**. Queue, running, and hold time do not count; scores and verdicts remain visible immediately.
 
 ## Step-by-step commands
 
-For [Qwen4](examples.md#qwen4-on-a-single-h100), check the
-[dashboard](https://dash.goldsplit.ai/) and wait for the operator's opening
-block and terms. You can already run `chain-package` to test encryption.
-Use a separate connected Python 3.12 environment for signing. Keep wallets
-off the GPU host. From the repository root, install the SDK explicitly.
+Confirm the operator's current announcement before signing: `NET`, `NETUID`, active `arena`, open `target`, opening block, and the designated [submission terms](../legal/submission-terms.md).
+
+### 1. Prepare an isolated signing environment
+
+Keep wallet keys off GPU hosts. From the repository root, create a Python 3.12 environment and check chain compatibility:
 
 ```bash
 python3.12 -m venv "$HOME/.venvs/goldsplit-chain"
@@ -61,8 +40,7 @@ python -m pip install -e . bittensor==10.3.2
 python -m goldsplit.cli chain-compat
 ```
 
-Set the operator's announced values once. Do not edit `my_bundle` after you
-package or publish it.
+Set your submission variables once and freeze the bundle directory (editing `my_bundle` after packaging changes `content_hash` and causes a validator hash mismatch):
 
 ```bash
 NET="<NETWORK>"
@@ -70,17 +48,12 @@ NETUID="<NETUID>"
 WALLET="<WALLET>"
 HOTKEY="<HOTKEY>"
 BUNDLE=my_bundle
-URL="https://downloads.example.org/goldsplit/my_bundle.tar.gz"
 BLOCKS=10
 ```
 
-Use `python -m goldsplit.cli` on GPU hosts. Substitute the real HTTPS URL from
-`chain-publish` or from your own host.
+### 2. Register your hotkey (once per netuid)
 
-### 1. Register the miner hotkey
-
-Skip this if the hotkey is already registered on this netuid. Registration
-needs coldkey authorization.
+Skip this step if the hotkey is already registered. Registration executes `burned_register` and requires coldkey authorization:
 
 ```bash
 python -m goldsplit.cli chain-register \
@@ -88,48 +61,66 @@ python -m goldsplit.cli chain-register \
   --wallet "$WALLET" --hotkey "$HOTKEY"
 ```
 
-### 2. Check the frozen bundle
+### 3. Run local checks on the frozen bundle
 
 ```bash
 python -m goldsplit.cli scan "$BUNDLE"
 python -m goldsplit.cli verify "$BUNDLE"
 ```
 
-`scan` and `verify` are diagnostics; they do not pre-approve intake. For node
-bundles, `verify` is import/signature smoke; run the [engine check](your-first-kernel.md#6-move-to-the-matching-gpu-environment)
-for live numerical and capture coverage. See
-[Bundle checks](#bundle-checks) for what to inspect.
+`scan` and `verify` are local checks only; run `goldsplit check` in the arena container ([Your first kernel](your-first-kernel.md)) for live numerical and CUDA-graph verification. See [Troubleshooting and failures](diagnostics.md) if any check reports violations.
 
-### 3. Host the archive
+### 4. Encrypt and host the `.sealed` archive
 
-Either publish through the miner's S3-compatible bucket:
+=== "S3-compatible bucket (recommended: chain-publish)"
 
-```bash
-python -m pip install -e ".[object-store]"
-python -m goldsplit.cli chain-publish "$BUNDLE" --out dist/my_bundle.tar.gz
-```
+    You own and pay for your bucket; the validator never receives your credentials and fetches only over anonymous HTTPS. Install the optional S3 client and configure your credentials in a private `.env` file:
 
-Or package and upload the archive yourself:
+    ```bash
+    python -m pip install -e ".[object-store]"
+    ```
 
-```bash
-python -m goldsplit.cli chain-package "$BUNDLE" --out dist/my_bundle.tar.gz
-```
+    ```dotenv
+    GOLDSPLIT_OBJECT_STORE_BUCKET=my-goldsplit-bundles
+    GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID=...      # falls back to AWS_ACCESS_KEY_ID
+    GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY=...  # falls back to AWS_SECRET_ACCESS_KEY
 
-Copy the printed content hash and the encrypted archive's HTTPS URL. Set `URL` to that
-exact URL. Bucket variables, CDN origins, and fetch limits are under
-[Publish from the miner's object store](#publish-from-the-miners-object-store).
+    # Optional for non-AWS S3-compatible services (custom endpoints default to path-style):
+    GOLDSPLIT_OBJECT_STORE_ENDPOINT_URL=https://objects.example
+    GOLDSPLIT_OBJECT_STORE_REGION=us-east-1
+    # GOLDSPLIT_OBJECT_STORE_ADDRESSING_STYLE=virtual  # only if required by provider
+    # GOLDSPLIT_OBJECT_STORE_PROVIDER=hippius          # preset: hippius | minio
+    ```
 
-The commands fetch the recipient key from
-`https://dash.goldsplit.ai/api/bundle-encryption-key`; no manual encryption or key
-handling is required. Another validator can be selected with `--encrypt-for HEX`,
-`GOLDSPLIT_BUNDLE_PUBLIC_KEY`, or `GOLDSPLIT_BUNDLE_KEY_URL` (HTTPS), in that order.
-Key-discovery failure stops publication; it never uploads plaintext instead.
+    Publish and verify the encrypted archive:
 
-!!! warning "Check the arena's registered targets"
-    A registered slot can be absent from the current arena. See
-    [Arena availability](slots.md#arena-availability) before submitting.
+    ```bash
+    set -a && source .env && set +a
+    python -m goldsplit.cli chain-publish "$BUNDLE" --out dist/my_bundle.sealed
+    ```
 
-### 4. Dry-run the payload
+    - **Object key:** `<prefix>/<content_hash>/<archive_sha256>.sealed` (default prefix `goldsplit/miner-bundles/sha256`).
+    - **Automatic verification:** `chain-publish` encrypts locally, uploads with anonymous read access, re-reads stored bytes, and verifies **exact ciphertext byte equality over anonymous HTTPS**. Re-running never overwrites a conflicting key.
+    - **Useful flags:** `--create-bucket` (new bucket), `--public-base-url https://cdn.example` (CDN/gateway origin), `--dry-run` (build locally and print planned key/URL without uploading).
+
+=== "Self-hosted HTTPS (chain-package)"
+
+    Package and encrypt locally for any public HTTPS host you control:
+
+    ```bash
+    python -m goldsplit.cli chain-package "$BUNDLE" --out dist/my_bundle.sealed
+    ```
+
+    Upload `dist/my_bundle.sealed` to a stable canonical HTTPS URL (`https://downloads.example.org/goldsplit/my_bundle.sealed`) that remains live through reveal, intake, and transport retries:
+
+    - **URL requirements:** Public-routable host, TLS 1.2+ with valid hostname verification, no credentials, no fragment, no private/loopback IP, and no short-lived signed URLs (the revealed URL is public chain data).
+    - **Verify hosting without decrypting:** Download the hosted URL anonymously and confirm its SHA-256 matches your local `dist/my_bundle.sealed` bytes. Never attempt to extract `.sealed` as a `.tar.gz` — it is validator-key ciphertext.
+
+Copy the printed `content_hash` and `url`, and export `URL="<HTTPS_URL>"`.
+
+### 5. Dry-run and submit on-chain
+
+Always verify the exact commitment payload before signing:
 
 ```bash
 python -m goldsplit.cli chain-submit "$BUNDLE" \
@@ -140,17 +131,13 @@ python -m goldsplit.cli chain-submit "$BUNDLE" \
   --dry-run
 ```
 
-The printed `content_hash` must match the package result. The payload is
-canonical JSON with exactly three fields:
+Confirm the printed `content_hash` matches step 4 and the canonical JSON payload fits within 1,024 bytes:
 
 ```json
-{"v":1,"h":"<64-lowercase-hex>","u":"https://.../my_bundle.tar.gz"}
+{"v":1,"h":"<64-lowercase-hex>","u":"https://.../my_bundle.sealed"}
 ```
 
-A refused dry-run has not signed or sent anything. The production payload cap
-is 1,024 bytes.
-
-### 5. Submit on-chain
+Submit for real by dropping `--dry-run`:
 
 ```bash
 python -m goldsplit.cli chain-submit "$BUNDLE" \
@@ -160,10 +147,7 @@ python -m goldsplit.cli chain-submit "$BUNDLE" \
   --blocks-until-reveal "$BLOCKS"
 ```
 
-Intake admits one evaluated submission per registered hotkey (`max_evaluated_per_hotkey`,
-default `1`). Once a hotkey reaches a finalized `PASS` or candidate-fault `FAIL`,
-subsequent submissions from that hotkey are rejected as `hotkey_already_evaluated`.
-Infrastructure faults (`NO_DECISION`) and closed-target parks never spend the hotkey.
+The SDK encrypts the commitment for automatic reveal after `--blocks-until-reveal` blocks (default `10`). Finalized reveal position sets intake arrival order.
 
 ### 6. Inspect public chain state
 
@@ -173,221 +157,19 @@ python -m goldsplit.cli chain-status \
   --wallet "$WALLET" --hotkey "$HOTKEY"
 ```
 
-`chain-status` shows subnet and revealed-commitment state. It does not read the
-validator's private SQLite intake lifecycle; use the operator's published
-status/receipt surface for later stages.
+`chain-status` shows subnet block, UID/permit, and revealed commitments only. For private validator intake, qualification verdicts, and failure causes, check the [dashboard](https://dash.goldsplit.ai/) or follow [Troubleshooting and failures](diagnostics.md).
 
-The SDK encrypts the payload for automatic reveal after the requested timelock.
-This is not the old local salt/round simulation. The finalized reveal position
-provides the consensus arrival order used by intake.
+## Limits and intake rules
 
-## Bundle checks
+| Rule | Limit / behavior |
+|---|---|
+| Evaluated submissions per hotkey | `max_evaluated_per_hotkey = 1` (spent only on finalized `PASS` or candidate-fault `FAIL`; `NO_DECISION` and `target_unavailable:*` preserve the hotkey) |
+| Queue capacity | `max_pending = 256` (overflow enters `deferred` and activates FIFO as capacity opens) |
+| Queue SLA expiry | `expiry_blocks = 500,000` finalized blocks (~69 days at 12 s/block) |
+| On-chain payload | 1,024 bytes max, canonical JSON `{"v":1,"h":...,"u":...}`, canonical HTTPS URL |
+| Archive size | 64 MiB max (`goldsplit-sealed-v1\0` recipient-encrypted gzip tar) |
+| Extracted tree bounds | 256 MiB total, 4,096 files/members, 16 MiB per regular file, 8 MiB per inspectable source/config file, 32 MiB across all inspectable files |
+| HTTP transport | 5 redirects max, 60 s absolute DNS/TLS/transfer/extraction deadline |
+| Dashboard disclosure | Decrypted bundle and raw logs published 8 hours after final evaluation result |
 
-Use an explicit contribution target and source-only contents. Then run the
-development checks in [step 2](#2-check-the-frozen-bundle). Inspect the tree for
-credentials, caches, generated binaries, model data, machine paths, unsupported
-licenses, and stale result metadata.
-
-## Publish from the miner's object store
-
-Each miner owns and pays for their own bucket. The validator does not provision
-the bucket, receive the miner's credentials, or use authenticated object-store
-reads. Install the optional S3 client support:
-
-```bash
-python -m pip install -e ".[object-store]"
-```
-
-Create S3 credentials and a bucket in the miner's account. Export the
-credentials from a private environment file:
-
-```bash
-set -a
-source .env
-set +a
-```
-
-The recognized variables are:
-
-```dotenv
-GOLDSPLIT_OBJECT_STORE_ACCESS_KEY_ID=...
-GOLDSPLIT_OBJECT_STORE_SECRET_ACCESS_KEY=...
-GOLDSPLIT_OBJECT_STORE_BUCKET=...
-```
-
-`chain-publish` uses the generic S3 backend by default. AWS S3 needs no provider
-flag. For another S3-compatible service, its endpoint URL identifies the
-service; a custom endpoint defaults to path-style addressing:
-
-```dotenv
-GOLDSPLIT_OBJECT_STORE_ENDPOINT_URL=https://objects.example
-GOLDSPLIT_OBJECT_STORE_REGION=us-east-1
-```
-
-Use `GOLDSPLIT_OBJECT_STORE_ADDRESSING_STYLE=virtual` only when the service expects
-virtual-hosted bucket URLs. Known provider names are optional convenience
-presets. For example, `GOLDSPLIT_OBJECT_STORE_PROVIDER=hippius` supplies Hippius's
-endpoint, `decentralized` region, and path-style addressing; the equivalent
-fully explicit configuration is:
-
-```dotenv
-GOLDSPLIT_OBJECT_STORE_ENDPOINT_URL=https://s3.hippius.com
-GOLDSPLIT_OBJECT_STORE_REGION=decentralized
-GOLDSPLIT_OBJECT_STORE_ADDRESSING_STYLE=path
-```
-
-The command packages the bundle, uploads it under a content-addressed key,
-grants anonymous read access, reopens the stored archive, and finally runs the
-validator's production HTTPS fetch and hash check without credentials:
-
-```bash
-python -m goldsplit.cli chain-publish my_bundle \
-  --out dist/my_bundle.tar.gz
-```
-
-Pass `--create-bucket` only when the named bucket does not exist. The default
-key retains the storage-compatibility prefix
-`goldsplit/miner-bundles/sha256/<content_hash>.tar.gz`. A repeated publication
-reuses an existing object only after hardened extraction proves that it has the
-committed tree hash; it never replaces a conflicting key. Use
-`--object-store-provider hippius|minio` for a known preset, or
-`--object-store-endpoint` for any S3-compatible service.
-`--public-base-url` handles a separate HTTPS CDN or gateway origin.
-
-The validator sees only the resulting HTTPS URL and content hash; it has no
-object-store provider setting or miner credential. Hippius connection details
-are maintained in its
-[official S3 documentation](https://docs.hippius.com/llms.txt). Do not copy a
-miner's credentials onto a validator.
-
-### Manual hosting alternative
-
-For a non-S3 public HTTPS origin, package exactly the identity-bearing files:
-
-```bash
-python -m goldsplit.cli chain-package my_bundle \
-  --out dist/my_bundle.tar.gz
-```
-
-The command prints a lowercase SHA-256 content hash. That hash identifies the
-canonical extracted bundle tree, not the gzip byte stream. The packager includes
-exactly the regular files covered by bundle identity.
-
-Do not edit `my_bundle` after packaging. `chain-submit` re-hashes the directory;
-if it changes while the hosted archive does not, the validator will reject the
-fetch as a content mismatch.
-
-For extra confidence, extract the hosted object into a clean temporary location and run
-`chain-package` against that root, then compare its printed content hash. The wrapper
-directory and gzip encoding are not the identity; the sorted relative paths and file bytes
-are. Never “refresh” a stable URL with revised content after committing the old hash.
-
-Upload that archive to a stable URL such as:
-
-```text
-https://downloads.example.org/goldsplit/my_bundle.tar.gz
-```
-
-Production URLs must be canonical HTTPS with a public-routable host. Credentials
-in the URL, fragments, plaintext HTTP, local files, and private/loopback
-destinations are rejected. Fetch retains TLS hostname verification and requires
-TLS 1.2 or newer.
-
-Keep the exact object available long enough for reveal, finalized intake, and
-configured transport retries. Avoid a short-lived signed URL. The revealed URL
-is public chain data, so never embed a secret in it.
-
-The production transport accepts gzip-compressed tar only. Current bounds include
-a 64 MiB archive, 256 MiB extracted content, 4,096 logical members, 16 MiB per
-regular file, 8 MiB per inspectable source/configuration file, 32 MiB across all
-inspectable files, bounded extension metadata, at most five redirects, and one
-60-second absolute DNS/TLS/transfer/extraction deadline. The validator re-hashes
-the safely extracted identity-bearing tree. See
-[fetch.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py).
-
-## What happens after reveal
-
-The authoritative path is staged:
-
-1. A finalized valid reveal is reserved in durable SQLite intake.
-2. The validator fetches the HTTPS archive into private storage, safely
-   extracts it, and verifies the committed content hash.
-3. It republishes an immutable worker-readable tree and fingerprints the
-   selected delta.
-4. The proposal waits in the registered arena's qualification queue in finalized
-   order. Admission runs at its first claim; there is no separate screen.
-5. The claimed candidate receives a complete isolated version-3 qualification
-   attempt: fresh candidate boots against the retained stock reference on one
-   lane, then registered eager audit A and pristine T (side by side on a
-   prefill/decode lane).
-6. One complete audited PASS moves the proposal to `qualified` and retains its
-   speedup and evidence for settlement. No second qualification is scheduled.
-7. Transactional settlement may crown or hold the qualified
-   candidate according to the frozen target/stack authority and competing
-   cohort.
-8. Weight projection is a separate audited control-plane action.
-
-!!! info "When a reward begins"
-    A distinct retained qualified contribution earns V1 credit when it beats the
-    best earlier rewarded PASS against the same arena and incumbent by the
-    required margin (1.5%). Settlement separately selects the crown. The validator later combines
-    eligible claims into a weight vector and publishes it on-chain. See
-    [How miners earn rewards](incentives.md).
-
-There is no universal completion time. Finality, queue bounds, arena capacity,
-recovery policy and settlement cadence are operator
-configuration.
-
-### Follow one proposal through the states
-
-Suppose the revealed content hash is `H` and its target is `forward_pass`:
-
-1. `reserved` means the finalized arrival has a durable intake row. The proposal has not
-   been fetched, so local correctness results are not relevant to its current wait.
-2. `fetching` either produces an authenticated private tree or a transport result. A
-   timeout may become `transport_retry` for the same `H`; a hash mismatch is a terminal
-   candidate problem because the bytes at the URL are not `H`.
-3. `published` means an immutable worker tree and selected-delta identity exist and the
-   proposal is waiting in the qualification queue. Candidate Python has not run.
-4. `qualifying` means the sealed replay speed stage, registered eager audit A,
-   or pristine T is running. If the candidate fails, changing a local file cannot
-   repair `H`; fix the source, package a new hash, and submit it as a new proposal. A
-   validator storage fault should instead produce uncertainty for operator retry, not a
-   fabricated candidate failure.
-5. `qualified` means one complete audited PASS exists. Settlement still reopens evidence and
-   considers priority/overlap before creating a crown.
-6. A settlement crown is an economic record for this target and stack authority. It is
-   still not an Engine release.
-
-At each step, ask whether the next action changes proposal identity. Retrying fetch,
-reopening retained evidence, or an explicitly reviewed recovery attempt can preserve `H` under
-operator policy. Editing source, metadata, the manifest, or any other identity-bearing
-file necessarily creates a new hash and returns to submission.
-
-### What to record from the operator
-
-When the operator exposes receipts, retain at least the content hash, finalized arrival
-position, target ID, arena and evaluation-stack digests, selected-delta digest, last
-durable status, decision/reason, and evidence or receipt digest. These let both sides
-distinguish “wrong bundle,” “same bundle under a different arena generation,” and
-“infrastructure could not decide.”
-
-`chain-status` alone cannot supply those lifecycle fields. It observes public subnet and
-reveal state, while production intake and qualification state live in validator storage.
-Use the operator's designated status surface rather than assuming absence from
-`chain-status` output means rejection.
-
-A crown remains separate from source integration and a Goldsplit Engine release.
-Submitting does not cause the validator to publish miner code as a release.
-Reward generation and confirmed publication are described in
-[How miners earn rewards](incentives.md).
-
-## Production authority boundary
-
-The supported submission path is `chain-package` followed by `chain-submit`. Finalized
-chain intake, SQLite qualification state, transactional settlement, and journaled weight
-publication are separate validator authorities. No local ledger or contributor-side
-score can create those records.
-
-If the proposal stalls or fails, map its reported lifecycle state through
-[Diagnostics](diagnostics.md).
+Implementation references: [submit.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/submit.py), [publish.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publish.py), [payload.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py), and [fetch.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py). For credit and weight timing after a `PASS`, see [How rewards work](incentives.md).

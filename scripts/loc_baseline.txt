@@ -1,10 +1,10 @@
 # Reviewed tracked-line ceilings per top-level directory.
 # Raising a ceiling is a reviewed decision made in the same diff
 # that needs it; lowering one locks in a deletion. check_loc_ratchet.py
-(root) 1114
+(root) 1067
 .github 345
 dashboard 4374
-docs 13045
+docs 6735
 examples 900
 goldsplit 91771
 scripts 4569

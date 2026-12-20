@@ -77,9 +77,9 @@ it with this exact engine config: the kernels are specialized to its KV pool.
 
 ## Development check
 
-`goldsplit check` drives SGLang and cannot run on this image; an off-chain twin of the
-identity bundle through the commissioned worker takes its place. The development
-requests are three batches, each greedy for 48 tokens:
+`goldsplit check` runs on this vLLM image via `VllmEngineAdapter` with `engine-config.json` and
+`development-requests.json` (mount `/goldsplit/input/model`, this folder, bundles, and a fresh
+output dir). The development requests are three batches, each greedy for 48 tokens:
 
 - four 8.3K-token prompts sharing a 7.96K-token prefix (this repository's documentation,
   tokenized with Kimi's tokenizer);

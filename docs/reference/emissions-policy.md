@@ -1,319 +1,112 @@
 # Emissions policy
 
-Goldsplit separates economic accounting from chain publication. Settlement creates
-content-addressed claims. A policy projects those claims into an exact
-1,000,000-part weight vector. A separate signer journals, submits, reads back, and
-confirms that vector.
+Goldsplit separates economic accounting from chain publication. Settlement creates content-addressed claims, the emissions policy projects them into an exact 1,000,000-ppm weight vector, and a separate signer journals, submits, and confirms that vector on-chain.
 
-Policy bytes are validator consensus configuration. They are not supplied by a
-miner, inferred from a bundle, or changed by an operator after observing a result.
+Policy parameters are validator consensus configuration — never supplied by a miner or altered after observing a result.
 
-## Legacy V1
+```mermaid
+flowchart LR
+    P["Settled PASS (order b)<br/>c > 1 and c >= 1.015 × q"] --> C["v1.7 Credit<br/>ln(s) × stall(b - p)<br/>× decay(n - d)"]
+    C --> M{"Pool mode"}
+    M --> S["Standalone<br/>1M ppm · full stall"]
+    M --> A["Static multi-arena<br/>frozen % and stall_bonus_ppm"]
+    M --> I["Joint Ingot<br/>goldsplit_ppm and paid_kings"]
+    S --> W["Weight Offer (1M ppm)<br/>confirmed pub locks d"]
+    A --> W
+    I --> W
+```
 
-Decaying standing-credit rewards projected and published through `goldsplit set-weights`
-(or the shared-weight gateway).
+## Active policy (`goldsplit.emissions.v1.7`) {: #legacy-v1 }
 
-A distinct registered contribution with a complete audited PASS earns only when
-its credited speedup clears the sealed eligibility boundary relative to the best
-earlier rewarded PASS: 1.5% over the best earlier rewarded PASS. The first PASS against a commissioned baseline clears the same
-margin over stock (speedup 1). A tie or smaller improvement earns nothing despite an evaluation PASS.
-
-Comparison follows finalized submission order (block, event index, subindex,
-hotkey, content hash), not evaluation completion time. All targets measured
-against the same arena and incumbent stack compete on the credited end-to-end
-score. Different baselines and runtime generations are not compared. Earlier
-PASSes below the reward threshold do not raise the next miner's hurdle.
-An unresolved earlier submission continues to block new reward eligibility.
-A completed remote `HOLD` (including legacy `NO_DECISION`) with a retained result
-earns nothing and does not block later PASSes from rewards or settlement. Its reservation and
-evidence remain intact; it is not reclassified as a candidate `FAIL` or rerun.
-
-Before enabling this rule on an existing deployment, record the sorted unique
-pre-policy runtime digests in the intake `metadata` key
-`reward_grandfathered_runtimes` as a JSON list. Those generations retain all
-previous PASS eligibility, baseline-based scoring, and publication/decay clocks, including the pre-MTP
-history. The deployment must verify the list against commissioning records.
-New stores without this metadata apply the record rule to all generations.
-The list is included in projection evidence/identity and must be preserved by
-subsequent deployments. The dashboard uses the same filter as the weight producer.
-
-A validator-side recommission changes the arena and incumbent stack digests even
-when the stock engine, model, topology, and workload do not change. To keep it from
-restarting the reward record, record the intake `metadata` key
-`reward_group_continuations` as a JSON object that maps each later
-`arena_digest:incumbent_stack_digest` pair to the earlier pair it continues. Reward
-comparison, duplicate detection, and the stall clock then treat the later commission
-as the earlier one. Chains resolve to their first pair; a cycle is refused. Non-empty
-continuations are part of the projection's source identity. A new stock baseline is
-not a continuation and starts a new record, unless it re-times the record on a new
-scale as described below. When a continued commission measures a
-different stock reference (a new host), record the continued record's best PASS
-re-timed there in `reward_group_remeasurements`, mapping the later pair to
-`{"reservation_id": ..., "speedup": "<decimal>"}`; until a later PASS replaces it,
-comparison, score ratios, and the payment bar use the higher of it and the carried one.
-
-A commission that changes what the speedup measures (the workload, the speed policy, or
-the stock recipe) keeps the crown but not its number. Continue the record, re-time its
-best PASS on the new commission, and add `"new_scale": true` to that entry. The carried
-speedup is then in other units and is not compared: the re-time alone is the record
-there, so the payment bar is 1.5% over it, and settlement reads the crown lineage of
-that commission's candidates as one edge from its baseline at the re-time. The re-time
-must exceed 1. The entry's reservation must both hold the reward record and have crowned
-the target's lineage tip; a tip crowned by another reservation keeps its stored speedup.
-A later PASS on the commission replaces the re-time in both places.
-
-The rule applies to existing and future non-grandfathered PASSes; it does not
-rewrite qualification, settlement, or already published weights. A crown is
-not required for an eligible performance record.
-Qualification keeps using the manually commissioned incumbent when another
-contribution crowns. Changing that comparison baseline requires an explicit
-operator commission; a crown alone does not change it.
-Duplicate packaging of the same contribution earns once.
-
-Let `c` be the conservative candidate speedup over its measured baseline and `q`
-the highest conservative speedup among earlier rewarded PASSes on that same arena
-and baseline. Use `q = 1` for the first PASS. The scoring ratio `s` is floored to
-parts per million before applying the credit formula. Grandfathered generations
-keep their original baseline scoring (`q = 1` for every claim).
-
-For finalized submission block `b`, preceding earning PASS block `p` in the same
-arena (or `b` for the first), current block `n`, decay start `d`, half-life `h`,
-and fixed stall scale `1,800` blocks:
+A distinct contribution with a complete audited PASS earns credit only when its **slower-lifetime point-estimate speedup** `c` clears a 1.5% margin (`V17_REWARD_MARGIN = 0.015`) over `q`, the highest settled `c` among earlier rewarded PASSes in the same reward group (`q = 1` for the first PASS):
 
 ```text
+eligibility: c >= 1.015 × q
 s = floor((c / q) × 1000000) / 1000000
-credit = floor(ln(s) × (1 + sqrt((b - p) / 1800)) × 2^(-(n - d) / h) × 10^12)
+credit = floor(ln(s) × (1 + (stall_bonus_ppm / 1000000) × sqrt((b - p) / 1800)) × 2^(-(n - d) / h) × 10^12)
 ```
 
-This is the retained full-strength rule. Static allocation can assign a reduced
-waiting bonus to future submissions as described below; those terms remain tied
-to finalized submission time. The dashboard preserves `c - 1` as the baseline
-gain and also shows `c / q - 1` and the rounded scoring gain `s - 1`. For example,
-`c = 1.12` and `q = 1.10` give a 12% baseline gain and a 1.8181% scoring gain.
+`c` is the slower candidate boot's **point-estimate** speedup over its measured baseline (not the statistical lower confidence bound). Comparison follows finalized submission order `(block, event_index, subindex, hotkey, content_hash)` across all targets sharing one `arena_digest:incumbent_stack_digest` reward group:
 
-Submission time controls stall credit. New PASS claims hold their decay factor
-at one until a matching weight vector containing their evidence and a positive
-share for their hotkey is confirmed. The first qualifying confirmation fixes
-`d`; retries and restarts cannot move it. An older identical vector or an
-inclusion receipt without sufficiently recent active-weight readback does not
-start the clock. Existing deployments can retain their original `d = b` clocks
-through the recorded legacy-claim set.
+- **Below-bar PASSes**: PASSes below `1.015 × q` earn nothing and do not raise `q`.
+- **Queue blocking**: an unresolved earlier submission blocks later reward eligibility, while a completed remote `HOLD` or `NO_DECISION` with a retained result does not.
+- **Crowns and duplicates**: a crown is not required to earn credit, and duplicate packaging of the same contribution earns once.
 
-Publication starts and recovery adjustments are append-only intake metadata,
-bound into the projection's evidence and policy identity. They never rewrite
-submission blocks, retained PASS records, or claim identities.
-Policy `goldsplit.emissions.v1.7` uses the queue-relative ratio in both ordinary
-and static-arena credit calculations, extending v1.6's threshold record rule.
-Existing v1.1/v1.3/v1.4/v1.5/v1.6 bindings move forward only when all numeric
-policy fields match. Scoring ratios are projection inputs keyed by unchanged
-claim digests; they do not replace retained baseline measurements or decay keys.
-Static allocation evidence includes `submission_score_speedups_ppm` and
-`submission_weights_ppm`, the latter keyed by reservation ID with each
-submission's rounded share of the served vector. Winners displays these
-submission shares; Miners continues to display the combined hotkey shares.
+| Symbol | Meaning |
+|---|---|
+| `c` | Candidate's slower-lifetime point-estimate speedup over its measured baseline |
+| `q` | Highest settled `c` among earlier rewarded PASSes in the reward group (`1` for first PASS) |
+| `s` | Queue-relative scoring ratio `c / q`, floored to ppm before `ln(s)` |
+| `b` | Finalized submission block (freezes stall bonus and static arena terms) |
+| `p` | Finalized submission block of the preceding earning PASS in the group (`b` for first PASS) |
+| `n` | Current evaluation block for the weight projection |
+| `d` | Decay start block (held at `2^0 = 1` until first confirmed publication containing the claim) |
+| `h` | Validator-configured `half_life_blocks` |
+| `stall_bonus_ppm` | Waiting-bonus strength in ppm (`1,000,000` full strength; reduced values such as `250,000` require static arena allocation) |
 
-The active standing claim validates its evaluation stack against that stack's
-sealed catalog and target-spec bytes; installing another model's catalog does not
-reinterpret or invalidate an earned claim. Reward
-history is derived from existing settlement candidates and their retained
-PASS records; there is no parallel accepted-history table. Missing or corrupt
-evidence holds the projection. If a claimant leaves the metagraph, its share
-goes to the validator for that tick and returns if the claimant re-registers.
+### Decay start confirmation
 
-A validator rebuild may change a carried contribution's selected payload. Its
-original PASS remains payable when the reopened source artifact, attribution,
-target and target contract still match. A rebuild creates no second claim;
-changing any of those identities requires its own earned qualification.
+New PASS claims hold their decay factor at `1` until the first confirmed on-chain weight publication carrying their retained evidence and a positive share for their hotkey (`qualification_settlement.py`):
 
-The projector reopens every earning accepted PASS, active stack, and standing
-claim, binds finalized chain scope and membership, aggregates by hotkey,
-and normalizes one positive integer-ppm vector totaling 1,000,000.
+- For `block_inclusion` confirmations, `record.confirmed_block` is the publication block that starts the decay clock (`record.confirmed_last_update` is used for readback-based confirmations).
+- Confirmation starts decay only when `record.status == "confirmed"` and the publication block is at least `projection.effective_block`, so an older identical vector cannot start a new claim's clock.
+- Once fixed in append-only `reward_decay_adjustments` metadata, retries and restarts never move `d`.
 
-### Static arena percentages
+In standalone single-store mode, credits normalize to `1,000,000 ppm` by largest remainder. If a claimant leaves the metagraph, its share routes to `validator_hotkey` for that tick and returns if it re-registers. A validator rebuild keeps the original PASS payable without creating a second claim as long as source artifact, attribution, target, and target contract still match.
 
-The existing offer producer can combine any configured number of arena control
-planes into one V1 vector. Operators set percentages manually; there is no
-auction, demand adjustment, or automatic change to those settings. A named
-source groups the historical evaluation generations in one intake database.
+## Joint Ingot offers
 
-Settings use integer parts per million (ppm): `600000` means 60%. Normalize
-the complete configured set **only if its sum exceeds 1000000**. Thus
-40/40/40 becomes approximately 33⅓/33⅓/33⅓, while 20/30 stays 20/30.
-Largest remainders, with source names breaking ties, resolve integer rounding.
-Each submission receives the normalized terms effective at its finalized
-arrival block. Qualification time does not change those terms. Appending a
-new settings version cannot reprice older submissions.
+Joint offers (`goldsplit.ingot-allocation.v1`) combine Ingot's `paid_kings` with Goldsplit credits into a single 1,000,000-ppm vector (`chain/ingot.py`). The weight-offer service queries Ingot read-only inside Ingot's own virtualenv (`REPEATABLE READ READ ONLY`), verifying six pinned Ingot rule files byte-for-byte plus matching `netuid` and `burn_hotkey`.
 
-Each settings row can also specify `stall_bonus_ppm`: an integer from zero to
-1000000 controlling only the additional waiting bonus. The quarter-strength
-rule uses `250000` and gives each affected submission this credit:
+- **Activation latch**: Before `activation_block`, or until at least one non-burn registered Goldsplit earner exists, Ingot receives `1,000,000 ppm` and Goldsplit receives `0`. On the first qualifying block at or after `activation_block`, `metadata.ingot_allocation` permanently latches the policy digest and `first_split_block`; from then on, Ingot splits `1,000,000 - goldsplit_ppm` and Goldsplit splits `goldsplit_ppm`.
+- **Hotkey summing**: If one hotkey holds both an Ingot king and Goldsplit credit, its ppm shares add together before publishing.
+- **Absent claimants**: Unregistered or validator-hotkey Goldsplit claimants route to `burn_hotkey` (unlike standalone single-store Goldsplit, which routes to `validator_hotkey`).
+- **Fail-closed invariants**: Ingot mode refuses `.rewards.json` checkpoint fallback on a missing or busy DB, and fails closed if the Ingot split policy changes or the block regresses after activation (`ingot.py`).
+- **Mutual exclusion**: Joint Ingot offers cannot be combined with static multi-arena allocation (`arena_allocation_path`) or burn-bootstrap flags. Designated followers require a fresh joint offer with `follow-weights --require-ingot`.
 
-```text
-credit = floor(ln(s) × (1 + 0.25 × sqrt((b - p) / 1800)) × 2^(-(n - d) / h) × 10^12)
-```
+## Static arena percentages
 
-The base multiplier remains one; this does not divide the entire reward by four.
-A gap of 1800 blocks changes the multiplier from 2 to 1.25; a gap of 7200 blocks
-changes it from 3 to 1.5. The logarithmic speedup factor, decay half-life and
-publication-triggered decay start remain unchanged.
+Multi-arena deployments without Ingot can combine multiple intake stores into one V1 vector using operator-configured integer ppm rows (`600000` = 60%):
 
-Bonus strength is frozen at finalized submission block `b`, just like the arena
-percentage. A submission before the new boundary retains its full bonus even
-if it qualifies afterward. Appending a future rule alone does not change current
-payouts. New winners can still dilute older payouts. Rows without
-`stall_bonus_ppm` mean full strength (`1000000`), preserving existing configuration
-bytes and digests; they do not inherit a preceding row's bonus. Include `250000`
-explicitly in every later settings row that should continue the reduced rule.
-Preactivation rows must retain full strength. Bonus strength is not normalized
-with arena percentages.
+- **Normalization**: Configured percentages are normalized by largest remainders (tie-breaking by source name) **only when their sum exceeds `1,000,000`** (for example `40/40/40` normalizes to `33.33%` each, while `20/30` stays `20/30` and sends the `50%` remainder to `burn_hotkey`).
+- **Frozen terms at `b`**: Each submission locks the normalized arena percentage and `stall_bonus_ppm` effective at its finalized submission block `b`. Rows omitting `stall_bonus_ppm` default to full strength (`1,000,000`) and do not inherit an earlier row's reduced value.
+- **Per-source stall isolation**: Each source's pool is the credit-weighted average of its submissions' frozen percentages with stall multiplier set to `1`, then split within that source by frozen percentage × full credit. A higher stall bonus redistributes within a source without expanding its share against another source.
+- **Allocation evidence**: Multi-arena projections attach `allocation_evidence` and `rewarded_evidence_digests` to `WeightProjection`, recording `submission_score_speedups_ppm`, `submission_weights_ppm`, and (when any reduced stall bonus is active) `submission_stall_bonus_ppm`. Confirmed publication starts decay only for rewarded claims.
 
-The time-without-improvement (stall) bonus is internal to each source. For its
-pool, average the submissions' frozen percentages using their speed/decay credit
-with the stall multiplier set to one. Split that pool among its submissions in
-proportion to frozen percentage times full credit, including the stall bonus.
-Changing only the stall bonus can redistribute that source's pool but cannot
-increase its share relative to another source. When every submission in a source
-has the same terms, its pool is exactly that percentage regardless of total credit.
-Zero-percentage submissions neither earn nor dilute positive-percentage submissions.
-Missing positive base credit and unassigned capacity go to the configured burn
-hotkey. A PASS can earn before its source has a crown; retained qualification
-evidence remains mandatory.
+See [Static allocation configuration](../validator-guide/chain-loop.md#static-allocation-configuration) for setup.
 
-Frozen terms are percentages used in accounting, not guaranteed token amounts.
-Settings alone cannot change existing rewards. New earning submissions can dilute
-older payouts across sources while preserving their recorded terms. When historical
-pools together exceed 100%, the existing shared weight-vector allocation divides
-the available emission among them; it does not rewrite the accepted settings.
-For example, old primary terms of 100% plus new secondary terms of 40% produce
-approximately 71.43% / 28.57% payouts. With both sources on uniform 60% / 40%
-terms, they receive 60% / 40% even if one source has more credit or a larger stall
-bonus. Underallocated requests retain their remainder as burn. Dynamic pricing
-based on an arena's time without improvement is not enabled.
+## Continuity metadata
 
-The producer combines recipients across sources before integer rounding and
-retains an allocation report containing source snapshots, submission terms,
-actual source shares, burn, and final weights. The existing `WeightProjection`
-adds `allocation_evidence` and `rewarded_evidence_digests` only for this path;
-legacy projection bytes remain unchanged. Confirmed publication starts decay
-only for rewarded claims, including when one hotkey also owns a zero-offer claim.
+Append-only intake `metadata` keys keep reward history intact across recommissions without rewriting retained evidence:
 
-When a retained submission uses a reduced bonus, the allocation report also
-records `submission_stall_bonus_ppm` for every earning claim. Its immutable
-allocation history binds those strengths into the offer's policy identity.
-Unmodified full-strength configurations keep the previous report encoding.
+| Metadata key | Purpose |
+|---|---|
+| `reward_grandfathered_runtimes` | Sorted pre-policy runtime digests retaining baseline `q = 1` scoring and legacy clocks |
+| `reward_group_continuations` | Maps a recommissioned `arena_digest:incumbent_stack_digest` pair to the earlier pair it continues (chains resolve to root; cycles refused) |
+| `reward_group_remeasurements` | Maps a continued pair to `{"reservation_id": ..., "speedup": "<dec>"}` re-timed on a new host; uses `max(re-timed, carried)`. Adding `"new_scale": true` (when workload/policy/stock recipe changes) replaces the carried scale with the re-timed bar alone (`> 1`, tip-crowned record holder) |
 
-See [Static allocation configuration](../validator-guide/chain-loop.md#static-allocation-configuration)
-for activation and updates through the single existing producer.
+## Worked example
 
-### All-uncrowned bootstrap
+Assume `h = 7,200` blocks (~1 day at 12 s/block), evaluated at block `n = 8,200`:
 
-Normal V1 projection refuses to publish without a real crown. An operator may
-explicitly direct the complete vector to a registered burn hotkey:
+1. **Alice** submits first at `b = d = 1,000` with `c = 1.10` (`q = 1.00`, clears `1.015×`, gap `0`, age `7,200` → decay `0.5×`):
+   `credit_Alice = floor(ln(1.10) × 1.0 × 0.5 × 10^12) = 47,655,089,902`.
+2. **Bob** submits at `b = d = 2,800` (gap `1,800` blocks) with `c = 1.155` (`c / q = 1.05`, clears `1.015×`, age `5,400` → decay `2^(-0.75)`):
+   - Full stall (`stall_bonus_ppm = 1,000,000`, multiplier `2.0`): `credit_Bob = 58,021,610,372`.
+   - Quarter stall (`stall_bonus_ppm = 250,000`, multiplier `1.25`; requires static arena allocation): `credit_Bob = 36,263,506,482`.
 
-```bash
-goldsplit set-weights \
-  --intake-db chain_intake/intake.sqlite3 \
-  --netuid <NETUID> \
-  --network <NETWORK_OR_WSS_URL> \
-  --wallet default \
-  --hotkey validator \
-  --half-life-blocks <BLOCKS> \
-  --refresh-blocks <BLOCKS> \
-  --burn-hotkey <REGISTERED_BURN_HOTKEY> \
-  --dry-run
-```
+Reduced `stall_bonus_ppm` terms require `arena_allocation_path` (`economics.py`), which cannot be combined with Joint Ingot (`weight_offer_service.py`); Joint Ingot therefore always uses full stall (`1,000,000`):
 
-The burn path is valid only when all of these are true:
+| Mode | Stall setting | Alice | Bob | Ingot paid kings |
+|---|---|---:|---:|---:|
+| Standalone Goldsplit (`1,000,000 ppm`) | Full (`1,000,000`) | `450,952 ppm` (45.10%) | `549,048 ppm` (54.90%) | — |
+| Static arena allocation (100% single-arena pool) | Quarter (`250,000`) | `567,873 ppm` (56.79%) | `432,127 ppm` (43.21%) | — |
+| Joint Ingot (`goldsplit_ppm = 500,000`) | Full (`1,000,000`) | `225,476 ppm` (22.55%) | `274,524 ppm` (27.45%) | `500,000 ppm` (summed if same hotkey) |
 
-- there is no active standing claim;
-- no evaluation arena has a crowned generation; and
-- the burn hotkey belongs to the exact projection metagraph.
+Goldsplit publishes normalized validator weight ppm; actual TAO/alpha payout depends on Bittensor consensus and subnet emission.
 
-The same command fails closed as soon as real economic authority exists.
+## Operational controls and source anchors
 
-### Subnet-owner burn bootstrap
+For split-role weight publishing (`weight_offer_service` → `serve-weights` → `follow-weights`), direct `set-weights`, all-uncrowned burn bootstrap (`--burn-hotkey`, `--burn-to-subnet-owner`), and hold recovery, see [Settlement and weights](../validator-guide/settlement-and-weights.md) and the [CLI reference](cli.md).
 
-`--burn-to-subnet-owner` is the chain-resolved variant of the same
-all-uncrowned bootstrap: instead of naming a burn hotkey it resolves the
-subnet owner's registration from the finalized metagraph and publishes the
-identical crownless full-pool projection through the durable
-intent/pending/confirmed journal, with the same refusals the moment any
-active claim or crowned arena exists. Each pass
-resolves the burn sink fresh (or stops before signing with `--dry-run`):
-
-```bash
-goldsplit set-weights \
-  --burn-to-subnet-owner \
-  --netuid <NETUID> \
-  --network <NETWORK_OR_WSS_URL> \
-  --intake-db chain_intake/intake.sqlite3 \
-  --half-life-blocks <BLOCKS> \
-  --refresh-blocks <BLOCKS> \
-  --wallet default \
-  --hotkey validator \
-  --dry-run
-```
-
-Resolution uses the finalized metagraph RuntimeAPI fields `owner_coldkey`,
-`owner_hotkey`, and per-UID coldkeys from that same block-bound snapshot (no
-unpinned `subnet()` / storage fallback). Candidates are UIDs whose coldkey
-equals the subnet owner. Prefer `owner_hotkey` when it is among those
-candidates; otherwise choose the lowest matching UID. Fail closed when the
-owner coldkey is missing or no owned neuron is registered. Publication runs
-through the standard journaled reconciler with `require_current_crown=False`,
-so intent, pending, confirmed, and held states are durable in the intake
-database, a foreign in-flight journal head is refused, and settlement-state
-refusals surface as nonretryable publication faults that stop a `--watch`
-loop.
-
-### V1 publication loop
-
-`set-weights` supports one reconciliation or a continuous operator loop:
-
-```bash
-goldsplit set-weights <POLICY_AND_SIGNER_ARGUMENTS> \
-  --watch \
-  --interval <SECONDS>
-```
-
-Watch mode reruns the complete authority refresh and reconciliation. It uses bounded
-retry for retryable transport or chain faults and does not retry a nonretryable
-publication fault. It cannot be combined with `--dry-run`, `--reconcile-only`, or
-`--release-hold`.
-
-Before signing, the reconciler refreshes finalized authority. A later finalized
-head is acceptable only when the validator UID and every weighted recipient UID
-remain unchanged. UID reassignment before signing aborts publication; reassignment
-after submission prevents confirmation and retains a hold.
-
-The publication journal distinguishes `intent`, `pending`, `confirmed`, `held`, and
-`released`. An SDK success response is not confirmation. Confirmation requires an
-exact finalized readback of the intended recipient set and values within the fixed
-verifier tolerance.
-
-Signer-free modes reopen journal state without submitting:
-
-- `--reconcile-only` grades retained publication state against chain authority.
-- `--release-hold "reason"` appends an audited release; it does not approve or
-  submit the old vector.
-
-## Operational invariants
-
-- Preserve one writer for a validator/database authority.
-- Back up SQLite with WAL-aware tooling and retain every referenced evidence root.
-- Treat policy and membership digests as immutable.
-- Treat claimant departure and UID reassignment differently. A currently absent
-  claimant's family share goes to the validator for that tick under the bound
-  projection; unexplained UID reassignment still halts publication. Never rewrite
-  a historical boundary from a later metagraph snapshot.
-- Never repair a hold by deleting journal rows or replacing evidence with a summary.
-- Keep evaluator containers separate from wallet and signer authority.
-
-See [Settlement and weights](../validator-guide/settlement-and-weights.md) for the
-operator flow.
-
-## Source anchors
-
-- [Legacy economics](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py)
-- [V1 publication](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py)
-- [CLI](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py)
+Source: [`economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py), [`chain/evaluation_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py), [`chain/qualification_settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/qualification_settlement.py), [`arena_allocation.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_allocation.py), [`chain/ingot.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py), and [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py).

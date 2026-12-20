@@ -1,30 +1,49 @@
 # Stack manifests
 
-Goldsplit represents the referee's incumbent and the pristine reference with
-separate canonical manifest types. They are deliberately not interchangeable.
+Goldsplit tracks the arena incumbent and the candidate-free quality reference as two distinct, canonical JSON manifests. Neither manifest is a serving release; see [Crown and ship are different decisions](../architecture/product-model.md#crown-and-ship-are-different-decisions).
 
-## The two questions they answer
+## Two manifest roles
 
-| Manifest | Question | Proposal source? | Arena identity? | Timed? |
-|---|---|---:|---:|---:|
-| `EvaluationStackManifest` | What complete incumbent does this arena evaluate? | allowed | yes | as the incumbent replay B |
-| `ReferenceManifest` | What pristine candidate-free engine grades sealed trajectories? | rejected | yes, with reference identities | no |
+| Property | `EvaluationStackManifest` | `ReferenceManifest` |
+|---|---|---|
+| Question answered | Which complete engine stack does this arena evaluate? | Which pristine candidate-free engine grades sealed trajectories? |
+| Untrusted proposal entries | Allowed (`ProposalContributionRef`) inside OCI isolation | Forbidden (empty stack only) |
+| Scope | One runtime, base engine, arena, and catalog snapshot | Above plus controller/worker dists, model bytes, hardware, tokenizer, workload, selection policy |
+| Timed | Stock reference B / candidate C under Policy 24/25 | Never (untimed Pristine T) |
+| Updates | Immutable; `with_contribution()` derives a new digest on crown | Immutable per quality authority |
 
-## Evaluation stack
+## Single-lane execution and marginal substitution
 
-`EvaluationStackManifest` identifies the complete incumbent used by a specific
-arena. It binds:
+Under speed policies 24 (single engine) and 25 (prefill/decode pair), one physical lane runs one engine at a time: a retained stock reference pair **B** (measured once per lane, 2 fresh boots), then up to 2 fresh candidate boots **C**, followed by eager untimed Audit **A** and candidate-free Pristine **T** (A and T run concurrently on PD prefill/decode splits, otherwise sequentially).
 
-- runtime and base-engine digests;
-- the arena digest;
-- the full target-catalog snapshot and digest; and
-- one content-addressed contribution reference per active target.
+```mermaid
+flowchart LR
+    E["Incumbent / Parent Stack<br/>(EvaluationStackManifest)"] --> C["Materialize C<br/>(1 target transition)"]
+    B["Retained Stock Ref B<br/>(2 boots on lane)"] --> L["Single Physical Lane<br/>Policy 24 / 25"]
+    C --> L
+    L -->|"slower-boot speed<br/>+ sealed trajectories"| A["Audit Role A<br/>(fresh eager, untimed)"]
+    A --> T["Pristine T<br/>(ReferenceManifest)"]
+    T --> V["Qualification Verdict<br/>-> Transactional Crown"]
+```
 
-Its entries are hostile `ProposalContributionRef` values, executed only inside
-the referee's isolation. `with_contribution()` creates a new immutable identity;
-it never edits the old one.
+`MarginalArmPlan` separates two stacks when planning a candidate arm:
 
-Conceptual shape:
+- **`incumbent`** is the commissioned baseline that **B** runs and **C** is graded against (the stock reference on stock-graded arenas).
+- **`parent`** (optional) is the stack **C** is assembled on when crowned entries ride underneath the candidate while **B**, the speed reference, and **T** remain stock (`stack_plan.py`).
+
+Replacing a target swaps only that target's entry in `entries`; disjoint targets (for example `prefix_cache` during a `forward_pass` transition) remain byte-identical, and the prior manifest digest stays retained for audit and rollback.
+
+## Three distinct identities
+
+| Identity | Binds | Changes when |
+|---|---|---|
+| Stack manifest digest | Selected `ProposalContributionRef` entries + runtime, base engine, arena, and catalog snapshot | Any entry, context digest, or catalog snapshot changes |
+| Engine-tree digest | Deterministic materialized files under `goldsplit_c_<digest>/` and rebuild plan | Selected source closure, namespace rewrite, or emitted file set changes |
+| Launch identity | Complete running engine: tree, native publication, image, model, tokenizer, topology, flags, workload | Any runtime launch input changes (equal stack digests do not imply equal launches) |
+
+## Schema and canonical digests
+
+### `EvaluationStackManifest`
 
 ```json
 {
@@ -42,101 +61,38 @@ Conceptual shape:
 }
 ```
 
-### Read an evaluation identity in layers
-
-- `runtime_digest` fixes the executable runtime context.
-- `base_engine_digest` fixes the engine before active contribution deltas.
-- `arena_digest` fixes the hardware/workload/policy comparison domain.
-- `catalog_snapshot` explains the target policy used at that time, while
-  `catalog_digest` authenticates those exact bytes.
-- `entries` names the active contribution for each economic target.
-
-Each entry separates the whole artifact digest, selected-payload digest,
-target-spec digest, and attribution digest. Two archives are therefore not the
-same marginal delta merely because they share a `bundle_id`, and historical
-evidence cannot be reinterpreted through a newer catalog.
-
-### A marginal transition
-
-Suppose the incumbent already contains a `prefix_cache` contribution and a new
-proposal wins `forward_pass`. The candidate is not a two-file bundle: the
-validator materializes a complete engine equal to the incumbent everywhere except
-the resolved `forward_pass` entry. After a complete audited PASS, settlement can
-derive a new evaluation stack by replacing that entry; the cache entry stays
-byte-identical. The old manifest remains a content-addressed rollback point.
-
-That transition changes the stack digest even when runtime, base engine,
-arena, and every unrelated contribution remain fixed.
-
-## Pristine reference
-
-`ReferenceManifest` is the separate quality authority used by pristine T. It
-binds an empty, candidate-free stack and its materialized tree, launch,
-runtime, base engine, arena, catalog, controller/worker distributions, exact
-model bytes, logical hardware, workload, tokenizer, and selection policy.
-
-T is untimed. It grades trajectories sealed by the replay speed stage only after
-any registered eager audit A has completed and
-candidate engines have been destroyed. Neither the incumbent evaluation stack nor a
-candidate's self-reported scores can substitute for this authority. Its teacher scoring
-reads every response position's logprob, so T turns off DeepSeek-V4.1's decoder SWA
-bounded replay, which refuses prompt logprobs.
-
-Reference identity is intentionally broader than a kernel catalog. It binds
-the controller and worker distributions, launch contract, sealed model bytes,
-logical hardware, tokenizer, workload, and selection policy. If any of those
-changes, old quality evidence cannot be silently attached to the new reference.
-
-## Proposal references
-
-A proposal reference separates the whole artifact from the economic core:
+Each `ProposalContributionRef` separates the whole archive (`artifact_digest`), the selected payload (`selected_payload_digest`), the bound target spec (`target_spec_digest`), and attribution (`attribution_digest`), deriving the economic delta identity:
 
 ```text
-selected_delta_digest = H(
-  target_id,
-  target_spec_digest,
-  selected_payload_digest
-)
+selected_delta_digest = H(target_id, target_spec_digest, selected_payload_digest)
 ```
 
-`ProposalContributionRef` names the hostile artifact digest beside the
-selected-payload, target-spec, and attribution digests, so padding or
-re-attributing an archive changes the artifact identity without changing the
-selected delta.
+Padding or re-attributing an archive changes `artifact_digest` without altering `selected_delta_digest`.
 
-## Canonical identity rules
+### `ReferenceManifest`
 
-- Parsing is exact-schema and rejects unknown or mistyped structure.
-- Catalog snapshots travel with their digests; installed policy cannot silently
-  reinterpret retained evidence.
-- Entry keys must equal each reference's target ID.
-- Target-spec digests must match the bound catalog context.
-- Active-target displacement and conflicts are revalidated.
-- Serialized ordering is canonical before a digest or signature is computed.
+`ReferenceManifest` binds an empty, candidate-free stack plus materialized tree, launch spec, runtime, base engine, arena, catalog, controller/worker distributions, sealed model bytes, logical hardware, tokenizer identity, workload, and selection policy. Because Pristine T scores per-token teacher NLL and entropy over every response position (`top_logprobs_num = 0`), it disables DeepSeek-V4.1's bounded decoder SWA replay (which refuses prompt logprobs).
 
-## Common rejection cases
+## Canonical rules and rejection cases
 
-| Symptom | Meaning |
+Manifests serialize with canonical JSON and domain-separated SHA-256 digests (`stack_identity.py`). Parsing fails closed on schema, digest, or catalog mismatches; never hand-edit digests to force a reopen.
+
+| Failure condition | Meaning / resulting authority |
 |---|---|
-| Unknown field during reopen | The object does not match the exact current schema |
-| Catalog digest and snapshot disagree | The supplied context is inconsistent or forged |
-| Entry key differs from `ref.target_id` | The mapping tries to relabel a contribution |
-| Target-spec digest differs | Qualification used another semantic contract |
-| Overlapping active targets | Catalog displacement/conflict exclusion was not applied canonically |
-| Runtime/base/arena context mismatch | The stack is being reopened under a different environment |
+| Unknown or mistyped field | Object violates exact schema; reopen refused |
+| `catalog_digest` ≠ `catalog_snapshot` | Inconsistent or forged catalog binding; refused |
+| `entries` key ≠ `ref.target_id` | Attempt to relabel a contribution across targets; refused |
+| `target_spec_digest` mismatch | Evidence bound to a different semantic contract; refused |
+| Overlapping active targets | Catalog displacement/conflict rules violated; refused |
+| Runtime, base engine, or arena mismatch | Stack reopened under a different environment; refused |
+| Incumbent advanced before settlement | Stale transition cannot overwrite live stack; must replan/revalidate |
 
-Treat these as identity failures, not migration hints. The safe response is to
-construct a new typed object through the appropriate transition and retain the
-old identity for audit and rollback.
+## Transactional updates and API boundaries
 
-## When to use each API
+Passing qualification does not directly mutate the incumbent stack. Settlement reopens one complete audited PASS for the measured contribution identity, revalidates the target transition against the current incumbent, and commits the updated `EvaluationStackManifest` transactionally in SQLite — preserving the prior manifest digest as an immutable rollback point.
 
-- Construct an `EvaluationStackContext` from validator-owned arena policy and
-  call `validate_against()` before planning the versioned speed schedule.
-- Use `with_contribution()` only for a catalog-valid evaluation transition; it
-  returns a new manifest and never edits the old one.
-- Construct and reopen `ReferenceManifest` independently of candidate engines;
-  never derive T from the current evaluation stack.
+- Construct `EvaluationStackContext` from validator-owned arena policy and call `validate_against()` before planning speed arms.
+- Call `with_contribution()` only for catalog-valid transitions; it returns a new manifest without modifying the old one.
+- Construct and reopen `ReferenceManifest` independently of candidate engines; never derive Pristine T from the current evaluation stack.
 
-Source: [`goldsplit/stack_manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_manifest.py) and
-[`goldsplit/eval/qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py).
+Source: [`stack_manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_manifest.py), [`stack_identity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_identity.py), [`stack_plan.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_plan.py), [`engine_tree.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/engine_tree.py), [`settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), and [`eval/qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py).

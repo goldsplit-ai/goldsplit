@@ -1,267 +1,140 @@
 # How miners earn rewards
 
-Goldsplit does not reward the act of uploading a kernel. It rewards a measured
-improvement that passes complete qualification and settlement. There is no TAO
-submission fee: GPU evaluation is funded via Gamma, and intake enforces a
-per-hotkey anti-spam limit of one evaluated submission per registered hotkey
-(infrastructure faults do not spend the hotkey). See
-[Submitting](submitting.md#step-by-step-commands).
+Miners earn validator weight by passing full qualification and beating the best
+prior rewarded speedup in their arena by at least **1.5%**. Submitting a bundle
+has no TAO fee; intake enforces **one evaluated submission per registered
+hotkey**, and infrastructure `NO_DECISION` outcomes do not spend your hotkey.
+Validators publish weights either standalone for Goldsplit, across static
+multi-arena pools, or as a **Joint Ingot** offer sharing weight with **Ingot**
+(a companion Bittensor competition).
 
-!!! tip "The 30-second answer"
-    You submit one optimization for a target in a validator-published evaluation
-    arena. The validator compares it with that arena's exact evaluation incumbent
-    on the registered workload and checks that it remains within the required
-    behavior and quality limits. If the same optimization passes one complete audited
-    qualification attempt and beats the best earlier rewarded PASS against the same
-    arena and incumbent by the required margin, its retained contribution earns V1
-    credit. Settlement may also name it the new **crown** for that target.
-
-    The active policy determines how that claim contributes to validator weights.
-    A separate publisher later combines all eligible claims into a weight vector and
-    confirms that vector on-chain. Merely submitting code or reporting a local
-    benchmark earns nothing.
-
-## Why participate?
-
-The opportunity is simple: make one published part of the validator's inference
-workload faster. If the improvement passes full qualification, your
-miner hotkey—the Bittensor identity used to submit—can receive a share of that
-validator's on-chain weight. Bittensor uses network weights to determine token
-emissions.
-
-Goldsplit is designed so that a participant can contribute one valuable part of an
-inference engine rather than build or operate the whole system. The validator
-supplies the model, workload, current stack, reference behavior, and measurement
-environment. The miner focuses on one published optimization target.
-
-The value proposition has three parts:
-
-- **Results, not promises.** Reward eligibility follows an end-to-end improvement
-  measured by the validator with retained speed and correctness evidence. It does not depend on a
-  self-reported benchmark or how large the submission is.
-- **One measured improvement.** A Qwen4 `engine` bundle can combine model, cache
-  and scheduler changes. The validator measures them together against stock.
-- **Verifiable credit.** The chain records which hotkey submitted each exact
-  bundle and when. Qualification, settlement, and the reward claim retain that
-  identity, creating an auditable record of the measured contribution.
-
-This is an opportunity, not a guaranteed payout. It is economically sensible
-only when your expected share under the operator's active policy justifies your
-development and compute costs. A failed or unqualified proposal has
-no reward claim, and an unconfirmed weight publication does not realize a
-projection on-chain.
-
-## From proposal to possible emission
-
-```text
-submit -> pass one complete audited qualification -> beat the best earlier rewarded PASS by the margin
-       -> V1 credit -> validator publishes confirmed weights -> network determines emission
+```mermaid
+flowchart LR
+    S["Submit<br/>encrypted .sealed"] --> P["Speed (Policy 24/25)<br/>2 boots · slower boot wins<br/>and ≥ 1.015× prior best"]
+    P --> A["Audit Role A<br/>eager · 0 violations<br/>and KV byte check"]
+    A --> T["Pristine T<br/>teacher NLL & entropy"]
+    T --> C["Credit (v1.7)<br/>ln(c/q) × stall × decay"]
+    C --> W["Weight Offer (1M ppm)<br/>standalone, static, or Ingot"]
 ```
 
-The stages have different meanings:
+## Qualification and eligibility
 
-| Stage | What it establishes | Reward status |
+Qualification grades each bundle on its slower candidate boot (`c`, the Policy
+24/25 revenue-rate or Qwen4 streamed-output point estimate against the retained
+stock reference). To earn credit, a proposal must pass speed, eager Audit Role A,
+and Pristine T quality, **and** clear the marginal reward bar:
+
+- **1.5% marginal bar (`c >= 1.015 * q`):** `q` is `1.0` for the first rewarded
+  PASS in a reward group (`arena` + incumbent stack) or the highest settled
+  speedup `c` among earlier rewarded PASSes in that group.
+- **Finalized arrival order:** On-chain finalized submission order sets
+  precedence, not evaluation completion order.
+- **Non-earning PASSes do not raise `q`:** A PASS that beats stock (`> 1.0`) but
+  falls short of `1.015 * q` earns no credit and leaves the bar unchanged for
+  later miners.
+- **Credit persists past crown turnover:** Becoming a crown is not required to
+  earn credit, and a later crown does not cancel an earlier rewarded PASS's
+  decaying credit.
+
+| Stage | What it establishes | Weight impact |
 |---|---|---|
-| Finalized reveal accepted into intake | Exact proposal identity, miner hotkey, and finalized arrival order | No reward |
-| Complete qualification `PASS` / `qualified` | Speed, graph, audit, and pristine quality gates passed | The distinct retained contribution earns V1 credit if it beats the best earlier rewarded PASS in its reward group by the margin |
-| Crown settled | Settlement selected the proposal and recorded its crown and standing claim together | Its retained PASS credit continues |
-| Weight publication confirmed | The intended recipients and weight values were read back from finalized chain state within the verifier tolerance | Goldsplit's projection is realized; token income remains network-dependent |
-| Crown retired | The standing claim is no longer active | Its retained PASS credit continues to decay under V1 |
-| Active claimant is absent from the metagraph | The claim stays active; that tick's allocated share cannot be paid to the miner | That family's ppm is burned to the validator hotkey; other families keep their ppm |
-| Evidence cannot reopen | Reward authority cannot be projected safely | Publication is held; the missing share is not redistributed |
+| Finalized reveal accepted | Bundle identity, miner hotkey, and arrival order | None |
+| Complete audited `PASS` (`qualified`) | Speed, graph capture, Audit A, and Pristine T passed | Earns v1.7 credit if `c >= 1.015 * q` |
+| Weight publication confirmed | Finalized chain weights match projected offer | Starts decay clock (`d`); realizes validator weight |
+| Later crown settled | New leader recorded in settlement | Earlier rewarded PASS keeps decaying credit |
+| Absent claimant at tick | Hotkey deregistered from active metagraph | Share routes to `validator_hotkey` (standalone) or `burn_hotkey` (Joint Ingot) |
 
-Settlement rechecks the evidence and selects a crown among competing proposals
-for the same or overlapping work. V1 credit includes every distinct retained
-qualified contribution that beats the best earlier rewarded PASS in its reward
-group by the margin, including one that does not become the crown. A reward group
-is one arena and one incumbent stack, so kernel and cache PASSes against the same
-baseline compete with each other. A crown leaves the commissioned baseline
-open to new submissions.
+## Credit formula (v1.7)
 
-The speedup used for settlement is the policy-24/25 revenue-rate point estimate:
+Policy `goldsplit.emissions.v1.7` scores each earning PASS on its **marginal
+gain** `c / q`, multiplied by a stall (waiting) bonus and half-life decay:
 
 ```text
-settled speedup = candidate revenue rate per span second
-                  / retained stock reference revenue rate per span second
+s      = floor((c / q) * 1_000_000) / 1_000_000
+stall  = 1 + (stall_bonus_ppm / 1_000_000) * sqrt((b - p) / 1800)
+decay  = 2 ^ (-(n - d) / h)
+credit = floor(ln(s) * stall * decay * 10^12)
 ```
 
-Qualification passes only when the one-sided lower bound on that speedup exceeds 1
-and the arena's service gates hold. Qwen4 measures streamed output with a
-full-replay throughput floor. Credit uses the point estimate.
+| Symbol | Meaning |
+|---|---|
+| `c`, `q` | Settled slower-boot speedup `c` and best preceding rewarded speedup `q` (`1.0` if first). |
+| `b`, `p` | Finalized submission block `b` and preceding earning PASS block `p` in the arena (`p = b` for the first winner). |
+| `n`, `d`, `h` | Current block `n`, decay-start block `d` (held at `decay = 1` until first confirmed weight publication, including `block_inclusion` confirmations), and `half_life_blocks` `h`. |
+| `stall_bonus_ppm` | Bonus strength frozen at `b`: `1,000,000` (full, always used in standalone and Joint Ingot) or a reduced value such as `250,000` (quarter-strength, available only under static arena allocation; e.g., a 7,200-block gap gives `1.5×` instead of `3.0×`). |
 
-## What “validator weight” means
+## Worked example: Alice and Bob
 
-Settlement records who earned credit. A separate publisher calculates how the
-validator should divide its weight among all eligible hotkeys and submits that
-division on-chain.
+Assume `h = 7,200` blocks (~1 day at 12 s/block) and weights are computed at
+block `n = 8,200`:
 
-That confirmed vector is Goldsplit's economic output, not a fixed cash or token
-prize. Bittensor combines it with the weights and stake of other active validators
-at the subnet's epoch. Network consensus, clipping, subnet emission, and the
-validator's realized influence determine the final miner emission. A Goldsplit
-claim therefore does **not** promise a fixed amount of TAO, alpha, fiat value, or
-even a fixed percentage of subnet emission.
+1. **Alice** submits first at `b = 1,000` (confirmed `d = 1,000`) and passes
+   with `c = 1.10x` over stock (`q = 1.00`, clears `1.015x`). With gap `0`
+   (`stall = 1.0`) and age `7,200` (`decay = 0.5`):
+   - `credit_Alice = floor(ln(1.10) * 1.0 * 0.5 * 10^12) = 47,655,089,902`
+2. **Bob** submits at `b = 2,800` (gap `1,800` blocks after Alice; confirmed
+   `d = 2,800`) and passes with `c = 1.155x` over stock. His relative speedup is
+   `c / q = 1.155 / 1.10 = 1.05x` (clears `1.015x`; Bob is scored on `+5%`, not
+   `+15.5%`), with age `5,400` (`decay = 2^(-0.75) ≈ 0.5946`):
+   - **Full stall (`1,000,000 ppm`):** `stall = 1 + 1.0 * sqrt(1800 / 1800) = 2.0`
+     -> `credit_Bob = 58,021,610,372`
+   - **Quarter stall (`250,000 ppm`, static arena allocation):** `stall = 1 + 0.25 * 1.0 = 1.25`
+     -> `credit_Bob = 36,263,506,482`
 
-The terms mean:
+Exact largest-remainder weight offers verified against
+[`goldsplit/economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py)
+and [`goldsplit/chain/ingot.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py):
 
-- a **claim** is the validator's record that a hotkey earned credit for an
-  accepted improvement;
-- a **projection** is the calculation that divides this validator's weight among
-  eligible hotkeys;
-- a **confirmed publication** means the intended recipients and weights were read
-  back from finalized chain state within the verifier tolerance; and
-- **realized emission** is the token amount the wider network ultimately
-  allocates.
+| Offer mode | Stall setting | Alice weight | Bob weight | Other pool |
+|---|---|---|---|---|
+| **Standalone Goldsplit** (`1,000,000 ppm`) | Full (`1,000,000`) | **450,952 ppm** (45.10%) | **549,048 ppm** (54.90%) | — |
+| **Static arena allocation** (100% single-arena pool, `stall_bonus_ppm = 250,000`) | Quarter (`250,000`) | **567,873 ppm** (56.79%) | **432,127 ppm** (43.21%) | — |
+| **Joint Ingot** (`goldsplit_ppm = 500,000`, full stall) | Full (`1,000,000`) | **225,476 ppm** (22.55%) | **274,524 ppm** (27.45%) | Ingot paid kings split **500,000 ppm** |
 
-### Why this page does not quote an alpha amount
+Reduced `stall_bonus_ppm` values require static arena allocation (`arena_allocation_path`),
+which cannot be combined with Joint Ingot; Joint Ingot offers always run at full stall
+(`1,000,000`).
 
-A Goldsplit weight share is one validator's intended allocation. It is not the
-miner's final Bittensor incentive share. At an epoch, Bittensor filters active
-permitted validators, weights their rows by stake, computes consensus, clips
-outlying weights, and only then derives each miner's incentive. The miner's alpha
-also depends on how much alpha is available to miners in that particular epoch.
+## Weight pools: standalone, multi-arena, and Joint Ingot
 
-That means a statement such as “this Goldsplit claim has 10% of one validator's
-weight” is not enough to calculate “this miner receives 10% of alpha.” A defensible
-alpha estimate needs a specific live subnet and epoch, its accumulated alpha,
-tempo and halving state, the complete active validator stake-and-weight matrix,
-the subnet's consensus parameters, and the resulting miner incentive. Those
-inputs can change until the epoch runs.
+The validator publishes one `1,000,000`-ppm weight vector per tick under one of
+three operator-announced pool modes:
 
-This page therefore gives no numeric alpha example. An honest example is a
-historical calculation from one exact finalized chain state, not a conversion from
-local speedup alone. See Bittensor's official
-[emissions and Yuma Consensus explanation](https://www.bittensor.com/docs/concepts/emissions).
+- **Standalone Goldsplit:** All active claims aggregate by hotkey and normalize
+  to `1,000,000 ppm`. If an active claimant leaves the metagraph, that tick's
+  share routes to `validator_hotkey` rather than inflating other claims.
+- **Static multi-arena:** The operator freezes per-arena integer ppm ceilings at
+  `b`; stall bonuses redistribute only inside each arena's pool, and unassigned
+  capacity burns to `burn_hotkey`. Mutually exclusive with Joint Ingot.
+- **Joint Ingot offer:** Shares `1,000,000 ppm` with **Ingot** (the companion
+  Bittensor competition) by splitting between Ingot's paid winners (*paid
+  kings*, receiving `1,000,000 - goldsplit_ppm`) and Goldsplit (`goldsplit_ppm`).
+  Before `activation_block` or before a registered non-burn Goldsplit earner
+  exists, Ingot gets `1,000,000 ppm` and Goldsplit gets `0`; once activated, the
+  split latches in store metadata.
+- **Joint Ingot hotkey summing & burn:** A hotkey holding both an Ingot king and
+  a Goldsplit claim receives the sum of both ppm shares. Absent or
+  validator-owned Goldsplit claimants burn to `burn_hotkey`.
 
-## Active reward policy
+!!! note "Validator weight ppm is not a fixed TAO or alpha payout"
+    Goldsplit outputs one validator's normalized weight vector (`1,000,000 ppm`).
+    Realized token income depends on Bittensor stake-weighted Yuma Consensus and
+    subnet emissions ([Bittensor emissions docs](https://www.bittensor.com/docs/concepts/emissions)).
 
-The operator announces the active standing-reward policy, including its exact
-digest, chain scope, arena, target catalog, and publication cadence.
+## Before spending GPU compute
 
-Each distinct retained audited PASS that beats the best earlier rewarded PASS in
-its reward group by the required margin earns credit based on its accepted
-improvement. Credit decays after confirmed publication and is allocated
-alongside other eligible claims. A crown is not required for each earning
-contribution.
+Confirm the operator's active announcement for:
 
-## How V1 standing rewards work
-
-V1 is relative rather than fixed:
-
-1. A distinct contribution with a complete audited PASS earns V1 credit when it
-   beats the best earlier rewarded PASS on the same arena and commissioned baseline by
-   at least the configured reward margin (1.5%); the first PASS must beat stock by the
-   same margin. An unpaid result does not raise the next miner's hurdle.
-   Finalized queue order determines precedence; completion order does not.
-2. The claim's starting credit uses its settled speedup divided by that
-   best preceding speedup. The first PASS uses a denominator of one.
-3. New credit starts decaying after its first qualifying confirmed weight
-   publication. Finalized submission time determines the waiting bonus and
-   applicable arena terms. Retained historical decay clocks stay unchanged.
-4. The projector reopens every live claim, aggregates credit by miner hotkey,
-   and normalizes all eligible credit into one 1,000,000-part weight vector.
-5. A separate signer journals, submits, reads back, and confirms that vector.
-6. A later crown can retire the previous standing claim, but the earlier retained
-   PASS continues earning decaying credit.
-
-For example, an earlier PASS at `1.10×` baseline and a later PASS at `1.12×`
-produce a scoring speedup of `1.12 / 1.10 = 1.018181…×`, or about **1.82%**
-improvement. Policy v1.7 uses this ratio in the logarithmic credit formula, floored to parts
-per million, rather than the later submission's full 12% baseline gain.
-Both the Winners table and submission details show the baseline comparison and
-queue-relative gain, with the earlier reservation identified. Qualification
-records, claim identities, and existing publication decay clocks remain intact.
-Explicitly grandfathered pre-policy runtime generations keep their original
-baseline-based scoring. Comparisons never cross arena or baseline identities.
-
-### Arena percentages and the reduced waiting bonus
-
-When static arena allocation is enabled, the operator announces arena percentages
-and a future submission cutoff for each settings change. Old submissions retain
-their recorded terms. New winners can still change everyone's actual payout share.
-
-The waiting bonus rewards a win after a gap without improvement in its arena.
-The quarter-strength rule reduces the **extra bonus**, while keeping improvement
-scoring and decay unchanged. For a 7200-block gap, the starting-score multiplier
-is 1.5 instead of 3. This gap is one day only if blocks take 12 seconds.
-The bonus affects how rewards are divided inside the arena, not its emission pool.
-
-Submissions before the announced cutoff keep their older bonus even if they
-qualify later. Check the operator's active allocation history: an omitted
-`stall_bonus_ppm` means the full older bonus, and `250000` selects quarter
-strength. Repository support does not mean this rule is already activated.
-
-An invalid target set or missing evidence prevents the complete projection. An
-active claimant absent from the metagraph does not: that family's allocated
-share is burned to the validator hotkey for the tick, and other families keep
-the ppm they would have received. Submission or readback failure leaves
-publication pending or held.
-
-### A simplified V1 example
-
-Suppose a candidate records a complete audited PASS with a settled speedup of
-`1.034x`: the candidate's API-priced revenue rate over the sealed workload is
-1.034 times the retained stock reference's. If it is the first PASS against
-that baseline, it is eligible and settlement uses `1.034x`.
-
-Under V1, the `3.4%` marginal improvement becomes the input to the claim's
-standing-credit calculation. It does **not** mean the miner receives 3.4% of
-tokens or alpha. The final Goldsplit weight share depends on that claim's age,
-every other live standing claim, claimant eligibility,
-and successful publication. If a later accepted contribution replaces this
-crown, its retained PASS credit continues to decay.
-
-The exact integer formula, flooring order, failure rules, and operator commands
-are in [Emissions policy](../reference/emissions-policy.md#legacy-v1).
-
-## What actually determines a miner's reward?
-
-At minimum:
-
-- the exact policy and parameters announced for the deployment;
-- the settled speedup from complete accepted qualification;
-- whether a distinct complete audited PASS has been retained and beats the best
-  earlier rewarded PASS in its reward group by the margin;
-- the proposal's finalized block, frozen arena percentage and waiting-bonus rule;
-- its confirmed decay-start block and retained decay adjustments;
-- other live standing claims;
-- whether the claimant hotkey remains eligible in the bound metagraph, or that
-  tick's allocated share is burned to the validator;
-- whether the validator publishes and confirms the calculated vector; and
-- Bittensor's consensus, subnet emission, and chain mechanics after publication.
-
-This is why a local speedup cannot be converted honestly into a token estimate
-by itself.
-
-## Check this before spending money
-
-Before renting GPUs or submitting, obtain the operator's current announcement
-and verify:
-
-- network and netuid;
-- active arena and target catalog;
-- eligible targets and current evaluation stack;
-- active incentive generation and exact policy digest;
-- policy parameters and weight-publication cadence;
-- claimant-registration requirements; and
-- the status or receipt surface used after reveal.
-
-If those facts are missing, there is no defensible payout estimate. Repository
-support for a policy is not evidence that a particular deployment has activated
-it, announced matching policy authority, or produced confirmed publication
-evidence.
-
-## What about unregistered work?
-
-There is no discovery lane. A cross-cutting idea that does not fit a registered
-target is not a valid submission; registering a new target is a reviewed
-validator-side change.
+1. Target network, `netuid`, active `arena`, and open targets in the catalog.
+2. Active emissions policy digest, `half_life_blocks`, and `stall_bonus_ppm`.
+3. Pool mode (standalone, static multi-arena percentages, or Joint Ingot
+   `goldsplit_ppm` and `activation_block`) and metagraph registration rules.
 
 ## Read the exact rules
 
-This page explains the participant-facing mechanism. The normative arithmetic
-and operational boundaries live in:
-
-- [Emissions policy](../reference/emissions-policy.md) — exact standing-reward formulas;
-- [Settlement and weights](../validator-guide/settlement-and-weights.md) — validator
-  settlement, signing, publication, and recovery;
+- [Emissions policy](../reference/emissions-policy.md) — exact integer rounding,
+  flooring order, and continuity rules.
+- [Settlement and weights](../validator-guide/settlement-and-weights.md#joint-ingot-offers)
+  — validator settlement, Joint Ingot offers, and publication confirmation.
+- [Submit on-chain](submitting.md) — hotkey registration, packaging, and chain
+  submission commands.

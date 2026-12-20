@@ -1,199 +1,116 @@
 # Threat model
 
-Goldsplit evaluates attacker-supplied Python and native GPU code. The production
-design assumes the candidate engine is fully hostile. Static scanning, typed manifests,
-and correctness tests reduce exposure; they are not the primary containment boundary.
+Goldsplit evaluates untrusted Python and native GPU code under the assumption that
+every candidate engine is fully hostile. This page defines the trust boundaries,
+implemented controls, and residual risks across finalized intake, OCI qualification,
+and weight publication. Production integration, release signing, and serving sit
+outside this repository
+([product model](../architecture/product-model.md#crown-and-ship-are-different-decisions)).
 
-This page describes implemented controls and the risks they do not close. It applies to
-the finalized-intake and OCI qualification path, not to direct development diagnostics.
+## Control goals and protected assets
 
-## Security objective
+Goldsplit enforces three independent control goals:
 
-Goldsplit does not attempt to make candidate code trustworthy. It tries to ensure that a
-hostile candidate can influence only the bounded engine computation it was admitted to,
-and that no economic or product transition occurs unless trusted, reopenable evidence
-proves the registered conditions.
+1. **Containment:** candidate code reaches only its bounded engine computation, never
+   ambient secrets, networks, host state, or later workloads.
+2. **Measurement integrity:** the host—never the candidate—owns identity, workload
+   selection, roles, clocks, output buffers, quality grading, and verdict construction.
+3. **Promotion integrity:** crown, settlement, and weight publication are distinct
+   authenticated transitions backed by reopenable evidence.
 
-That produces three independent control goals:
+Protected assets include:
 
-1. **Containment:** candidate code cannot reach ambient secrets, networks, state, or later
-   workloads through an authorized interface.
-2. **Measurement integrity:** the host, not the candidate, owns identity, workload, role,
-   timing, output buffers, quality authority, and verdict construction.
-3. **Promotion integrity:** crown, settlement, weight publication, integration, signing,
-   and serving are distinct authenticated transitions.
-
-A control can satisfy one goal without satisfying the others. No-egress OCI improves
-containment but does not make candidate-reported throughput trustworthy. A valid crown
-proves registered measurement, not safe production source.
-
-## Protected assets
-
-- Validator wallet and chain-signing authority.
-- Model weights and exact model identity.
-- Incumbent and candidate proposal bytes.
-- Workload selection secrets.
-- Host-owned timing, role assignment, and device observations.
-- Raw referee evidence, calibration, and SQLite state.
-- Evaluation-stack and reward-family state.
-- Release signing keys, reviewed source, registry identity, and serving model.
+- validator wallets, chain-signing keys, and bundle decryption keys;
+- model weights and exact content/receipt digests;
+- encrypted candidate archives and incumbent proposal bytes;
+- workload selection secrets, host clocks, and device observations;
+- SQLite intake state, content-addressed evidence, and evaluation-stack state.
 
 ## Trust boundaries
 
 | Component | Trust position |
 |---|---|
-| Chain and finalized event history | External consensus/order authority; availability and correctness assumed according to deployment policy |
-| HTTPS origin | Untrusted byte transport; URL, routing, archive, and content hash are validated |
-| Candidate proposal and native output | Hostile |
-| Candidate OCI engine | Hostile process inside constrained runtime |
-| Trusted controller and arena provider | Validator authority; must be reviewed and operated securely |
-| Pristine T worker | Candidate-free quality authority, still dependent on reviewed runtime/model/reference |
-| SQLite and evidence store | Trusted durable state, protected from unprivileged mutation; host administrator remains in scope |
-| Private recovery object store | Off-pod availability mirror of selected digest-bound state; never live SQLite/evidence authority; credentials, access policy, encryption, retention, and rollback resistance remain operator-controlled |
-| Shared-weight object store | Mutable availability layer; authenticated offer provenance is required in push-enabled mode, while push-disabled raw mode is explicitly operator-trusted |
-| Weights gateway | Trusted permit/authentication boundary with no chain-signing authority; it must retain push verification secrets and protect its response hotkey |
-| Weight signer and release signer | High-value control plane, kept outside evaluator containers |
-| Reviewed release container | Trusted product artifact after verification; not treated as a hostile candidate sandbox |
+| Chain and finalized history | External consensus and ordering authority |
+| HTTPS origin | Untrusted byte transport; URL, routing, archive, decryption, and `content_hash` are validated |
+| Candidate proposal & OCI engine | Hostile code inside a constrained, no-egress runtime |
+| Trusted controller & arena provider | Validator authority; must be reviewed and operated securely |
+| Pristine T worker | Candidate-free quality authority dependent on reviewed runtime, model, and reference policy |
+| SQLite and evidence store | Trusted durable state protected from unprivileged mutation; host root remains in scope |
+| Private recovery object store | Off-pod mirror of digest-bound snapshots; never live authority; access and encryption remain operator-owned |
+| Shared-weight store & gateway | Mutable availability layer; push-enabled mode verifies HMAC envelopes and live validator permits without holding chain-signing keys; push-disabled mode trusts its operator |
+| Weight signer (`follow-weights` / `set-weights`) | High-value chain-signing control plane kept outside evaluator containers |
 
 ## Threats and controls
 
-| Threat | Implemented control | Residual or assumption |
+| Threat | Implemented control | Residual risk or assumption |
 |---|---|---|
-| Hostile URL, SSRF, redirect, or archive | HTTPS only; TLS 1.2 minimum; globally routable DNS answers; pinned reviewed IP with SNI/hostname verification; every redirect revalidated; bounded raw gzip/tar preflight including PAX/GNU extension payloads; strict member/size/path rules; committed hash rederived | CA/DNS/origin compromise can affect availability; network stack and TLS library remain trusted |
-| Proposal changes after commit | Content hash is checked after extraction and again across immutable publication | Hash does not establish authorship, license, or safety |
-| Candidate imports or patches trusted controller | Controller parses candidate as data and never imports candidate Python/native; complete engine runs in a separate OCI worker | A container/kernel/runtime escape can cross the boundary |
-| Candidate exfiltrates model/evidence | Runtime has no network, a disposable writable root, exact read-only validator mounts, a private writable cache, bounded protocol; prebuild has no model/GPU/network/home/wallet | GPU/driver side channels, co-tenancy, host compromise, and undiscovered runtime flaws remain possible |
-| Candidate tampers with timer or role | Host assigns the physical lane and the exact incumbent/candidate roles of every boot, owns clocks, validates every replay request's host timing and token counts, observes device state, and controls teardown | Host clocks, firmware, driver, and provider scheduling must be trustworthy and calibrated |
-| Candidate fakes quality | Any required audit is collected in a separate eager/untimed role and host-regraded; candidate speed lifetimes are destroyed before candidate-free pristine T teacher-forces sealed trajectories | Reference bugs, audit sampling limits, and finite workload coverage remain possible; on a prefill/decode lane the audit's candidate engine runs on the other GPU half while T scores, so GPU/driver side channels and contention reach T (contention can only deny the PASS) |
-| Candidate behaves only on known shapes/prompts | Post-commit selection, sealed trajectories, typed graph requirements, and registered decode/long-prefill mixture | Workload overfitting cannot be eliminated; corpora and regimes need ongoing governance |
-| Candidate exploits noise | Sealed replay from flushed caches in fresh engine boots, a retained stock reference, a calibrated one-sided error budget at candidate boot boundaries, every window retained, and complete per-rank execution evidence before grading | Hardware drift since the stock reference was measured, boot-state outliers, cross-validator variance, and candidate-process receipt forgery remain operational concerns |
-| Candidate hangs or exhausts resources | Stage deadlines, CPU/memory/PID/file/shm/tmpfs bounds, cohort admission, retry budgets, forced container cleanup, durable leases | A GPU/driver hang may require host reset; sustained spam can still consume bounded capacity |
-| Repeated intake spam | Per-hotkey evaluated-submission limit (`max_evaluated_per_hotkey`, default `1`): once a registered hotkey has an evaluated submission (finalized `PASS` or candidate-fault `FAIL`), further submissions from that hotkey are rejected as `hotkey_already_evaluated`; infrastructure faults never spend the hotkey; GPU evaluation is funded via Gamma | Sybil hotkey registration remains an on-chain registration-cost boundary; the limit does not meter GPU work inside an admitted evaluation |
-| Candidate persists into later work | Ephemeral containers, read-only mounts, private tmpfs/cache, lease-scoped resources, restart recovery, post-run quiescence checks | Host/container-runtime compromise can persist beyond these controls |
-| Copy/front-run attack | Native timelock, finalized event priority, submitted-delta exact/normalized/containment fingerprints | Obfuscated or independently convergent implementations may evade or collide; structural similarity is advisory |
-| State replay or partial settlement | Chain-scoped single-writer SQLite, durable cursor/statuses, content-addressed evidence, lease generations, atomic settlement | Disk loss, privileged database edits, and faulty backup/restore are operator risks |
-| Recovery archive is truncated, substituted, oversized, or stale | SQLite online backup; closed manifest and content digests; bounded reads; reopen-after-upload; fresh-root semantic restore of SQLite, publications, evidence, and redacted journal | Object-store writers can deny service or replay an older valid snapshot; operators must pin the intended manifest, deny public access, protect credentials, configure encryption/versioning or object lock, and review any live cutover |
-| Recovery archive leaks sensitive state | Closed automatic scope excludes wallets, credentials, models, OCI images, caches, unredacted logs, and unrelated evidence; sealed inputs require explicit names; operational journal is redacted | Explicit sealed inputs and source-path metadata may still be sensitive; no client-side encryption is provided, so bucket policy and deployment encryption remain required |
-| Weight publication ambiguity | Separate signer; live metagraph refresh; intent-before-submit journal; exact recipient-set plus fixed-tolerance normalized-value readback and `last_update`; held state | Hotkey theft, malicious operator, chain faults, and policy disagreement remain external risks |
-| Shared-weight forgery, rollback, or replay | Eval push and its fresh exact acknowledgement are HMAC-authenticated; push-enabled storage retains an HMAC envelope over credential id and offer digest which the gateway verifies before response signing; current-offer writes reject block rollback/same-block conflict; followers pin gateway authority, require live permit, bound initial staleness, verify stable UIDs, and retain a monotonic signer journal | Network/object-store writers can deny service, and object-store writers can replay a previously valid envelope; a fresh follower may accept that replay within the configured freshness window; push-secret, gateway-hotkey, wallet, or host-root compromise remains authoritative. Push-disabled raw storage deliberately trusts its operator |
-| Crown automatically reaches production | No release path exists in the repository: a crown updates only the arena's evaluation stack, whose entries execute inside isolation | Integration into maintained source, release, key custody, and rollout are human/operational authorities outside this repository |
+| Hostile URL, SSRF, redirect, or archive bomb | HTTPS only (TLS 1.2+), globally routable DNS, pinned IP with SNI/hostname check, revalidated redirects, bounded gzip/tar preflight (incl. PAX/GNU), strict member/size/path rules, rederived `content_hash` | CA, DNS, or origin compromise can affect availability; OS TLS stack remains trusted |
+| Bundle eavesdropping or front-running | Native chain timelock commit-reveal, NaCl `SealedBox` (`x25519-sealedbox-v1`) recipient encryption (`chain/bundle_privacy.py`), and an 8-hour post-result dashboard disclosure delay (`dashboard/disclosure.py`) | Legacy plaintext archives stay readable if sent unencrypted; decryption-key compromise exposes archived ciphertexts |
+| Proposal mutation after commit | `content_hash` verified after decryption/extraction and again across immutable worker publication | Hash proves byte identity, not authorship, license, or safety |
+| Copy or repository-example submission | Finalized chain priority plus exact, normalized, and symmetric-containment delta fingerprints; automatic `validator_reference` rejection against `examples/` and `tests/fixtures/` (`chain/reference_copy_policy.py`) | Obfuscation or semantic rewrites can evade fingerprints; structural Python similarity is advisory only |
+| Controller import or patching | Controller parses candidate files as data and never imports candidate Python/native code; engine runs inside separate OCI workers | Container, kernel, or GPU driver escape can cross the boundary |
+| Model or evidence exfiltration | Prebuild has no GPU, model, network, or wallet; runtime has no network, exact read-only mounts, private `/goldsplit/runtime-cache`, disposable writable root, and bounded protocol ([isolation](isolation.md)) | GPU/driver side channels, co-tenancy, and host compromise remain out of scope |
+| Stock fallback masquerading as speedup | Qualification requires positive per-rank execution receipts for every registered slot, inside CUDA-graph capture where required; selected-path fallback invalidates evidence; host binds timing to launch identity | Closes accidental non-invocation; in-process receipt forgery by hostile code remains a known limit |
+| Timer, role, or workload gaming | Host assigns physical lane and boot roles, owns clocks, validates turn timing and token counts, seals trajectories with post-commit entropy, destroys candidate speed lifetimes, and grades on candidate-free pristine T (plus separate eager Audit A) | Workload overfitting, reference bugs, and finite sampling remain; on PD lanes Audit A shares the host's other GPU half while T runs (contention can deny `PASS`, not forge it) |
+| Exploiting measurement noise | Flushed caches in fresh boots on one physical lane, retained stock reference, calibrated one-sided error budget, every window retained | Hardware drift since reference capture, cross-validator variance, and boot outliers remain operational concerns |
+| Hangs, OOMs, or intake spam | Stage deadlines, CPU/memory/PID/nofile/shm/tmpfs caps, forced cleanup, durable leases, and `max_evaluated_per_hotkey` (default `1`; infrastructure faults never spend the hotkey) | Severe GPU hangs may require host reset; Sybil hotkeys remain bounded by on-chain registration cost |
+| Persistence across candidates | Ephemeral containers, read-only mounts, lease-scoped tmpfs, forced labeled cleanup, startup orphan recovery, post-run quiescence proof (unproven cleanup yields `NO_DECISION`) | Host or GPU driver/firmware persistence remains residual risk |
+| State replay, snapshot tampering, or leak | Chain-scoped single-writer SQLite, lease generations, atomic settlement; `chain-snapshot` uses online SQLite backup, digest manifests, reopen verification, redacted journals, and excludes wallets/models/images/caches | Object-store writers can deny service or replay older valid snapshots; snapshots lack client-side encryption so bucket policy and encryption remain mandatory |
+| Weight forgery, rollback, or ambiguity | Separate signer, live metagraph refresh, intent-before-submit journal, exact recipient-set + tolerance readback; shared-weight pushes use HMAC envelopes, block-monotonic offers, live validator permits, and follower freshness/UID gates | Compromised push secret, gateway hotkey, wallet, or host root remains authoritative; push-disabled raw storage trusts its operator |
+| Crown promoted directly to serving | No release or serving path exists in this repository; a crown updates only the arena's isolated evaluation stack | Integration into maintained source, licensing, security review, and rollout live outside this repository |
 
 ## Candidate isolation boundary
 
-Production uses two candidate stages:
+Production splits candidate execution across two disposable OCI stages:
 
-1. A native **prebuild** container parses the materialized tree and invokes only
-   validator-registered build patchers. It has no network, GPU, model, wallet, Docker
-   socket, or ambient host mount.
-2. A GPU **runtime** container receives only the exact model, materialized engine tree,
-   reopened native publication, selected GPUs, private runtime cache, and bounded session
-   protocol.
-
-Both use a digest-pinned local image, dropped capabilities, no-new-privileges, reviewed
-seccomp, non-root UID/GID, resource bounds, private `/tmp`, and no network. The prebuild
-root is read-only; the runtime root is a disposable writable overlay. See [Isolation](isolation.md).
-
-## Abuse stories
-
-Concrete attacker stories help reviewers test the composition of controls:
-
-### “I will make stock code look like my acceleration”
-
-The candidate tries to remain ineligible or fail and rely on fallback while the server
-still answers. Pre-selection stock routing is allowed for ordinary availability.
-Qualification requires positive execution coverage and treats
-selected-path fallback as invalid evidence: every scheduler rank must complete
-every registered slot, inside a CUDA-graph capture on a graphs-on run. These receipts close
-accidental non-invocation but not deliberate in-process forgery. End-to-end host timing
-is bound to the exact candidate launch identity.
-
-### “I will grade outputs that I know how to game”
-
-The candidate does not choose prompts, selection entropy, role, or quality reference. Its
-trajectory is sealed, its speed lifetimes are destroyed, and pristine T teacher-forces the
-selected trajectory, beside the candidate's eager audit on a
-prefill/decode lane. This reduces self-grading and known-prompt attacks;
-it does not eliminate finite-workload overfitting.
-
-### “I will persist into the next candidate”
-
-Writes are lease-scoped and ephemeral, roots/mounts are bounded, no network is available,
-and the host force-cleans labeled resources then proves device/process quiescence. If it
-cannot prove absence, the attempt is not converted into a candidate verdict and the host
-must be drained. Kernel/driver escape remains residual risk.
-
-### “I will turn a crown into production code”
-
-Evaluation manifests name hostile proposals and execute only inside isolation. There is
-no manifest type a crown can be promoted into. Integrating crowned source into maintained
-code, with its own provenance, license, security, compatibility, and test review, is a
-decision made outside this repository.
+1. **Native prebuild:** parses the materialized tree as data and runs only
+   validator-registered build patchers on a read-only root with no GPU, model, network,
+   wallet, or Docker socket.
+2. **GPU runtime:** mounts only the sealed model, materialized engine tree, reopened
+   native publication, bound GPUs, and lease-scoped `/goldsplit/runtime-cache` tmpfs on
+   a disposable writable overlay with `network=none` and reviewed seccomp
+   ([isolation](isolation.md)).
 
 ## Control-plane separation
 
-Evaluator workers never receive chain keys. `chain-validate` does not sign weights.
-Legacy `set-weights` runs separately against durable state and live chain
-readback.
+Evaluator workers never receive chain-signing keys, and `chain-validate` is intake-only.
+Legacy `set-weights` runs separately against durable state and live chain readback. The
+preferred split keeps evaluation off the signing path: `weight_offer_service` pushes an
+HMAC-authenticated offer to `serve-weights`, the gateway verifies the stored envelope and
+serves only callers with a live validator permit, and `follow-weights` submits on-chain
+from a separate signer host.
 
-The preferred shared-weight split keeps eval off the chain-signing path:
-the weight-offer service authenticates one exact offer to `serve-weights`; the
-gateway verifies its authenticated storage envelope and serves only callers
-with a live validator permit; `follow-weights` rebinds and submits from a
-separate signer host. The gateway's response signature authenticates the
-verified stored offer, not its economic correctness. Followers still apply
-freshness, UID, journal, and chain-readback gates. Running the gateway without
-push credentials changes the boundary: its configured storage becomes trusted
-operator input.
+Local commands (`scan`, `verify`, `check`) are contributor diagnostics only; validator
+OCI qualification decides speed, quality, and settlement
+([concepts](../get-started/concepts.md)).
 
-Release signing is separate again. A release build context contains a public verification
-key, never private signing material. The serving release uses reviewed source and may use
-host networking; it is not the hostile candidate container.
+??? note "Residual assumptions and security-review checklist"
 
-## Non-authoritative development paths
+    **Residual assumptions:** Goldsplit does not claim formal verification of Python,
+    CUDA, OCI, the Linux kernel, GPU drivers, or firmware; side-channel or co-tenancy
+    immunity; complete plagiarism detection; DoS immunity; protection against malicious
+    host root or arena providers; or Byzantine agreement across validators.
 
-`scan` and `verify` are contributor diagnostics. Contributor-controlled matched A/B
-profiling may load candidate code in model workers, but its process boundary is not
-equivalent to the production OCI controller, evidence graph, or pristine reference. No
-contributor-controlled execution path is acceptable for crownable work.
+    **Security-review checklist:**
 
-## Explicit nonclaims
-
-Goldsplit does not claim:
-
-- formal verification of Python, CUDA, OCI, the Linux kernel, GPU firmware, or drivers;
-- prevention of every side channel or cross-tenant attack;
-- complete detection of plagiarism or semantic equivalence;
-- immunity to denial of service or evaluator-capacity exhaustion;
-- universal performance or quality beyond the registered arena;
-- protection against a malicious host administrator, arena provider, reference, or
-  release signer;
-- Byzantine agreement among validators; or
-- that signatures, SBOMs, and reproducible digests replace security and license review.
-
-Security status should be stated as “implemented under these assumptions,” not simply
-“closed.”
-
-## Security-review checklist
-
-- Identify whether the change affects intake, prebuild, runtime, reference, settlement,
-  signing, or serving; do not reuse controls from a different boundary by analogy.
-- List new bytes, mounts, devices, network paths, environment keys, protocol fields,
-  patchers, subprocesses, and durable state visible to hostile code.
-- Confirm every candidate-controlled value is bounded and authenticated before allocation,
-  import, compilation, launch, or persistence.
-- Exercise malformed, oversized, timeout, crash, partial-write, restart, and cleanup-race
-  paths; verify ambiguous infrastructure cannot mint `FAIL` or `PASS`.
-- Prove stock fallback cannot masquerade as candidate execution in strict mode.
-- Reopen the resulting evidence and reconstruct the decision without process memory or
-  operator narrative.
-- Check that evaluator keys, release keys, wallet state, Docker control, model provenance,
-  and selection secrets stay outside candidate interfaces.
-- State residual risk explicitly, including host root, kernel/container runtime, GPU
-  driver/firmware, registry, reference policy, and signing-key custody as applicable.
+    1. Identify the exact boundary changed (intake, prebuild, runtime, reference,
+       settlement, or weight signing); never reuse controls across boundaries by analogy.
+    2. Enumerate every new byte, mount, device, environment variable, protocol field,
+       patcher, subprocess, or durable state visible to candidate code.
+    3. Bound and authenticate every candidate-controlled input before allocation, import,
+       compilation, launch, or persistence.
+    4. Exercise malformed, oversized, timeout, crash, restart, and cleanup-race paths;
+       verify infrastructure ambiguity yields `NO_DECISION`, never `PASS` or `FAIL`.
+    5. Confirm stock fallback cannot pass as candidate execution and decisions reopen
+       from retained evidence without process memory.
+    6. Keep wallets, decryption keys, push secrets, Docker control, and selection secrets
+       outside all candidate interfaces.
 
 ## Source anchors
 
 - [HTTPS intake](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py)
+- [Bundle encryption](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/bundle_privacy.py)
+- [Reference copy policy](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/reference_copy_policy.py)
 - [OCI native prebuild](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_prebuild.py)
 - [OCI runtime controller](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_backend.py)
 - [Causal qualification](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py)

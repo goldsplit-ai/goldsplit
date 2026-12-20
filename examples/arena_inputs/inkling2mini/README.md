@@ -56,11 +56,11 @@ at `/model`, this folder at `/arena` and a writable directory at `/work`. Use
 
 Three targets bind on this model:
 
-- `forward_pass` binds the MoE blocks, `model.layers.*.mlp`. Inkling 2 registers its
-  decoder as `llm` behind a `model` property. On a DSpark verify window of up to 32
-  tokens a block returns its routed rows (`RoutedOutput`) rather than one tensor, and
-  the audit grades the rows. Attention, convolution and whole decoder-layer nodes do not
-  bind yet.
+- `forward_pass` binds every Inkling 2 module (including `model.layers.*.mlp`,
+  attention, convolution, and whole decoder layers). Inkling 2 registers its decoder as
+  `llm` behind a `model` property. On a DSpark verify window of up to 32 tokens a MoE
+  block returns its routed rows (`RoutedOutput`) rather than one tensor, and the audit
+  grades the rows as well as sliding-window, conv, attention-residual, and loop state.
 - `prefix_cache` binds the scheduler's tree cache.
 - `engine` binds the queue order and the listed scheduler decisions.
 

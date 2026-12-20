@@ -14,6 +14,8 @@
   --md-primary-fg-color: #17150f;
   --md-primary-bg-color: #f1ece1;
   --md-accent-fg-color: #e8bf62;
+  --md-typeset-a-color: #e8bf62;
+  --md-code-bg-color: #16140f;
   --goldsplit-ink: #f1ece1;
   --goldsplit-muted: #9a9282;
   --goldsplit-border: rgba(224, 178, 76, 0.2);
@@ -25,6 +27,8 @@
   --md-primary-fg-color: #16130e;
   --md-primary-bg-color: #fbfaf6;
   --md-accent-fg-color: #87620f;
+  --md-typeset-a-color: #8a6108;
+  --md-code-bg-color: #f3f0e7;
 }
 
 html {
@@ -34,6 +38,10 @@ html {
 body,
 input {
   font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.md-grid {
+  max-width: 72rem;
 }
 
 .md-header {
@@ -48,11 +56,11 @@ input {
 }
 
 .md-tabs {
-  border-bottom: 1px solid rgba(224, 178, 76, 0.12);
+  border-bottom: 1px solid rgba(224, 178, 76, 0.14);
 }
 
 .md-main__inner {
-  margin-top: 1.3rem;
+  margin-top: 1.2rem;
 }
 
 .md-content__inner {
@@ -62,14 +70,22 @@ input {
 .md-content h1 {
   font-weight: 760;
   letter-spacing: -0.035em;
+  margin-bottom: 0.9rem;
 }
 
 .md-content h2 {
   border-top: 1px solid var(--goldsplit-border);
   font-weight: 720;
   letter-spacing: -0.025em;
-  margin-top: 2.5rem;
-  padding-top: 1.5rem;
+  margin-top: 2rem;
+  padding-top: 1.15rem;
+}
+
+.md-typeset h1 + h2,
+.md-typeset .goldsplit-hero + h2 {
+  border-top: 0;
+  margin-top: 1.5rem;
+  padding-top: 0;
 }
 
 .md-content h3 {
@@ -82,32 +98,61 @@ input {
 }
 
 .md-typeset code {
-  border: 1px solid var(--goldsplit-border);
+  border: 1px solid color-mix(in srgb, var(--md-default-fg-color) 10%, transparent);
   border-radius: 0.28rem;
+  padding: 0.05em 0.32em;
 }
 
 .md-typeset pre > code {
   border: 0;
+  padding: 0;
+}
+
+.md-typeset div.highlight pre {
+  border: 1px solid var(--goldsplit-border);
+  border-radius: 0.5rem;
 }
 
 .md-typeset table:not([class]) {
   border: 1px solid var(--goldsplit-border);
   border-radius: 0.45rem;
   box-shadow: none;
-  display: table;
-  overflow: hidden;
-  width: 100%;
+  font-size: 0.82rem;
 }
 
 .md-typeset table:not([class]) th {
   background: color-mix(in srgb, var(--md-default-fg-color) 6%, transparent);
   font-weight: 700;
+  padding: 0.58rem 0.75rem;
+}
+
+.md-typeset table:not([class]) td {
+  padding: 0.52rem 0.75rem;
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  background: color-mix(in srgb, var(--goldsplit-gold) 6%, transparent);
+}
+
+.md-typeset table:not([class]) td:first-child code {
+  white-space: nowrap;
 }
 
 .md-typeset .admonition,
 .md-typeset details {
+  border: 1px solid var(--goldsplit-border);
+  border-left-width: 3px;
   border-radius: 0.45rem;
   box-shadow: none;
+}
+
+.md-typeset .tabbed-set > input:checked + label {
+  border-color: var(--goldsplit-gold);
+  color: var(--md-accent-fg-color);
+}
+
+.md-typeset .tabbed-labels {
+  box-shadow: inset 0 -1px 0 var(--goldsplit-border);
 }
 
 .goldsplit-hero {
@@ -118,9 +163,9 @@ input {
   border: 1px solid rgba(224, 178, 76, 0.24);
   border-radius: 1rem;
   color: #f1ece1;
-  margin: 0 0 2.2rem;
+  margin: 0 0 2rem;
   overflow: hidden;
-  padding: clamp(2rem, 5vw, 4.5rem);
+  padding: clamp(1.8rem, 4.5vw, 3.6rem);
   position: relative;
 }
 
@@ -146,23 +191,23 @@ input {
   font-size: 0.72rem;
   font-weight: 750;
   letter-spacing: 0.14em;
-  margin-bottom: 0.8rem;
+  margin-bottom: 0.75rem;
   text-transform: uppercase;
 }
 
 .goldsplit-hero h1 {
   color: #fbfaf6;
-  font-size: clamp(2.25rem, 6vw, 4.4rem);
-  letter-spacing: -0.055em;
-  line-height: 0.98;
+  font-size: clamp(2.1rem, 5.2vw, 3.8rem);
+  letter-spacing: -0.05em;
+  line-height: 1.02;
   margin: 0;
-  max-width: 15ch;
+  max-width: 18ch;
 }
 
 .goldsplit-hero p {
   color: #d3ccbc;
-  font-size: clamp(1rem, 2vw, 1.18rem);
-  line-height: 1.65;
+  font-size: clamp(1rem, 1.8vw, 1.14rem);
+  line-height: 1.6;
   max-width: 46rem;
 }
 
@@ -170,7 +215,7 @@ input {
   display: flex;
   flex-wrap: wrap;
   gap: 0.7rem;
-  margin-top: 1.5rem;
+  margin-top: 1.4rem;
 }
 
 .goldsplit-actions .md-button {
@@ -187,7 +232,7 @@ input {
   display: grid;
   gap: 1rem;
   grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-  margin: 1.4rem 0 2rem;
+  margin: 1.3rem 0 1.8rem;
 }
 
 .goldsplit-card {
@@ -196,7 +241,8 @@ input {
   border-radius: 0.7rem;
   color: inherit;
   display: block;
-  padding: 1.2rem;
+  padding: 1.15rem;
+  text-decoration: none;
   transition: border-color 150ms ease, transform 150ms ease;
 }
 
@@ -207,8 +253,8 @@ input {
 
 .goldsplit-card strong {
   display: block;
-  font-size: 1rem;
-  margin-bottom: 0.35rem;
+  font-size: 0.98rem;
+  margin-bottom: 0.3rem;
 }
 
 .goldsplit-card span {
@@ -217,11 +263,26 @@ input {
   line-height: 1.5;
 }
 
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid.cards > ol > li {
+  background: color-mix(in srgb, var(--md-default-bg-color) 95%, var(--goldsplit-gold));
+  border: 1px solid var(--goldsplit-border);
+  border-radius: 0.7rem;
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ol > li:hover {
+  border-color: color-mix(in srgb, var(--goldsplit-gold) 62%, transparent);
+  box-shadow: none;
+  transform: translateY(-2px);
+}
+
 .goldsplit-metric-row {
   display: grid;
   gap: 0.8rem;
   grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
-  margin: 1rem 0 2rem;
+  margin: 1rem 0 1.8rem;
 }
 
 .goldsplit-metric {
@@ -250,9 +311,12 @@ input {
   text-transform: uppercase;
 }
 
-.goldsplit-pill--proven { color: var(--goldsplit-gold); }
-.goldsplit-pill--pending { color: #e8bf62; }
-.goldsplit-pill--historical { color: #9a9282; }
+.goldsplit-pill--proven { color: #87620f; }
+.goldsplit-pill--pending { color: #6e4f0b; }
+.goldsplit-pill--historical { color: var(--goldsplit-muted); }
+
+[data-md-color-scheme="slate"] .goldsplit-pill--proven { color: var(--goldsplit-gold); }
+[data-md-color-scheme="slate"] .goldsplit-pill--pending { color: #e8bf62; }
 
 .mermaid {
   background: color-mix(in srgb, var(--md-default-bg-color) 96%, var(--goldsplit-gold));
@@ -266,10 +330,6 @@ input {
 @media screen and (max-width: 44.984375em) {
   .goldsplit-hero {
     border-radius: 0.65rem;
-    padding: 1.6rem;
-  }
-
-  .md-typeset table:not([class]) {
-    display: block;
+    padding: 1.5rem;
   }
 }

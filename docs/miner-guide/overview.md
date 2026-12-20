@@ -1,158 +1,130 @@
 # Miner guide
 
-Goldsplit accepts source proposals that make a validator-owned inference engine
-faster without changing its required behavior. A miner contributes one
-registered delta, the validator evaluates that delta inside the exact incumbent
-stack, and only fully qualified wins can become a crown.
-
-This is not a contest for self-reported microbenchmarks. The validator owns the
-model, runtime, prompts, reference behavior, build, launch policy, measurements,
-and final decision.
-
-## Why participate
-
-A miner has an opportunity to earn a share of validator weight by becoming the
-independently verified performance frontier in one published evaluation arena.
-Submission itself earns nothing. A proposal earns credit when one complete audited
-qualification passes and its speedup beats the best earlier rewarded PASS against
-the same arena and incumbent by the required margin. The validator later combines
-eligible credit into a weight vector and publishes it on-chain.
-
-```text
-proposal -> one complete audited PASS -> reward comparison -> credit -> confirmed weights
-```
-
-[Read how miner rewards work in plain English →](incentives.md)
-
-## The job in one sentence
-
-Find one validator-registered boundary that matters to the published workload,
-implement exactly that boundary, and show that substituting only your delta into the
-current incumbent produces a reproducible end-to-end improvement without weakening
-behavior.
-
-The speed comparison includes dispatch, synchronization, graph replay and
-downstream work. Measure the effect on the entire engine.
-
-## Choose your path before writing code
-
-Use one registered target per bundle. For [Qwen4 on an H100](examples.md#qwen4-on-a-single-h100)
-that target is `engine`. You can combine disjoint model nodes, `tree_cache`,
-`queue_order` and `batch_policy` in one measurement. Include a model node or
-`tree_cache` for the stock baseline. Other arenas may open separate targets.
-
-- **Model kernels (`forward_pass`).** Name one supported module or several
-  disjoint modules in the served model. The bundle replaces each module's
-  `forward`, accepts its stock arguments and returns its result structure. Use an
-  enclosing module when the optimization crosses internal calls.
-- **Prefix cache (`prefix_cache`).** Name `tree_cache`, the scheduler's prefix
-  cache. The factory `entry(cache)` returns a subclass of the runtime cache's type.
-  The candidate runs the incumbent kernels with your cache against the incumbent
-  kernels with the incumbent cache (stock SGLang's until a cache is commissioned),
-  and the validator checks the bytes behind every prefix your cache serves. The
-  cache runs outside CUDA graphs. It applies only to arenas that serve with prefix
-  caching. See [the prefix cache](slots.md#the-prefix-cache).
-
-Only a declared scheduler slot can change the corresponding scheduling decision.
-Sampling and unrelated engine settings remain under validator control.
-
-## The three identities to keep separate
-
-The **arena** identifies the commissioned model/runtime and workload. A **slot**
-identifies an execution boundary: a node address such as `model.layers.*.mlp`, or
-`tree_cache`. The registered **target** admits the bundle's declared slots and ties
-them to evaluation and reward policy.
-
-```toml
-[competition]
-target = "engine"
-mode = "slot"
-arena = "qwen435b-h100-node-v1"
-```
-
-The manifest requests an existing target; it does not grant new authority. See
-[Slots and targets](slots.md) and [Kernel ABI](kernel-abi.md).
-
-`verify` is scanning plus import/signature smoke. Use
-[`check` in the published image](your-first-kernel.md#6-move-to-the-matching-gpu-environment)
-for the live model binder, audit and captured execution.
-
-## What happens to a submission
-
-Goldsplit keeps two objects distinct, and keeps both away from serving:
-
-1. A **proposal** is the source archive you publish and commit on-chain. It is
-   untrusted input, not an engine dependency.
-2. A **crown** is a fully qualified marginal win for one registered
-   target in one evaluation stack. It is measurement evidence; reward credit
-   comes from the PASS's reward comparison, and a crown is not required for it.
-
-Nothing after a crown is automatic. Integrating crowned source into maintained code and
-any release are maintainer decisions outside this repository; a crown is not permission to
-ship miner code.
-
-That separation is part of the product contract, not release ceremony. Read
-the full [product model](../architecture/product-model.md)
-before working on an advanced target.
-
-## How qualification works
-
-For a registered target, the validator constructs an exact marginal comparison:
-
-- **B**: the exact incumbent, measured once per lane as a retained stock
-  reference under speed policy 24 (single engine) or 25 (PD pair);
-- **C**: the one-target-transition candidate, replaying the same workload in
-  up to two fresh boots on the same lane;
-- **A**: a registered eager, untimed audit role for the candidate delta; and
-- **T**: a candidate-free pristine reference used once the timed candidate boots
-  are torn down, beside A on a prefill/decode lane.
-
-Each boot replays the sealed workload on the same lane. The lower confidence
-bound on the speedup must exceed one and the arena's service gates must pass.
-Qwen4 scores streamed output per second with 96 sessions offered and requires
-at least 97% of stock throughput through the final reply. A slow first boot
-can end qualification early. See [scoring](../validator-guide/scoring.md).
-
-After a speed PASS the quality gate takes its stock-drift controls from the
-retained stock reference. Then A supplies the registered sampled slot regrade,
-and T prevents “fast because behavior changed” from becoming a win.
-
-One complete audited PASS qualifies a proposal for settlement. After the
-complete audited attempt, the durable intake state is
-`qualified`; settlement and confirmed weights remain separate.
-
-The evaluation design and evidence objects live in
-[qualification.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py),
-[qualification_runner.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py),
-and [arena_service.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_service.py).
-
-## How rewards work
-
-Reward details depend on the policy announced by the operator; a local speedup is
-never enough to estimate income. Read [How miners earn rewards](incentives.md).
-
-## Your development loop
-
-The local CLI provides static and component diagnostics:
+Optimize one registered boundary in a validator-owned **vLLM** or **SGLang**
+serving engine, verify it in the published Docker image, and earn validator
+weight when your bundle beats the incumbent end-to-end.
 
 ```bash
-python -m goldsplit.cli scan my_bundle
-python -m goldsplit.cli verify my_bundle
+kit=examples/arena_inputs/qwen435b
+python -m goldsplit.cli scan "$kit/controls/combined"
+python -m goldsplit.cli verify "$kit/controls/combined"
 ```
 
-`scan` checks the manifest and source. `verify` adds registration, import and
-signature checks. `goldsplit check` runs the audit and graph checks in the
-arena image. Only the validator can qualify a bundle on the sealed workload.
+## What you can optimize
 
-Use the technical guide in this order:
+Each bundle declares one registered `target` and one or more `slot` entries in
+`manifest.toml` for a commissioned `arena` (model, runtime, and workload).
 
-1. [Slots and targets](slots.md)
-2. [Bundle format](bundle-format.md)
-3. [Kernel ABI](kernel-abi.md)
-4. [Your first kernel](your-first-kernel.md)
-5. [Finding a win](finding-a-win.md)
-6. [Submitting](submitting.md) — copy-paste chain-submit sequence and admission rules
-7. [Diagnostics](diagnostics.md)
+| Target | Runtimes | Registered slots | Notes |
+|---|---|---|---|
+| `engine` | vLLM, SGLang | `model.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy` (vLLM), `sglang.*` (SGLang) | Active target for [Qwen4 35B on 1×H100](examples.md#qwen4-on-a-single-h100); measures kernels, cache, and scheduling together. |
+| `forward_pass` | vLLM, SGLang | `model`, `model.*`, `logits_processor` | Replaces one module or disjoint submodules (including MTP/DSpark draft layers); nested calls run stock. |
+| `prefix_cache` | vLLM, SGLang | `tree_cache` | Subclass of vLLM `KVCacheManager` or SGLang `BasePrefixCache`; runs outside CUDA graphs. |
+| `engine_weights` | SGLang | All `engine` slots + `weights` | Adds `.safetensors` scale or weight tensors (such as NVFP4 input scales) alongside `engine` slots. |
 
-Before reveal, verify the arena, source files, audit coverage and graph receipts
-for every claimed address and rank. Revealed bytes cannot be repaired in place.
+On a stock baseline, pair scheduler slots (`queue_order`, `batch_policy`, or
+`sglang.*`) with a model node or `tree_cache` — see
+[Slots, targets & ABIs](slots.md#arena-availability) and
+[Bundle & manifest schema](../reference/manifest-schema.md).
+
+## The 3-step loop
+
+```mermaid
+flowchart LR
+    Local["1. CPU check<br/>scan and verify"] --> GPU["2. Docker GPU check<br/>goldsplit check"]
+    GPU --> Submit["3. Submit on-chain<br/>chain-publish and chain-submit"]
+    Submit --> Speed["Speed (Policy 24/25)<br/>2 stock vs up to 2 cand boots"]
+    Speed --> Audit["Audit A and Pristine T<br/>numerics, KV bytes, quality"]
+    Audit --> Credit["v1.7 Credit and Weights<br/>standalone or Joint Ingot"]
+```
+
+1. **CPU check:** `scan` validates `manifest.toml`, static rules, and Triton
+   compilability; `verify` imports entries in a child process to check signatures.
+2. **Docker GPU check:** `goldsplit check` runs an eager audit and a fresh
+   graphs-on engine in the arena image. Local checks verify plumbing only—the
+   validator decides speed and quality ([Core concepts](../get-started/concepts.md)).
+3. **Submit on-chain:** `chain-publish` encrypts (`.sealed`) and uploads your
+   bundle; `chain-submit` commits its hash and URL on-chain.
+
+## Qualification at a glance
+
+Qualification binds one physical GPU lane at a time — either single-engine
+(Policy 24) or prefill/decode (Policy 25) — comparing two retained stock boots
+(**B**) against up to two fresh candidate boots (**C**). The slower candidate
+boot must clear a 90% one-sided speedup lower bound `> 1.0x`, pass arena service
+gates, and beat the prior rewarded PASS by at least `1.5%`.
+
+Eager **Audit A** then checks slot numerics and KV bytes, and candidate-free
+**Pristine T** grades output quality. One complete audited PASS qualifies for
+settlement and v1.7 credit; integrating crowned code into releases is a separate
+maintainer decision ([Product model](../architecture/product-model.md#crown-and-ship-are-different-decisions)).
+
+## Explore the Miner docs
+
+<div class="grid cards" markdown>
+
+-   **How rewards work**
+
+    ---
+
+    Eligibility, v1.7 credit math, and standalone vs. Joint Ingot splits.
+
+    [Read rewards →](incentives.md)
+
+-   **Your first kernel**
+
+    ---
+
+    Minimal `manifest.toml` + `prepare`/`entry` kernel and GPU `check`.
+
+    [Start tutorial →](your-first-kernel.md)
+
+-   **Qwen4 & example kits**
+
+    ---
+
+    H100 Docker commands for Qwen4 plus Inkling 2 Mini and Kimi K3.1 Pro.
+
+    [Open kits →](examples.md)
+
+-   **Slots, targets & ABIs**
+
+    ---
+
+    Exact callable signatures, vLLM/SGLang support, and composition rules.
+
+    [Browse ABIs →](slots.md)
+
+-   **CUDA graph safety**
+
+    ---
+
+    Keep node kernels capture-safe on every rank and check exempt slots.
+
+    [Check rules →](graph-safety.md)
+
+-   **Finding a win**
+
+    ---
+
+    Policy 24/25 profiling playbook: Triton/CuTeDSL/CUDA levers and `batch_policy`.
+
+    [Read playbook →](finding-a-win.md)
+
+-   **Submit on-chain**
+
+    ---
+
+    Encrypt, host, and commit `.sealed` bundles with `chain-publish` and `chain-submit`.
+
+    [Submit now →](submitting.md)
+
+-   **Troubleshooting & failures**
+
+    ---
+
+    Diagnose verdicts with `goldsplit explain`, `chain-miner-report`, and receipts.
+
+    [Debug runs →](diagnostics.md)
+
+</div>

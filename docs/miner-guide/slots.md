@@ -1,171 +1,197 @@
-# Slots and contribution targets
+# Slots, targets, and ABIs
 
-The registered targets determine which parts of the serving engine a miner can
-change. `forward_pass` accepts model modules, `prefix_cache` accepts the
-scheduler's `tree_cache`, and an arena with `engine` open accepts the waiting
-queue's order and the scheduler decisions the validator lists. One with
-`engine_weights` open also accepts a file of weights. The arena owns the workload and
-evaluation.
+Every Goldsplit contribution targets one registered slot family in the serving engine. Pick the smallest module or scheduler hook enclosing your optimization, declare its target in `manifest.toml`, and match the exact runtime ABI below.
 
-## Current slot catalog
+## Master optimization surface
 
-Use the published arena's supported-node information and exact runtime source
-to select a module. These are examples of the address grammar, not a guarantee
-that every model contains or admits each address:
+| Slot / pattern | Admitted targets | SGLang | vLLM | Exact ABI | Audited | Graph-captured | Example |
+|---|---|---|---|---|---|---|---|
+| `model`, `model.*` (incl. draft/MTP layers e.g. `model.layers.<depth>`, Qwen4 `model.layers.40.mlp`) | `forward_pass`, `engine`, `engine_weights` | Yes | Yes | Optional `prepare(module) -> prepared`; `entry(prepared, *args, **kwargs)` | Yes (per-node eager) | Yes (except PD prefill `eager_members`) | [miner_node_identity](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_node_identity) |
+| `logits_processor` | `forward_pass`, `engine`, `engine_weights` | Yes | Yes | Same node ABI; vLLM runs in `GPUModelRunner.sample` after graph replay | Yes | SGLang: Yes; **vLLM: No** | [qwen435b/controls/combined](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b/controls/combined) |
+| `tree_cache` | `prefix_cache`, `engine`, `engine_weights` | Yes | Yes | `entry(cache) -> ConcreteSubclass \| type(cache) \| None`; no `prepare` | Yes (KV content) | No | [qwen435b/controls/combined](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b/controls/combined) |
+| `queue_order` | `engine`, `engine_weights` | Yes | Yes | `entry(view) -> perm` (`0..N-1` over waiting requests); no `prepare` | No | No (auto-covered on bind) | [miner_prefill_scheduler](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_prefill_scheduler) |
+| `batch_policy` | `engine`, `engine_weights` | No | Yes | `entry(view) -> dict` (running order, admission, budgets, retraction); no `prepare` | No | No (requires real `completed` receipt) | [qwen435b/controls/combined](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b/controls/combined) |
+| `sglang.<path>` (11 listed `ENGINE_OBJECTS` or their methods) | `engine`, `engine_weights` | Yes | No | `entry(stock) -> subclass \| callable \| None`; no `*`, no `prepare` | No | No (auto-covered on bind) | [slot-contract.md](../architecture/slot-contract.md#engine-objects) |
+| `weights` | `engine_weights` | Yes | No | Data only (`slot` + `source` `.safetensors`, no `entry`/`prepare`) | Yes (per-value) | No | [slot-contract.md](../architecture/slot-contract.md#a-bundles-own-weights) |
 
-| Address | Scope |
-|---|---|
-| `model.layers.*.mlp` | Every matching layer's MLP |
-| `model.layers.3` | Decoder layer 3 |
-| `model.layers.*.self_attn.q_b_proj` | Matching attention projection modules |
-| `model` | Whole decoder stack, only where the arena can grade it |
-| `tree_cache` | The scheduler's runtime cache object (see below) |
-| `queue_order` | The order in which waiting requests are admitted ([contract](../architecture/slot-contract.md#the-queue-order)); `entry(view)` returns a permutation, target `engine` |
-| `batch_policy` | [vLLM running order, admission and prefill budgets](../architecture/slot-contract.md#vllm-batch-policy) on the `engine` target |
-| `sglang.<dotted path>` | One listed scheduler decision or a method of a listed class ([contract](../architecture/slot-contract.md#engine-objects)); `entry(stock)` returns its replacement, target `engine` |
-| `weights` | A `.safetensors` file of tensors that replace the checkpoint's ([contract](../architecture/slot-contract.md#a-bundles-own-weights)); no entry, target `engine_weights` |
-
-`*` matches exactly one segment. The binder refuses addresses that match no
-module and parent/child claims that overlap. Binding succeeds only when the
-requested method exists in the served model; actual execution and audit
-coverage are checked separately.
-
-## Current availability
-
-The [Qwen4 H100 kit](examples.md#qwen4-on-a-single-h100) uses `engine` for every
-submission. Include a model node or `tree_cache` alongside scheduler policies.
-
-Use the published arena development inputs — for example the
-[Inkling 2 Mini development inputs](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini)
-(SGLang) or the
-[Kimi K3.1 Pro development inputs](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro)
-(vLLM) — with that arena's model and topology; each kit's README lists which
-node addresses execute. Checks against another arena's inputs do not establish
-coverage.
+In node addresses, `*` matches exactly one dotted segment (for example `model.layers.*.mlp`). A bundle may claim multiple disjoint modules, but overlapping parent/child claims (such as `model.layers.*` and `model.layers.*.mlp`) and unknown targets fail closed at intake.
 
 ## Arena availability
 
-A node bundle selects its arena explicitly:
+Declare `target`, `mode = "slot"`, and `arena` explicitly in `[competition]`. All four registered targets admit `entry`, `variants`, `prepare`, `cuda_sources`, and `rebuild:build_cuda_ext` ([target_catalog.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py)).
 
-```toml
-[competition]
-target = "forward_pass"
-mode = "slot"
-arena = "<published-arena-id>"
+!!! warning "Scheduler-only intake gate"
+    An `engine` or `engine_weights` submission that claims **only** unaudited scheduler slots (`queue_order`, `batch_policy`, `sglang.*`) on a stock baseline (no crowned `forward_pass` or `prefix_cache`) parks as `target_unavailable:<target>` (for example `target_unavailable:engine` or `target_unavailable:engine_weights`) without spending your hotkey. Pair scheduler policies with a model node or `tree_cache`, as in the Qwen4 combined control.
 
-[[ops]]
-slot = "model.layers.*.mlp"
-source = "kernels/forward.py"
-entry = "forward"
-```
+### Current availability
 
-The bundle uses that node's stock `forward` interface, with its module or
-prepared state as the first argument. See [Kernel ABI](kernel-abi.md).
+Use the active arena's exact development kit, model revision, and container image — checks against a different arena do not prove live node coverage:
 
-## Changing the scheduler
+- **Qwen4 35B on 1x H100 (vLLM, `engine`):** [Qwen4 on a single H100](examples.md#qwen4-on-a-single-h100) and [examples/arena_inputs/qwen435b](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b). Combines disjoint `model.layers.*` (incl. MTP draft `model.layers.40.mlp`), `logits_processor`, `tree_cache`, `queue_order`, and `batch_policy`.
+- **Inkling 2 Mini (SGLang):** [examples/arena_inputs/inkling2mini](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini).
+- **Kimi K3.1 Pro (vLLM):** [examples/arena_inputs/kimik31pro](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro).
 
-The prefill scheduler example names `queue_order`. Its `entry(view)` moves a cheap
-returning turn ahead of a long opening until the opening has aged, from the
-remaining input work and the work processed since arrival. The existing scheduler
-still allocates pages, forms batches and runs the model; admission, chunking,
-interleaving and retraction are the [listed decisions](../architecture/slot-contract.md#engine-objects).
-On a commission with a kernel parent, the validator assembles those kernels
-with the scheduler proposal. The example contains the manifest and queue
-policy needed for a submission in `examples/miner_prefill_scheduler`.
+## Slot ABI recipes
 
-Run the interface checks in the arena image.
+Every slot's full normative rules live in [Slot contract](../architecture/slot-contract.md). Use these minimal patterns to bootstrap a bundle.
 
-```bash
-python -m goldsplit.cli scan examples/miner_prefill_scheduler
-python -m goldsplit.cli verify examples/miner_prefill_scheduler
-```
+=== "Model node (prepare + entry)"
+
+    ```toml
+    [competition]
+    arena = "<published-arena-id>"
+    target = "forward_pass"  # or "engine"
+    mode = "slot"
+
+    [[ops]]
+    slot = "model.layers.*.mlp"
+    source = "kernels/mlp.py"
+    prepare = "prepare"      # optional: runs once per bound module at load time
+    entry = "forward"
+    ```
+
+    ```python
+    def prepare(module):
+        # Pack weights or allocate fixed scratch here, never during capture.
+        return {"module": module, "w": module.gate_up_proj.weight}
+
+    def forward(state, *args, **kwargs):
+        # Nested calls to state["module"].forward(...) run stock without re-entering.
+        return state["module"].forward(*args, **kwargs)
+    ```
+
+    - **Nested stock calls:** Inside `entry`, calling `module.forward(...)` invokes the original stock implementation rather than recursing into your candidate.
+    - **DP & collectives:** Every rank in a TP/DP/EP group must execute the same collective sequence in the same order. Never swallow an exception before a peer collective, and never create or destroy process groups inside `entry`.
+    - **Routing fields:** The live node `CallDescriptor` populates only `dtype`, `last_dim`, `architecture`, and `graph_mode`. Constraining any other field makes the variant never match; `num_tokens`, `min_num_tokens`, and `max_num_tokens` are rejected at registration.
+
+=== "Prefix cache (tree_cache)"
+
+    ```toml
+    [competition]
+    arena = "<published-arena-id>"
+    target = "prefix_cache"  # or "engine"
+    mode = "slot"
+
+    [[ops]]
+    slot = "tree_cache"
+    source = "cache/policy.py"
+    entry = "build"
+    ```
+
+    ```python
+    def build(cache):
+        # Return a concrete subclass of type(cache), type(cache) itself,
+        # or None to leave an engine (e.g. a decode server without host tier) stock.
+        class CustomCache(type(cache)):
+            pass
+        return CustomCache
+    ```
+
+    - Declare **no** `prepare`, `dtypes`, `architectures`, or `metadata` — `tree_cache` binds once per scheduler with an empty descriptor, so capability filters prevent selection.
+    - Returning `None` skips that engine; at least one engine must bind, or qualification fails with `candidate_never_executed`.
+
+=== "Queue & batch policy (vLLM)"
+
+    ```toml
+    [competition]
+    arena = "qwen435b-h100-node-v1"
+    target = "engine"
+    mode = "slot"
+
+    [[ops]]
+    slot = "queue_order"
+    source = "engine/sched.py"
+    entry = "order"
+
+    [[ops]]
+    slot = "batch_policy"
+    source = "engine/sched.py"
+    entry = "plan"
+    ```
+
+    ```python
+    def order(view):
+        # view: tuple[(remaining_prefill, cached_or_computed, processed_since_arrival), ...]
+        # Token IDs, request IDs, and max_tokens are hidden. Return a permutation of 0..N-1.
+        return sorted(range(len(view)), key=lambda i: view[i][0] - view[i][2])
+
+    def plan(view):
+        # Optional keys: order, max_active (1..slot_capacity), tokens (1..token_capacity),
+        # chunk (1..token_capacity), reserve_blocks (0..block_capacity), retract.
+        rows = view["running"]
+        return {
+            "order": sorted(range(len(rows)), key=lambda i: rows[i][1] < rows[i][0]),
+            "max_active": view["slot_capacity"],
+            "chunk": view["token_capacity"] if not rows else min(1024, view["tokens"]),
+        }
+    ```
+
+    - Neither `queue_order` nor `batch_policy` accepts `prepare`, `dtypes`, `architectures`, `metadata`, or non-default `variant`.
+    - On Qwen4 H100, stock defaults to `max_active = 64` and `tokens = 4096` for 96 offered sessions; `batch_policy` can raise `max_active` up to `slot_capacity = 160` and tune `tokens`/`chunk` up to `token_capacity = 4096`. See [vLLM batch policy](../architecture/slot-contract.md#vllm-batch-policy).
+
+=== "Engine objects (SGLang)"
+
+    ```toml
+    [competition]
+    arena = "<sglang-arena-id>"
+    target = "engine"
+    mode = "slot"
+
+    [[ops]]
+    slot = "sglang.srt.managers.scheduler.Scheduler._should_defer_prefill"
+    source = "engine/policy.py"
+    entry = "make_hook"
+    ```
+
+    ```python
+    def make_hook(stock):
+        def _should_defer_prefill(self, *args, **kwargs):
+            return stock(self, *args, **kwargs)
+        return _should_defer_prefill
+    ```
+
+    - Must name one of the 11 listed `ENGINE_OBJECTS` in [seams.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py) (or a method on a listed class) with no `*` wildcards and no `prepare` or domain filters.
+    - Bound once at scheduler start; mutating `sampling_params` (`temperature`, `top_p`, `top_k`, `min_p`, `ignore_eos`, `sampling_seed`) fails the run.
+
+=== "NVFP4 weights"
+
+    ```toml
+    [competition]
+    arena = "<sglang-weights-arena-id>"
+    target = "engine_weights"
+    mode = "slot"
+
+    [[ops]]
+    slot = "weights"
+    source = "weights/scales.safetensors"
+    ```
+
+    - Data-only row: `[[ops]]` must contain **only** `slot` and `source` (no `entry`, `prepare`, or metadata).
+    - `.safetensors` must be gapless with finite values, header <= 8 MiB, and no `gate`/`router` tensor segments. Providing positive FP32 scalar `layers.<n>.ffn.experts.<e>.w<k>.input_scale` for all target routed experts activates SGLang's DeepSeek-V4 NVFP4 input rewrite.
 
 ## The prefix cache
 
-`tree_cache` names the scheduler's prefix cache instead of a module. The factory
-`entry(cache)` receives the initialized runtime object and returns its type or a
-concrete subclass, on every model. The validator installs those methods on the
-existing object, preserving its components, host tier, allocator and request pool.
-The factory may initialize its own fields on the cache. Declare no `prepare`; a row
-declaring dtypes, architectures or metadata is never selected and the run fails.
+`tree_cache` replaces methods on the scheduler's live cache object while keeping its allocator, request pool, and host tier intact. Content validation verifies that every prefix served from cache returns the exact KV bytes the engine computed for that prefix, drops all pages on flush, preserves whole-page lengths, and never swaps protected handoff methods after binding ([Prefix-cache content check](../validator-guide/fidelity.md#prefix-cache-content-check)).
 
-```toml
-[competition]
-target = "prefix_cache"
-mode = "slot"
-arena = "<published-arena-id>"
+### vLLM vs SGLang differences
 
-[[ops]]
-slot = "tree_cache"
-source = "cache/policy.py"
-entry = "build"
-```
+| Surface | SGLang | vLLM V1 |
+|---|---|---|
+| `tree_cache` base & audit | `BasePrefixCache` subclass (6 guarded handoffs). | `KVCacheManager` subclass (13 guarded handoffs); requests arrive wrapped in `_CacheRequest` hiding `max_tokens`. KV pages are hashed in TP workers; `GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY=1` restricts GPU KV hashing to untimed Audit Role A. |
+| `logits_processor` | Runs inside CUDA graphs. | Runs outside CUDA graphs (`GPUModelRunner.sample`); warmup/dummy calls stay stock. |
+| `batch_policy` | Refused at bind. | Supported in `EngineCore.schedule` after `queue_order`. |
+| `sglang.*` and `weights` | Supported. | Refused at load. |
+| Node audit tolerance | Compares against stock and its unfused native reference (`BaseFusedOp.forward_native`). | No unfused native reference (runs stock twice); deterministic ops rely on the arena's sealed `row_floor_ppm` (e.g. `150000` on Qwen4). |
 
-An identity implementation is:
+On arenas whose engine configuration disables prefix caching, `tree_cache` fails with `this hybrid runtime disables prefix caching`.
 
-```python
-def build(cache):
-    return type(cache)
-```
+## Authoring Triton, CuTeDSL, and CUDA C++20
 
-An implementation can return a subclass with its own `evict`, `match_prefix` or
-other cache methods. It inherits the runtime cache interface instead of naming a
-particular SGLang cache class. The identity implementation establishes binding,
-not a speed win.
+Bundles execute inside a no-egress disposable container with writable `/tmp` and `/goldsplit/runtime-cache` (`TRITON_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `FLASHINFER_WORKSPACE_BASE`, `GOLDSPLIT_CUTE_SEED`). There is no library allowlist; only egress, process spawning, deserialization, reflection, and control-plane imports are blocked.
 
-The factory runs once in every scheduler of every engine. Returning `None` leaves
-that engine's cache stock and unchecked, so a bundle that works on the host tier
-of a prefill/decode pair's prefill servers does not carry the content check on the
-decode schedulers. Decide from the cache object, for example whether it has a host
-tier, not from the engine's role name: the untimed audit runs one engine with the
-prefill servers' settings. At least one engine must be served; a bundle that
-declines everywhere fails as `candidate_never_executed`.
+- **Triton (`@triton.jit`):** Supported natively. Keep host-only helpers like `triton.next_power_of_2` outside the `@triton.jit` body (`goldsplit scan` flags them statically).
+- **CuTeDSL (`cutlass.cute.compile`):** Sole allowlisted tracing-JIT carve-out. Import with a single plain absolute import (e.g. `from cutlass import cute`), pass a `@cute.jit` callable with no string arguments, and avoid in-file reflection or wildcard imports. Compiles persist via `GOLDSPLIT_CUTE_SEED`.
+- **CUDA C++20 (`cuda_sources` / `rebuild.json`):** Declare `.cu`/`.cuh` files in `cuda_sources` for runtime JIT (load them via `Path(__file__).resolve().parent`), or prebuild in a GPU-free container with `rebuild.json` pointing to `goldsplit/patchers/build_cuda_ext.py` (`nvcc -O3 --use_fast_math --std=c++20 -Xcompiler=-fPIC -shared`).
+- **Module namespace:** Candidate Python loads under `goldsplit_c_<digest>`. Resolve sibling files from `__file__` and compare module names against `__name__`, never hardcoded top-level package strings.
 
-A cache bundle is judged as the incumbent kernels with the candidate cache against
-the incumbent kernels with the incumbent cache, which is stock SGLang's until a
-cache is commissioned. The cache runs outside CUDA graphs, so it needs no captured
-execution. The content check runs around a candidate's cache only: the KV behind
-every prefix it serves is checked against what the engine computed for it, whichever
-slot or host tier the bytes came through. Serving other bytes, keeping pages
-across a flush, moving a request's own slots, claiming more tokens than the key, or
-serving or protecting a length that is not whole pages stops the engine as the
-candidate's failure, as does a `match_prefix` result that is not SGLang's `MatchResult`.
-Validation covers full-attention, sliding-window and compressed state. See
-[the prefix cache](../architecture/slot-contract.md#the-prefix-cache).
-
-The prefix cache is a target only on arenas that serve with prefix caching. On an
-arena whose engine configuration disables radix caching, a cache bundle stops with
-`this hybrid runtime disables prefix caching`. The operator's announcement names
-each arena's open targets.
-At the GLM arena's sealed load, the stock cache already reaches the prefix hit
-rate the workload allows, so a cache win comes from lower overhead or better
-behavior under memory pressure rather than more hits.
-
-Start each iteration from the current winning cache implementation, retaining its
-useful behavior. A later cache version replaces the earlier version; two cache
-classes are not automatically combined. Its reward is based on improvement over
-the commissioned incumbent, including the existing kernels and cache.
-
-## Selecting a target
-
-1. Start with the exact arena model, image, engine configuration and topology.
-2. Choose the smallest supported module enclosing the computation you change.
-3. Preserve the rest of the method, its result structure and engine-state writes;
-   a whole decoder layer also keeps the residual stream it leaves for the next layer.
-4. Run `verify` for import/interface errors, then `check` with the published
-   development inputs. Inspect every claimed address and rank in the table.
-5. Measure complete-engine performance against the current incumbent; the
-   development check does not award a speed result.
-
-A bundle may name several disjoint modules. That packaging capability must not
-be confused with whether separate winning contributions compose in a particular
-commission. Overlap and incumbent retention belong to the validator's stack
-policy, never Python registration order.
-
-## Target resolution fails closed
-
-Malformed addresses, overlapping node claims,
-unknown targets and unavailable arena targets do not become successful stock
-runs. A successful interface smoke also does not establish a live node exists;
-that needs the loaded model.
-
+See [Bundle and manifest schema](../reference/manifest-schema.md) for all manifest fields and archive bounds, and [Slot contract](../architecture/slot-contract.md) for the full normative specification.
