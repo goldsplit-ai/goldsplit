@@ -1,107 +1,115 @@
 # Local quickstart
 
-This quickstart exercises bundle parsing, static policy, and the node interface smoke on
-CPU. It does not reproduce production qualification and cannot create a crown.
+Install Goldsplit on CPU, validate sample **vLLM** and **SGLang** bundles with
+`scan` and `verify`, and run the contract test suite in five minutes.
 
-## Prerequisites
+## Install
 
-- Python 3.10 or newer
-- Git
-- enough local storage for a CPU PyTorch installation
-
-Clone the source and create an isolated environment:
+Requires Git and **Python >= 3.10** (CI runs 3.11; GPU arena images use 3.12).
 
 ```bash
 git clone https://github.com/goldsplit-ai/goldsplit.git
 cd goldsplit
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e ".[cpu,dev]"
 ```
 
-## Choose the arena target
+## Scan and verify a bundle
 
-For [Qwen4 on H100](../miner-guide/examples.md#qwen4-on-a-single-h100), use
-`engine` even for one module or the cache alone. Other arenas can register
-`forward_pass` for model modules and `prefix_cache` for the scheduler's cache
-separately. Check the [target catalog](../reference/target-catalog.md).
+`scan` parses `manifest.toml` and applies static policy without importing
+candidate code. `verify` repeats the scan, then imports each entry in a fresh
+child process to validate slot signatures.
 
-## Scan without executing code
+=== "vLLM (Qwen4 `engine`)"
 
-```bash
-python -m goldsplit.cli scan examples/miner_node_identity
-```
+    ```bash
+    python -m goldsplit.cli scan examples/arena_inputs/qwen435b/controls/combined
+    python -m goldsplit.cli verify examples/arena_inputs/qwen435b/controls/combined
+    ```
 
-`scan` parses the manifest and applies the recursive static policy. A clean scan is an
-admission signal, not a sandbox and not correctness evidence.
+    ```text
+    bundle: qwen4-decoder-cache-admission  abi: goldsplit-op-abi-v0  ops: 5
+      [clean] model.layers.* <- kernels/combined.py
+      [clean] logits_processor <- kernels/combined.py
+      [clean] tree_cache <- kernels/combined.py
+      [clean] queue_order <- kernels/combined.py
+      [clean] batch_policy <- kernels/combined.py
+      [INTERFACE OK] model.layers.* variant='default' entry(module, *args, **kwargs)
+      [INTERFACE OK] logits_processor variant='default' entry(module, *args, **kwargs)
+      [INTERFACE OK] tree_cache variant='default' entry(manager)
+      [INTERFACE OK] queue_order variant='default' entry(view)
+      [INTERFACE OK] batch_policy variant='default' entry(view)
+    Scan and import/signature smoke passed. Forward math, preparation and graphs require goldsplit check in the arena image.
+    ```
 
-Expected output:
+=== "SGLang (`forward_pass` node)"
 
-```text
-bundle: node-identity-control  abi: goldsplit-op-abi-v0  ops: 1
-  [clean] model.layers.*.mlp <- kernels/forward.py
-```
+    ```bash
+    python -m goldsplit.cli scan examples/miner_node_identity
+    python -m goldsplit.cli verify examples/miner_node_identity
+    ```
 
-- `bundle` and `abi` came from `manifest.toml`;
-- `ops: 1` means one declared implementation row;
-- `[clean]` means the declared source passed static policy; it does not mean the callable
-  was imported, numerically tested, or graph-captured.
+    ```text
+    bundle: node-identity-control  abi: goldsplit-op-abi-v0  ops: 1
+      [clean] model.layers.*.mlp <- kernels/forward.py
+      [INTERFACE OK] model.layers.*.mlp variant='default' entry(module, *args, **kwargs)
+    Scan and import/signature smoke passed. Forward math, preparation and graphs require goldsplit check in the arena image.
+    ```
 
-If `scan` reports `VIOLATIONS`, fix the named source or recursive-tree finding first.
-Typical causes are forbidden file/process/network APIs, an undeclared native file, a
-compiled artifact, or executable Python vendored outside the declared entry.
+Even `examples/miner_node_wrong` (which scales MLP output by `1.5`) passes
+`verify`: numerical truth is the stock module inside the running engine, tested
+by `goldsplit check` in the published arena image. Choose your arena target from
+the [target catalog](../reference/target-catalog.md).
 
-## Smoke the interface
-
-```bash
-python -m goldsplit.cli verify examples/miner_node_identity
-```
-
-`verify` repeats the scan, then imports each entry in a fresh child process and checks
-that it accepts the node's arguments:
-
-```text
-  [INTERFACE OK] model.layers.*.mlp variant='default' entry(module, *args, **kwargs)
-Scan and import/signature smoke passed. Forward math, preparation and graphs require goldsplit check in the arena image.
-```
-
-`examples/miner_node_wrong` passes the same smoke although it scales the MLP result by
-1.5: numerical truth is the stock module in the running engine, so only
-`goldsplit check` in the published arena image, and qualification, can fail it. See
-[Your first bundle](../miner-guide/your-first-kernel.md).
-
-## Run the test suite
+## Run the CPU test suite
 
 ```bash
-pytest -q
+python -m pytest -q tests
 ```
 
-The suite covers much more than the CPU tutorial: manifests, target resolution, stack
-assembly, hostile transport, OCI policy, qualification evidence, settlement, emissions,
-and compatibility guards. GPU-specific tests skip when their
-runtime is unavailable.
+The suite tests manifests, target resolution, stack assembly, OCI policy,
+qualification evidence, settlement, and economics. GPU-only tests skip
+automatically when CUDA and the inference runtime are absent.
 
-## What this did not prove
+!!! tip "Local checks vs. validator qualification"
+    `scan` and `verify` are local checks only; validator qualification decides
+    end-to-end speed, CUDA-graph compliance, and quality. See
+    [Core concepts](concepts.md#authority-levels) for the full authority table.
 
-The quickstart did not exercise:
+## Where to go next
 
-- SGLang model execution and the node audit against stock;
-- CUDA graph capture and replay;
-- no-egress OCI candidate execution;
-- production qualification (the replay speed stage), the registered eager audit,
-  and pristine T;
-- audited qualification or settlement; or
-- integration and serving.
+<div class="grid cards" markdown>
 
-Those boundaries require validator-owned hardware, runtime identities, policies, and
-evidence stores. Developer GPU experiments remain non-authoritative regardless of their
-local output.
+-   **Run Qwen4 on 1×H100 (vLLM)**
 
-## Continue
+    ---
 
-| If you want to… | Read… |
-|---|---|
-| write your first bundle | [Your first kernel](../miner-guide/your-first-kernel.md) |
-| prepare a GPU development machine | [GPU setup](../dev/gpu-setup.md) |
-| understand production qualification | [Qualification](../validator-guide/qualification.md) |
-| operate finalized intake first | [Deployment readiness](../validator-guide/first-hour.md) |
+    Build the arena container and run `goldsplit check`.
+
+    [Qwen4 & example kits →](../miner-guide/examples.md#qwen4-on-a-single-h100)
+
+-   **Write your first kernel**
+
+    ---
+
+    Author a model node, prefix cache, or scheduler bundle.
+
+    [Your first kernel →](../miner-guide/your-first-kernel.md)
+
+-   **Prepare a GPU box**
+
+    ---
+
+    Set up Docker arena kits or bare-metal vLLM/SGLang.
+
+    [GPU setup →](../dev/gpu-setup.md)
+
+-   **Operate a validator**
+
+    ---
+
+    Review deployment prerequisites and intake setup.
+
+    [Deployment readiness →](../validator-guide/first-hour.md)
+
+</div>

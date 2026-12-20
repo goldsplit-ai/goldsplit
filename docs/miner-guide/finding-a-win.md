@@ -1,214 +1,137 @@
-# Finding a marginal win
+# Finding a win
 
-The useful question is not “can this kernel beat a reference implementation?”
-It is “does this exact registered delta improve the current incumbent serving
-stack on the published arena workload, while preserving required behavior?”
+A winning bundle beats the complete incumbent serving engine on the validator's
+sealed workload—not just an isolated microbenchmark. Tuned vLLM and SGLang stacks
+already capture obvious local wins, so credible improvements come from measured
+critical-path bottlenecks: kernel fusion, load-time weight repacking, draft-layer
+speedups, or coordinated scheduling headroom.
 
-Most faithful first attempts are slower. Tuned inference stacks have already
-captured obvious local optimizations, so credible wins usually come from a
-measured boundary mismatch: fusion, communication overlap, layout conversion,
-specialization, or redundant traffic the incumbent cannot avoid.
+## How Policy 24 and 25 measure speed
 
-## Start with the arena contract
+Production qualification runs Policy 24 (single engine) or Policy 25
+(prefill/decode pair) on one physical lane at a time:
 
-Before profiling, record the validator-owned context:
+```text
+Retained Stock Reference (B) : 2 fresh stock boots measured once per lane
+Candidate (C)                : up to 2 fresh boots on the same lane
+Decision                     : slower candidate boot vs mean stock log cost
+                               lower bound > 1.0  AND  point estimate >= 1.015x prior best
+Follow-up                    : eager Audit Role A -> candidate-free Pristine T
+```
 
-- evaluation stack digest and incumbent generation;
-- model/reference identity and SGLang substrate;
-- active target catalog and target contract;
-- architecture, TP/EP topology, quantization, dtype, graph mode;
-- request mix, input/decode lengths, concurrency, batching, and cache policy;
-- quality and speed calibration identities.
+- **Slower-boot grading:** A fast first boot can be undercut by a noisy second
+  boot; boot 1 also applies futility early-stopping if the bundle cannot clear
+  the payment bar.
+- **Qwen4 35B (1×H100 RL rollout):** Scores host-delivered streamed output
+  tokens/sec during the busy interval (including unfinished replies and MTP
+  bursts), while enforcing 100% completion, `>= 97%` full-replay drain throughput
+  vs stock, and `> 2,000`-token long-turn attainment.
+- **API-priced arenas (Inkling 2 Mini, Kimi K3.1 Pro, DeepSeek PD):** Grades span
+  seconds per ideal-cached API list USD alongside hard decode p50/p10, TTFT p95,
+  and ITL p99 service floors.
 
-If these facts are not published, you cannot know whether a local result targets
-the active reward family. Never optimize a convenient local stack and silently
-generalize its result to another arena.
+See [`stack_plan.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_plan.py),
+[`goodput_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py),
+[`service_capacity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py),
+and [`api_revenue.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/api_revenue.py)
+for the exact scoring code.
 
-## Profile wall time, not kernel names
+## Estimate critical-path materiality first
 
-Use a systems trace of the complete incumbent engine under the target workload.
-Group time by semantic boundaries and critical path, not by a sum of overlapping
-CUDA durations. Concurrent compute and communication make summed kernel time a
-misleading denominator.
-
-For a slot with critical-path fraction `f`, made `k` times faster in isolation,
-the idealized upper bound is:
+Trace the full incumbent engine on the arena workload and measure critical-path
+wall time—never sum overlapping CUDA kernels across streams. For a slot holding
+critical-path fraction `f` sped up by `k`:
 
 ```text
 end_to_end_speedup <= 1 / ((1 - f) + f / k)
 ```
 
-That is still optimistic: dispatch, memory traffic, synchronization, graph
-shape, batching, and downstream effects can erase the gain. If the bound is
-below the arena's resolvable noise, choose another target.
+At `f = 8%` and `k = 2x`, the idealized ceiling is `4.17%`—worth prototyping. At
+`f = 0.5%`, even deleting the kernel cannot clear the `1.5%` reward bar or ~1%
+boot-to-boot variance. Before writing code, fill out a quick plan:
 
-### A worked materiality estimate
-
-Assume a trace shows that a slot accounts for 8% of critical-path wall time and your
-microbenchmark makes its callable twice as fast. The optimistic bound is:
-
-```text
-1 / ((1 - 0.08) + 0.08 / 2) = 1.0417
-```
-
-So the largest plausible end-to-end improvement is about 4.17%, before integration
-overhead or secondary bottlenecks. That is worth an end-to-end experiment. If the same
-kernel occupied 0.5% of the critical path, even deleting all of its time would cap the
-gain near 0.5%; on a noisy arena that may not be a measurable reward opportunity.
-
-Now check causal ownership. If half of the observed 8% is an adjacent layout conversion
-outside the slot, your bundle cannot claim that half unless a registered target owns it.
-Use the smaller in-boundary fraction in the estimate. The calculation is a filter for
-where to invest, not evidence the candidate won.
-
-## Look for boundary-shaped opportunities
-
-Promising classes include:
-
-- fuse operations already contained in one module you name;
-- overlap the routing head with expert compute and the weighted combine inside the
-  enclosing MoE block;
-- reduce memory round-trips inside a collective epilogue;
-- specialize variants by dtype or architecture, and shapes inside the entry;
-- improve a model-specific score or quantized epilogue while retaining the
-  validator-owned selection/downstream path;
-- replace repeated layout work with load-time `prepare(module)`;
-- name the enclosing module when one coupled change spans several children.
-
-Do not expand the manifest until a desired optimization “fits.” The target
-catalog fixes the smallest allowed delta. Scheduler behavior is submittable in an
-arena that opens `engine`, through `queue_order` and the scheduler decisions the
-catalog lists. If the change needs another engine seam, a broad source patch, or
-engine-wide setup, it is not submittable until the catalog registers that surface.
-
-## Cache wins
-
-The scheduler's prefix cache is its own target, `prefix_cache`, submitted
-separately from kernels. A cache bundle is measured as the incumbent kernels with
-your cache against the incumbent kernels with the incumbent cache. At the GLM
-arena's sealed load the stock cache already reaches the prefix hit rate the
-workload allows, so more hits are not available. A cache win has to come from
-lower cache overhead on the scheduler's critical path or better behavior under
-memory pressure: eviction, host-tier movement, and what stays resident when the
-pools fill. Faking a hit is not a win: the validator checks the bytes behind every
-served prefix. An arena whose engine configuration disables radix caching has no
-cache target; the operator's announcement names each arena's open targets. See
-[the prefix cache](slots.md#the-prefix-cache).
-
-## Match the workload regime
-
-Decode, short prefill, and long/chunked prefill are different performance
-problems. So are TP topologies with and without fast peer links.
-
-An optimization to a decode-dominated boundary should not be measured on a
-workload dominated by prefill, and vice versa.
-
-A developer diagnostic can generate longer inputs, but repeated timed prompts
-with radix caching enabled may turn later passes into cache hits. For a prefill
-diagnostic, reproduce the arena's cache policy or explicitly disable the radix
-cache in both arms. Treat this as local debugging, not authority.
-
-For collective work, reproduce the actual world/TP size and interconnect. A
-single-GPU benchmark says nothing about distributed ordering, graph replay, or
-critical-path overlap.
-
-## Compare against the incumbent, not “stock”
-
-An active stack can already contain crowned contributions on other targets. The
-marginal baseline is that exact incumbent stack, with its exact engine build
-products, model assets, and launch controls.
-
-The authoritative comparison is:
-
-```text
-incumbent = exact incumbent engine, retained as a four-boot stock reference on the lane
-candidate = same stack with exactly the selected target delta, up to two fresh boots on that lane
-v21 = one prefill/decode pair at a time owns the whole lane; every boot replays
-      the sealed agent workload for the same N windows at each sealed load
-A = registered eager, untimed candidate audit
-T = candidate-free pristine quality reference once timed candidate boots end;
-    beside A on a prefill/decode lane
-```
-
-The V21 score is the mean log elapsed cost of the reference boots less that of
-the candidate boots, each boot's cost being its mean over N windows. A PASS needs the
-statistical lower bound on that gain above one; there is no fixed percentage
-floor, but a gain inside the arena's run-to-run noise does not clear the bound.
-
-Changing a backend, graph flag, prompt mix, topology, or engine option only in C
-does not measure a component delta. Ad hoc developer launches may expose such
-controls for diagnosis, but authoritative qualification binds the complete
-version-3 speed, audit A, and pristine T plan from the validator's stack,
-qualification, and reference manifests.
-
-The repository implementations are
-[`stack_plan.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_plan.py)
-for incumbent/candidate stack construction,
-[`goodput_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py)
-for the engine boots and the retained stock reference, and
-[`service_capacity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py)
-for the statistical grade.
-
-## Build the narrowest honest capability domain
-
-Node routing sees only the call's dtype, last dimension, GPU architecture and
-graph mode. A variant's domain may use those fields; a row that declares any
-other field never matches, so stock serves the call. Specialize on phase, token
-count or other shapes inside the entry.
-
-Narrowing the domain after seeing failures is legitimate only when it describes
-a real algorithmic boundary and still covers material arena calls. A variant
-that never executes has no marginal benefit; overlapping variants are rejected.
-
-Write a small target worksheet before implementation:
-
-| Question | Example answer |
+| Check | Example answer |
 |---|---|
-| target and active binding | `forward_pass`, node `model.layers.*.mlp`, on the operator's published arena generation |
-| critical-path fraction | 8% in graph-on decode at the published concurrency |
-| proposed mechanism | fuse activation/multiply and reduce one global-memory round trip |
-| exact domain | BF16, `sm90`; decode-only paths selected inside the entry |
-| fallback | stock for every non-matching descriptor |
-| local correctness proof needed | `goldsplit check` audit windows on every claimed address and rank, captured execution |
-| end-to-end falsifier | no elapsed-cost change, a gain smaller than the boot-to-boot spread, fallback on material calls, or quality regression |
+| **Target & slot** | `engine` · `model.layers.*.mlp` + `batch_policy` on `qwen435b-h100-node-v1` |
+| **Critical-path share `f`** | 8% in graphs-on decode at 96 offered sessions |
+| **Mechanism** | Fuse activation/multiply in Triton + repack scales in `prepare(module)` |
+| **Routing domain** | `bfloat16`, `sm90`; branch on decode vs prefill batch sizes inside `entry` |
+| **Falsifier** | End-to-end gain inside ~1% boot spread, drain ratio `< 97%`, or Pristine T drift |
 
-This worksheet requires a causal chain from the measured bottleneck to a selectable
-variant. “My kernel is 30% faster” is incomplete until the replaced fraction of the arena
-path and the domain's routing frequency are specified.
+## Optimization levers
 
-## Use a disciplined development ladder
+=== "Model kernels"
 
-1. `scan`: catch structural and static-policy errors.
-2. `verify`: catch variant registration, import and entry-signature errors.
-3. `check` in the published arena image: audit every claimed address against
-   stock and confirm captured execution on every rank.
-4. Microbenchmark the exact callable to understand the mechanism, not to claim
-   end-to-end speedup.
-5. Trace the complete incumbent and candidate developer launches.
-6. Run a matched graphs-on whole-engine comparison on the arena workload, one
-   engine at a time on the same devices with a fresh boot per measurement, as
-   qualification does.
-7. Repeat across fresh boots until the effect is larger than the boot-to-boot
-   spread, about 1% on the production arenas.
+    - **Choose the right kernel toolchain:** Write **Triton** (`@triton.jit`),
+      **CuTeDSL** (`from cutlass import cute; cute.compile(...)`, persisted
+      across boots via `GOLDSPLIT_CUTE_SEED`), or **CUDA C++20** (runtime JIT
+      over declared `cuda_sources`, or prebuilt via `rebuild.json` +
+      `goldsplit/patchers/build_cuda_ext.py`).
+    - **Move setup into `prepare(module)`:** Repack FP8/FP4 weights, swizzle
+      tiles, and precompute scale tables once at engine load instead of repeating
+      layout transforms on every forward pass.
+    - **Fuse across an enclosing module:** Claim `model.layers.*` or
+      `model.layers.*.mlp` to fuse activation/multiply, overlap router + expert
+      GEMM + weighted combine, or eliminate memory round-trips inside epilogues.
+    - **Target MTP draft overhead:** On Qwen4, `model.layers.40.mlp` isolates
+      the 3-token MTP draft head's MoE block without touching all 40 main layers.
+    - **Keep routing honest:** Live `CallDescriptor` routing checks only `dtype`,
+      `last_dim`, `architecture`, and `graph_mode` (token-count metadata keys
+      are rejected at registration). Specialize batch shapes inside `entry`.
 
-Steps 1–7 are miner-side diagnostics. Only finalized, isolated, identity-bound,
-complete audited validator qualification can crown the proposal.
+=== "Combined vLLM engine"
 
-## Interpret local outcomes correctly
+    - **Combine slots in one `engine` bundle:** Pair `model.*` or
+      `logits_processor` with `tree_cache`, `queue_order`, and `batch_policy`
+      (see [scheduler-slot pairing rules](slots.md#arena-availability)).
+    - **Use profiled `batch_policy` headroom:** Qwen4 offers 96 RL sessions while
+      stock admits `64` active sequences and `4,096` tokens/step
+      ([vLLM batch policy](../architecture/slot-contract.md#vllm-batch-policy)):
 
-- A faster microkernel with flat end-to-end throughput is not a win; the slot
-  was not critical or the gain moved elsewhere.
-- A faster candidate in one boot only is boot variance, not a pass.
-- A speed gain with failed quality is a failed candidate, not a tradeoff score.
-- A graph-off gain is evidence about debugging mode, not the arena.
-- A pass on one topology is not evidence for an undeclared topology.
-- A complete audited production PASS becomes `qualified`; settlement decides the crown.
+    | Return key | Qwen4 bounds | Optimization lever |
+    |---|---|---|
+    | `max_active` | `1..160` (stock `64`) | Raise concurrency to saturate H100 compute under RL rollouts |
+    | `tokens`, `chunk` | `1..4096` | Bound prefill chunks so decode steps stay tight and steady |
+    | `order` | perm of `running` | Keep near-finished decode rows ahead of long prefills |
+    | `reserve_blocks`, `retract` | KV watermark / tail preemption | Avoid KV thrashing while protecting `>= 97%` drain throughput and `> 2,000`-tok turns |
 
-Also distinguish failure from uncertainty. A gain that does not clear the
-statistical bound by the last sealed window, or a quality regression, is a
-candidate `FAIL`; revise the source and create a new identity. Missing evidence or
-infrastructure faults can be `NO_DECISION`. None of these outcomes justify
-changing the math after observing it.
+=== "Prefix cache"
 
-Once the mechanism survives this scrutiny, prepare the source-only archive and
-follow [Submitting](submitting.md).
+    - **Win on scheduler latency and eviction:** When stock already achieves near-
+      maximal hit rate, speed up lookup on the scheduler critical path, reduce
+      eviction churn under memory pressure, and optimize host-tier movement.
+    - **Content is verified:** Every reused KV block undergoes byte verification
+      (in Audit Role A when `GOLDSPLIT_CACHE_CONTENT_AUDIT_ONLY=1`). Faking a
+      hit fails immediately.
+
+## Profiling workflow
+
+1. **Match the arena contract:** Pin the exact image, checkpoint revision, TP/EP
+   topology, graph mode, and `engine-config.json`. Never benchmark a TP2/TP8
+   collective change on one GPU.
+2. **Clear the check ladder early:** Run `scan` -> `verify` -> Docker
+   `goldsplit check` before micro-tuning so audit coverage and graph capture are
+   verified on every rank.
+3. **Separate boot-time from steady-state costs:** Compilation and `prepare`
+   repacking count against the engine startup timeout, while Policy 24/25 grades
+   steady-state replay throughput after warmup. Prebuild CUDA C++20 via
+   `rebuild.json` or seed CuTeDSL compiles to avoid boot timeouts.
+4. **Measure CUDA graph replay overhead:** Profile with Nsight Systems (`nsys`)
+   under graphs-on serving—watch for unexpected CUDA graph capture splits,
+   extra host syncs, or eager fallbacks that inflate per-step launch overhead.
+5. **Run matched fresh-boot A/B runs:** Alternate fresh stock and candidate
+   boots on the same physical device with caches flushed between runs, and clear
+   both the ~1% boot spread and the `1.5%` reward margin before submitting.
+
+## Common regressions to avoid
+
+| Symptom | Usual cause | Fix |
+|---|---|---|
+| Fast microbenchmark, flat serving TPS | Slot is off critical path, or dispatch/sync erased gain | Re-check critical-path share `f` in a graphs-on `nsys` trace |
+| Passes eager audit, fails or slows under graphs | Host sync (`.item()`), dynamic alloc, or graph break | Follow [CUDA graph safety](graph-safety.md) and static buffers |
+| Boot 1 wins, Boot 2 loses | Noise within ~1% spread or uncached JIT stall | Measure multiple fresh boots; prebuild via `rebuild.json` |
+| High streamed tokens, `service_drain_regression` | `batch_policy` starved long turns past 97% drain floor | Cap prefill starvation and test full-replay completion |
+| Speed passes, Pristine T `FAIL` | Logit sharpening or drift exceeding `entropy_delta` (`±0.009`) | Keep `fp32` reductions and re-verify in Audit Role A |
+
+Once your change wins reproducibly across fresh boots and passes `goldsplit check`,
+follow [Submit on-chain](submitting.md).

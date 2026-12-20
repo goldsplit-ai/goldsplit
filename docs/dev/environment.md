@@ -1,152 +1,82 @@
 # Development environment
 
-Goldsplit supports a small CPU-only contributor loop and a separate GPU/runtime
-loop. Production qualification adds a third boundary: reviewed deployment code
-plus isolated OCI workers. Do not flatten those environments into one trust
-level.
+Goldsplit separates a fast CPU contract loop from GPU runtime verification (vLLM or
+SGLang) and isolated validator OCI qualification. The package requires Python `>=3.10`;
+CI tests on Python `3.11`, and published GPU arena images ship Python `3.12`.
 
-## Choose the environment by question
-
-| Question | Minimum environment | What a green result means |
-|---|---|---|
-| Does the manifest parse and resolve to one target? | CPU contributor environment | Structure and registered capability policy are coherent |
-| Does an entry import and match its node's interface? | CPU contributor environment (`verify`) | Import and signature only; numerical agreement comes from `check` against stock in the arena image |
-| Is a CUDA implementation graph-safe and dispatchable? | Exact GPU, Torch, CUDA, and pinned SGLang environment | The registered component and seam gates passed on that topology |
-| Does a proposal improve serving without quality loss? | Validator-owned arena and isolated complete engines | One qualification attempt produced reopenable evidence |
-
-These rows are cumulative only in tooling, not in authority. A GPU component
-verification is stronger than a CPU unit test for that component, but it is
-still not a qualification. Likewise, a crown is measurement authority rather
-than release approval.
-
-## CPU-only setup
-
-Use Python 3.10 or newer:
+## CPU setup and quick loop
 
 ```bash
 git clone https://github.com/goldsplit-ai/goldsplit.git
 cd goldsplit
-
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e ".[cpu,dev]"
-```
+python -m pip install -e ".[cpu,dev]"          # (1)!
 
-Run the deterministic local loop:
-
-```bash
 python -m goldsplit.cli scan examples/miner_node_identity
 python -m goldsplit.cli verify examples/miner_node_identity
-pytest -q
+python -m pytest -q tests
 ```
 
-The CPU loop covers manifests, the scanner, target resolution and entry
-interfaces. It does not establish node numerics, CUDA graph behavior,
-collective correctness, serving performance, or qualification.
+1. On Linux without a GPU, run
+   `pip install torch --index-url https://download.pytorch.org/whl/cpu` first to avoid
+   downloading CUDA wheels.
 
-### Read the first loop correctly
+`scan` checks bundle policy statically without importing candidate code; `verify` imports
+entries in a spawned child and checks signatures. `examples/miner_node_wrong` passes the
+CPU loop and fails numerical audit under `goldsplit check` in the arena image.
 
-`scan` answers whether the bundle is structurally admissible without importing
-it. `verify` imports each entry in a spawned child and checks its signature
-against the node's stock arguments. Numerical truth is the stock module in the
-running engine: `goldsplit check` in the published arena image audits every
-bound call against it. `examples/miner_node_wrong` passes the CPU loop and must
-fail that audit; a failing negative control there is evidence that the audit
-distinguishes the node's result from a cheaper look-alike.
+## Package extras (`pyproject.toml`)
 
-Keep signing keys out of the repository, virtual environment, shell history,
-test fixtures, and generated OCI contexts. Tests should use ephemeral keys.
+| Extra | Packages | Used for |
+|---|---|---|
+| `cpu` | `torch`, `numpy` | CPU unit tests, `verify`, and local tensor tooling (core omits `torch` so GPU hosts keep their CUDA wheel) |
+| `dev` | `pytest>=7`, `ruff==0.12.7`, `httpx>=0.24` | Contract test suite, correctness lint floor (`F`, `E9`), and HTTP client tests |
+| `dashboard` | `fastapi`, `uvicorn`, `Pillow` | Read-only submissions dashboard (`tests.yml` installs `.[cpu,dev,dashboard]`) |
+| `replay` | `aiohttp`, `transformers>=4.51` | Multi-turn replay client and tokenizer identity checks |
+| `object-store` | `boto3>=1.34` | S3-compatible bundle publishing, recovery snapshots, and shared-weight storage |
+
+GPU engines (`vllm`, `sglang`, CUDA `torch`) and the Bittensor chain SDK are installed
+outside `pyproject.toml` extras so each host or Docker arena image pins its exact CUDA
+and runtime build ([GPU setup](gpu-setup.md)).
+
+## Environment and test matrix
+
+Use the narrowest environment that can falsify your change, then widen:
+
+| Scope / change | Environment | Focused commands and tests | What green proves |
+|---|---|---|---|
+| Manifest, scanner, target catalog, bundle hash | CPU (`[cpu,dev]`) | `scan`, `verify`, `pytest -q tests/test_validator_hostile_intake.py tests/test_validator_second_target.py` | Schema, capability routing, static policy, and entry signatures |
+| Intake, leases, settlement, or weight publication | CPU (`[cpu,dev]`) | `pytest -q tests/test_chain_intake.py tests/test_weight_publication.py tests/test_validator_end_to_end.py` | Durable SQLite state, copy reconciliation, and reopen checks |
+| Node numerics, cache audit, or CUDA graphs (vLLM / SGLang) | Arena Docker image (Python 3.12 + GPU) | `compat` (or `compat --sglang-version vllm:<ver>`), `check`, negative control (`examples/miner_node_wrong`) | Seams intact, stock audit, and graph replay at full TP width |
+| OCI isolation or end-to-end qualification | Commissioned validator host | `pytest -q tests/test_validator_qualification_faults.py tests/test_oci_live_container.py`, isolated OCI lane | Reopenable Policy 24/25 speed, Audit A, and pristine T verdicts |
+
+GPU tests skip on CPU hosts; a CPU pass does not replace hardware verification, and
+`verify`/`check` remain local diagnostics rather than qualification authority
+([concepts](../get-started/concepts.md)).
 
 ## Working conventions
 
-- Invoke GPU commands as `python -m goldsplit.cli ...` so SGLang child processes
-  resolve the same installed package.
-- Treat `goldsplit/seams.py`, `goldsplit/target_catalog.py`, stack manifests, and
-  qualification schemas as contracts. Change tests and documentation with
-  them.
-- Use temporary directories for intake, model, and native tests.
-  Durable production SQLite files are not development scratch space.
-- Never run an untrusted bundle on a workstation or control-plane host.
-  `scan` is not a sandbox.
-- Preserve unrelated local changes; generated caches, build trees, receipts,
-  and credentials should remain untracked.
+- **Module invocation:** Run GPU commands as `python -m goldsplit.cli ...` so spawned
+  vLLM and SGLang child processes resolve the same installed package and `.pth` bootstrap.
+- **Contract discipline:** Treat `goldsplit/seams.py`, `goldsplit/target_catalog.py`,
+  stack manifests, and qualification schemas as versioned contracts; update positive
+  tests, negative reopen tests, and docs in the same diff.
+- **Isolation hygiene:** Run intake, model, and native tests in temporary directories,
+  never against durable SQLite state. Never execute an untrusted bundle on a workstation
+  or control-plane host (`scan` is defense in depth, not a sandbox).
+- **Credential hygiene:** Keep signing keys out of the repository, virtual environments,
+  shell history, and test fixtures; use ephemeral keys in tests.
+- **Before opening a PR:** Run focused tests, the full CPU suite (`pytest -q tests`),
+  `ruff check .` (correctness floor `F` and `E9`), and repo hygiene checks
+  (`scripts/check_islands.py`, `scripts/check_loc_ratchet.py`,
+  `scripts/check_assert_ratchet.py`, `scripts/surface_snapshot.py --check`). Re-run
+  `compat` and `chain-compat` when runtime or chain adapters change, and record exact
+  hardware, runtime, image digest, and topology beside any GPU measurement.
 
-## A practical validation ladder
+## Source anchors
 
-Use the narrowest test that can falsify the change, then widen the boundary:
-
-1. **Pure contract tests** for parsing, canonical identity, schemas, target
-   resolution, and economics.
-2. **Component execution** for reference comparisons, variants, output
-   ownership, and negative controls.
-3. **Integration tests** for stack planning, Engine-tree materialization,
-   intake restart, and evidence reopening.
-4. **GPU seam tests** for the exact SGLang pin, architecture, graph replay,
-   collectives, model, and tensor-parallel topology.
-5. **Arena qualification** for the replay speed stage, registered
-   eager audit A, and candidate-free
-   pristine T quality. Only this layer can create qualification authority.
-
-If a lower layer fails, stop there. A model benchmark cannot excuse an invalid
-manifest, and a fast candidate cannot excuse a failed trusted reference.
-
-## Focused tests
-
-The test suite is organized by authority boundary. Examples:
-
-```bash
-pytest -q tests/test_validator_hostile_intake.py tests/test_validator_second_target.py
-pytest -q tests/test_validator_end_to_end.py
-pytest -q tests/test_validator_qualification_faults.py tests/test_oci_live_container.py
-pytest -q tests/test_chain_intake.py tests/test_weight_publication.py
-```
-
-Use the complete suite before merging cross-boundary changes. GPU-dependent
-tests may skip on a CPU machine; a local pass does not replace the relevant
-hardware campaign.
-
-### Match tests to the authority you changed
-
-| Change | Start with | Widen to |
-|---|---|---|
-| Manifest or bundle hashing | static/manifest and target-catalog tests | example bundles and full suite |
-| Slot ABI or verification | slot, tensor, and verifier tests | graph replay and the supported GPU matrix |
-| Intake or retry state | chain intake and validator-loop tests | restart, evidence, and weight reconciliation |
-| Integration or Engine tree | stack manifest and Engine-tree tests | materialization and reopen verification |
-
-When a schema changes, add both a positive construction and a negative reopen
-case. Goldsplit's security properties depend heavily on old or malformed objects
-failing closed rather than being silently upgraded.
-
-## GPU and OCI work
-
-Use the exact SGLang pin and deployment-approved Torch/CUDA combination from
-[GPU setup](gpu-setup.md). Run `python -m goldsplit.cli compat`. The version row
-compares the installed package with `PINNED_SGLANG`; a mismatch is marked
-`DIFFERS from pin`, fails the row, and makes the command exit nonzero.
-
-Production-shaped candidate tests need more than Docker access. They need the
-reviewed no-egress image, non-root worker policy, bounded mounts, exact model
-and native publications, device cleanup, host timing, and an injected arena
-provider. Do not approximate that trust boundary with an arbitrary container
-command and call the result production qualification.
-
-## Before opening a change
-
-- Run the focused tests for every contract you touched.
-- Run the complete CPU-eligible suite and account for every skip.
-- Re-run the SGLang and chain canaries when their adapters changed.
-- Update the relevant guide and reference page with the executable contract.
-- Record hardware, runtime, model, topology, graphs, and workload identity for
-  any performance claim.
-- State explicitly whether evidence is diagnostic, historical, structural, or
-  produced by the current qualification path.
-
-## Source layout
-
-See the [codebase map](../reference/codebase-map.md) for subsystem ownership.
-The executable package is `goldsplit/`, examples are in `examples/`, and contract
-tests are in `tests/`.
-
-Source: [`pyproject.toml`](https://github.com/goldsplit-ai/goldsplit/blob/main/pyproject.toml).
+- [Codebase map](../reference/codebase-map.md)
+- [GPU setup](gpu-setup.md)
+- [Runtime compatibility](sglang-tracking.md)
+- [`pyproject.toml`](https://github.com/goldsplit-ai/goldsplit/blob/main/pyproject.toml)

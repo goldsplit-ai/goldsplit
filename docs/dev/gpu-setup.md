@@ -1,205 +1,127 @@
 # GPU setup
 
-This page prepares a contributor or maintainer GPU host for component verification and
-performance development. It is not a production arena deployment recipe. Production
-candidate execution additionally requires the isolated worker and injected
-arena boundaries in the [validator guide](../validator-guide/first-hour.md).
+Build the published Docker image for your target arena to run `goldsplit check` against
+the exact pinned runtime, model, and tensor-parallel width. Goldsplit supports Python
+`>=3.10` locally (CI tests on `3.11`; published GPU arena images ship Python `3.12`),
+while production qualification runs inside validator-owned OCI containers
+([validator first hour](../validator-guide/first-hour.md)).
 
-## Prerequisites
+## Arena-kit workflow
 
-- Linux with a supported NVIDIA GPU and driver;
-- a CUDA toolkit compatible with the installed PyTorch/SGLang build, including
-  `nvcc` for native contribution builds;
-- enough GPU memory for the chosen model and tensor-parallel topology;
-- Python 3.10 or newer;
-- container runtime and NVIDIA device integration for production-shaped tests;
-- `ninja` and a compiler toolchain where reviewed native builds require them.
+Select your target arena to build its exact image and run `verify` and `check` on a
+Linux GPU host:
 
-Confirm the host before installing Python packages:
+=== "Qwen4 35B (1×H100, vLLM)"
 
-```bash
-nvidia-smi
-nvcc --version
-python3 --version
-```
+    Uses [`examples/arena_inputs/qwen435b`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b)
+    (Python 3.12, CUDA 13.0, Torch 2.14.0, vLLM `0.35.0rc1.dev267+g937ab3837`,
+    `VLLM_PLUGINS=goldsplit`, `GOLDSPLIT_ENGINE_BACKEND=vllm`). See
+    [Qwen4 on a single H100](../miner-guide/examples.md#qwen4-on-a-single-h100).
 
-## Install the pinned runtime
+    ```bash
+    kit=examples/arena_inputs/qwen435b
+    docker build --platform linux/amd64 -f "$kit/Dockerfile" -t goldsplit-qwen4-dev .
+    docker run --rm -it --gpus device=0 --network none --shm-size=16g \
+      --user "$(id -u):$(id -g)" -v "$MODEL:/model:ro" -v "$OUT:/out" \
+      -e kit="$kit" -e MODEL=/model -e OUT=/out goldsplit-qwen4-dev bash
 
-Torch is intentionally not pinned by Goldsplit's base package because its wheel
-must match the host CUDA/runtime environment. Resolve SGLang and its Torch
-family for the host first, then install Goldsplit without replacing that stack:
+    # Inside the container (each invocation needs a fresh output directory):
+    python -m goldsplit.cli verify "$kit/controls/combined"
+    python -m goldsplit.cli check "$kit/controls/combined" \
+      --model "$MODEL" --engine-config "$kit/engine-config.json" \
+      --requests "$kit/development-requests.json" \
+      --audit-row-floor-ppm 150000 --output "$OUT/combined"
+    ```
 
-```bash
-git clone https://github.com/goldsplit-ai/goldsplit.git
-cd goldsplit
+=== "Kimi K3.1 Pro (8×B300, vLLM)"
 
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip uv
+    Uses [`examples/arena_inputs/kimik31pro`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro)
+    built on `vllm/vllm-openai:kimi-k31-cbadf19` with `GOLDSPLIT_ENGINE_BACKEND=vllm`
+    in `engine-config.json` and `VLLM_PLUGINS=goldsplit`.
 
-# General resolver path; verify that the selected Torch wheel matches this host.
-uv pip install "sglang==0.5.20" ninja datasets
-uv pip install -e ".[dev]"
-```
+    ```bash
+    build_dir=$(mktemp -d) && mkdir "$build_dir/src"
+    git archive HEAD | tar -x -C "$build_dir/src"
+    docker build -t goldsplit-kimik31pro -f examples/arena_inputs/kimik31pro/Dockerfile "$build_dir"
+    docker run --rm --gpus all --ipc=host --shm-size 64g \
+      -v "$MODEL:/goldsplit/input/model:ro" -v "$PWD/examples/arena_inputs/kimik31pro:/arena:ro" \
+      -v "$BUNDLES:/bundles:ro" -v "$OUT:/work" goldsplit-kimik31pro \
+      python3 -m goldsplit.cli check /bundles/my_bundle --model /goldsplit/input/model \
+      --engine-config /arena/engine-config.json --requests /arena/development-requests.json \
+      --output /work/my_bundle --timeout-seconds 5400
+    ```
 
-CUDA 13 hosts may require the CUDA-specific Torch index and a prerelease
-dependency allowed by SGLang. On such a host, replace the first `uv pip
-install` above with the deployment-reviewed equivalent of:
+=== "Inkling 2 Mini (H200, SGLang)"
 
-```bash
-uv pip install --prerelease=allow --torch-backend=cu130 \
-  "sglang==0.5.20" ninja datasets
-```
+    Uses [`examples/arena_inputs/inkling2mini`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini)
+    built on `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`
+    (SGLang `0.0.0.dev1+inkling2`, Python 3.12, TP2 on 2×H200).
 
-Do not use `--torch-backend=cu130` on a non-CUDA-13 host. In either path,
-record `python -c 'import torch; print(torch.__version__, torch.version.cuda)'`
-and reject the environment if the resolved wheel does not match the driver,
-toolkit, and deployment lock.
+    ```bash
+    build_dir=$(mktemp -d) && mkdir "$build_dir/src"
+    git archive HEAD | tar -x -C "$build_dir/src"
+    docker build -t goldsplit-inkling2mini -f examples/arena_inputs/inkling2mini/Dockerfile "$build_dir"
+    docker run --rm --gpus '"device=0,1"' --ipc=host --shm-size 32g \
+      -v "$MODEL:/model:ro" -v "$PWD/examples/arena_inputs/inkling2mini:/arena:ro" \
+      -v "$BUNDLES:/bundles:ro" -v "$OUT:/work" goldsplit-inkling2mini \
+      /usr/bin/python3.12 -m goldsplit.cli check /bundles/my_bundle --model /model \
+      --engine-config /arena/engine-config.json --requests /arena/development-requests.json \
+      --output /work/my_bundle --timeout-seconds 5400
+    ```
 
-The repository's current SGLang contract is `0.5.20`, but installing the
-pin is not evidence that its GPU gates passed. Follow the validation procedure
-in [SGLang compatibility](sglang-tracking.md). A deployment lockfile
-or image is stronger authority than this illustrative installation sequence;
-do not let a package resolver silently replace its Torch/CUDA stack.
+=== "Bare-metal SGLang / vLLM"
 
-Set toolchain variables only when the host needs them:
+    Torch is unpinned in Goldsplit so your host CUDA build stays intact. Install the
+    pinned engine first, then install Goldsplit editable without replacing Torch:
 
-```bash
-export CUDA_HOME=/usr/local/cuda
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-```
+    ```bash
+    python3 -m venv .venv && source .venv/bin/activate && python -m pip install --upgrade pip uv
+    # SGLang default pin (on CUDA 13 hosts add: --prerelease=allow --torch-backend=cu130)
+    uv pip install "sglang==0.5.20" ninja datasets && uv pip install -e ".[dev]"
+    python -m goldsplit.cli compat
+    # vLLM V1 (after installing your arena's exact vLLM wheel + torch)
+    pip install --no-deps -e . && export GOLDSPLIT_ENGINE_BACKEND=vllm VLLM_PLUGINS=goldsplit
+    python -m goldsplit.cli compat --sglang-version "vllm:<version>"
+    ```
 
-Architecture variables belong to the exact GPU and build policy. Do not copy a
-Hopper, B200, or B300 architecture value from another machine without checking
-the device and compiler support.
+    Export `CUDA_HOME=/usr/local/cuda` and prepend `$CUDA_HOME/bin` to `PATH` if `nvcc`
+    is not discovered automatically. See [Runtime compatibility](sglang-tracking.md) and
+    [manifest schema](../reference/manifest-schema.md).
 
-## Freeze the environment you are testing
+## Preflight and local profiling
 
-Before recording a result, capture enough identity to reproduce the execution:
-
-- host GPU model/count and logical visibility;
-- driver, CUDA runtime/toolkit, and `nvcc` versions;
-- Torch, SGLang, Triton, FlashInfer/CUTLASS, and Goldsplit revisions;
-- container/base-image digest where applicable;
-- model revision, manifest, and content digests;
-- tensor-parallel world size and topology class;
-- CUDA-graph state, dtype, workload/seed identity, and power/clock policy.
-
-Package names alone are not sufficient. Two hosts can report the same SGLang
-version while loading different Torch/CUDA or native products. For formal
-evaluation, use the typed arena, native-build, and model identities rather than a
-pasted `pip freeze` as authority.
-
-## Preflight
-
-```bash
-python - <<'PY'
-import torch
-print("torch", torch.__version__)
-print("cuda", torch.version.cuda)
-print("available", torch.cuda.is_available())
-if torch.cuda.is_available():
-    print("device", torch.cuda.get_device_name(0))
-    print("capability", torch.cuda.get_device_capability(0))
-PY
-
-python -m goldsplit.cli compat
-```
-
-`compat` reports the installed SGLang version and checks its imports and
-signatures. A pin mismatch marks the version row `DIFFERS from pin`, fails that
-row, and makes the command exit nonzero. The canary is necessary after
-installation or an upgrade, but it cannot prove graph capture, model load,
-distributed topology, numerical fidelity, or performance.
-
-If this host also has the deployment-approved Bittensor SDK installed, run its
-independent import/signature canary with `python -m goldsplit.cli chain-compat`.
-
-Treat the preflight as three independent questions:
-
-1. **Device readiness:** does Torch see the intended devices and capability?
-2. **Static compatibility:** are the registered SGLang symbols/signatures
-   present at the exact pin?
-3. **Behavioral readiness:** do faithful and broken controls, graph replay,
-   model load, and the real topology behave as expected?
-
-Only the first two are covered by the commands above.
-
-## Verify a contribution
-
-Use the node interface smoke check before loading the model:
+Verify device visibility and runtime seams before loading a checkpoint:
 
 ```bash
-python -m goldsplit.cli verify examples/miner_node_identity
-python -m goldsplit.cli verify path/to/bundle
+nvidia-smi && nvcc --version && python3 --version
+python -m goldsplit.cli compat                             # SGLang default pin
+python -m goldsplit.cli compat --sglang-version vllm:<ver> # vLLM arena image
+python -m goldsplit.cli chain-compat                       # optional Bittensor SDK check
 ```
 
-This scans the bundle, resolves its target, and checks imports and entry signatures
-in a child process. Run the numerical audit and graph checks in the published arena
-image with `check`, using that
-arena's model, engine options, public requests and full tensor-parallel width.
-For example, for the Inkling 2 Mini arena, after building the bundle as described
-in the [bundle format](../miner-guide/bundle-format.md):
+**Local performance development:** Goldsplit exposes no local qualification command. To
+benchmark a candidate on a disposable GPU host, hold the image digest, checkpoint
+revision, engine config, TP width, graph mode, cache sizing, and prompt batch fixed. Run
+stock and candidate one engine at a time on the same GPU set as fresh boots—mirroring
+Policy 24/25's fresh-boot discipline—and distrust any gain smaller than boot-to-boot
+variance. Record GPU model, driver/CUDA, Torch, engine version, image digest, and
+topology beside every timing.
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1 \
-python -m goldsplit.cli check path/to/bundle \
-  --model /models/Inkling-2-Mini \
-  --engine-config examples/arena_inputs/inkling2mini/engine-config.json \
-  --requests examples/arena_inputs/inkling2mini/development-requests.json \
-  --output /tmp/node-check
-```
-
-Use a fresh output directory and check the per-node, per-rank table. The command
-retains numerical and graph receipts and reports missing coverage. A successful
-check is development evidence; qualification uses the validator's full workload,
-replay timing and final quality gate.
-
-## Complete-engine performance development
-
-Goldsplit deliberately exposes no local qualification command. Contributors may profile
-the complete serving engine on a disposable host appropriate for candidate code, using
-the published arena contract as the environment specification. Keep the model, runtime,
-topology, graph mode, cache configuration, and workload fixed; run the incumbent and
-candidate one engine at a time on the same device set, each measurement a fresh
-boot, and distrust a gain smaller than the spread between boots. The canonical
-[performance-development procedure](../validator-guide/running-evals.md#performance-development)
-defines the required inputs and local result record; no repository command runs this
-comparison.
-
-Production version-3 qualification materializes the exact incumbent and
-candidate engines through an injected arena service and measures fresh candidate
-boots against a retained stock reference on one lane (speed policy 24/25). It then
-runs registered eager audit A, tears down candidate lifetimes, and obtains
-candidate-free pristine T quality evidence. A contributor-controlled model run
-cannot substitute for that authority.
-
-## From component proof to arena proof
-
-Move upward only after the lower layer is green:
-
-| Layer | Required observation | Still does not prove |
-|---|---|---|
-| `verify` | Target resolution, imports, and entry signatures | Numerical correctness, graph behavior, or speedup |
-| `check` | Audit against stock and captured execution on the public requests at full TP width | Hidden workload behavior, arena speed, or pristine quality |
-| Local replay | Model can load and the selected delta can improve the matched workload | Validator isolation, hidden quality, crown authority, settlement |
-| One complete audited qualification PASS | Candidate is `qualified` and eligible for cohort settlement; the current registered cohort winner may be crowned while another is held | Reward eligibility, integration safety, or release readiness |
-
-Keep local A/B results as engineering evidence, labeled with their exact environment and
-denominator. Do not treat them as qualification evidence.
+`verify`, `check`, and local A/B runs are development diagnostics only; validator OCI
+qualification decides speed, quality, and settlement
+([concepts](../get-started/concepts.md)).
 
 ## Common failures
 
 | Symptom | Check |
 |---|---|
-| Torch cannot see CUDA | Driver, wheel CUDA version, container device wiring |
-| `nvcc` is missing | Install/mount the matching toolkit; set `CUDA_HOME` |
-| `compat` reports a moved seam | Confirm exact SGLang pin; follow the bump process rather than patching around it |
-| Scheduler cannot import Goldsplit | Install editable package in the same environment and use module invocation |
-| Collective hangs | Rank/world-size agreement, visible devices, topology, and clean prior processes |
-| Capture fails | Host synchronization or data-dependent Python decisions on the capture stream; there is no graph metadata to declare |
-| Baselines drift | Stop scoring; inspect thermals, clocks, competing processes, device cleanup, and arena conditioning |
+| Torch cannot see CUDA | Verify host driver, Torch wheel CUDA suffix, and `--gpus` Docker flags |
+| `nvcc` missing during native build | Mount/install matching CUDA toolkit and export `CUDA_HOME` |
+| `compat` reports `DIFFERS from pin` or moved seam | Match the commissioned arena image or follow [Runtime compatibility](sglang-tracking.md) |
+| Spawned worker cannot import `goldsplit` | Use `python -m goldsplit.cli ...` and confirm `goldsplit.pth` is in site-packages |
+| Collective hang across TP/EP ranks | Check `CUDA_VISIBLE_DEVICES`, rank world size, `--shm-size`, and stale GPU processes |
+| CUDA graph capture fails | Remove host syncs or data-dependent Python branches on the capture stream ([graph safety](../miner-guide/graph-safety.md)) |
+| Unstable local timings | Check GPU thermals, power/clock limits, competing processes, and cold vs warm compile caches |
 
 Source: [`goldsplit/compat.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/compat.py) and
 [`goldsplit/miner_check.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/miner_check.py).

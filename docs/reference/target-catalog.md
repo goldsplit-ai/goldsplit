@@ -1,127 +1,71 @@
 # Target catalog
 
-The target catalog answers one question: **which validator-registered
-contribution is being proposed and rewarded?** A complete isolated engine is the
-execution unit; one resolved target is the reward unit.
+The target catalog maps a bundle's declared slots to one validator-registered reward unit. A complete isolated engine is the execution unit; one resolved target is the reward unit.
 
-Target identity is validator-owned. A bundle may request a target ID and mode,
-but cannot define its roots, features or correctness contract.
+Target definitions are validator-owned. A bundle requests a `target` and `mode = "slot"` in `manifest.toml`, but cannot redefine roots, admitted features, or correctness contracts.
 
-## What a target specification freezes
+## What a `TargetSpec` freezes
 
-A target specification binds:
-
-- its node roots, the modules of the served model it may replace;
-- admitted bundle features such as variants, prepare, CUDA source, or reviewed
-  rebuild operations;
-- the contract projection: input and output ABI, reference, correctness,
-  tolerances, and binding family.
-
-The target-spec digest travels with proposals, stack entries, qualification,
-integration, and releases; a target ID alone cannot reopen authority.
+| Binding | Role |
+|---|---|
+| `node_roots` | Top-level module or scheduler roots that a bundle targeting this ID may replace |
+| `allowed_features` | Admitted observed bundle features (`entry`, `variants`, `prepare`, `cuda_sources`, `rebuild:build_cuda_ext`) |
+| `contract_ref` | Input/output ABI IDs, reference and verification profile IDs, binding family, correctness ratio, and tolerances |
+| `target_spec_digest` | Canonical SHA-256 identity carried across proposals, stacks, qualification evidence, and standing claims |
 
 ## Registered targets
 
-| Target | Node roots | Replaces |
-|---|---|---|
-| `forward_pass` | `logits_processor`, `model` | The modules of the served model a bundle names |
-| `prefix_cache` | `tree_cache` | The scheduler's prefix cache object |
-| `engine` | every root above, `queue_order`, the listed scheduler decisions | Any set of the addresses above, the queue's order and the listed scheduler decisions, in one bundle |
-| `engine_weights` | `engine`'s roots, `weights` | What `engine` does, and the checkpoint's tensors that the bundle's own file names |
+| Target | Registered roots | Replaces | Runtimes |
+|---|---|---|---|
+| `forward_pass` | `logits_processor`, `model` | One or more disjoint model modules (`model`, `model.*`, `logits_processor`) | SGLang, vLLM |
+| `prefix_cache` | `tree_cache` | The scheduler's prefix cache object (`BasePrefixCache` / `KVCacheManager`) | SGLang, vLLM |
+| `engine` | `forward_pass` + `prefix_cache` roots, `queue_order`, `batch_policy`, 11 `sglang.*` objects | Any disjoint combination of model nodes, prefix cache, queue order, and backend scheduler decisions in one bundle | SGLang (`sglang.*`), vLLM (`batch_policy`), both (`model.*`, `logits_processor`, `tree_cache`, `queue_order`) |
+| `engine_weights` | All `engine` roots + `weights` | Everything `engine` covers plus checkpoint tensors named in a `.safetensors` file | SGLang (`weights` refused on vLLM) |
 
-`forward_pass` is the node target. Its roots are the two top-level modules SGLang
-gives every causal LM, so it carries no model or arena identity. A bundle
-resolves to it when every `slot` it declares is a
-[node address](../architecture/slot-contract.md#node-addresses) at or under a
-model root. Its resolved members are the addresses the bundle declared, from one
-activation up to every root; one bundle may not name a node and another node
-inside it. Two reservations overlap when any of their addresses do. Copy
-detection treats every `forward_pass` bundle as one namespace, so a stolen body
-relabelled at another width or padded with a second node is still a copy.
+- **`forward_pass`** resolves when every declared slot is a [node address](../architecture/slot-contract.md#node-addresses) under `model` or `logits_processor` (on both SGLang and vLLM). Addresses within one bundle may not nest, and copy detection treats all `forward_pass` bundles as one namespace.
+- **`prefix_cache`** owns only [`tree_cache`](../architecture/slot-contract.md#the-prefix-cache). Its roots are disjoint from `forward_pass`, so updating a cache preserves the incumbent `forward_pass` entry byte-for-byte.
+- **`engine`** times model nodes, prefix cache, [`queue_order`](../architecture/slot-contract.md#the-queue-order), vLLM [`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy), and SGLang [`ENGINE_OBJECTS`](../architecture/slot-contract.md#engine-objects) together as one engine entry against one arena record.
+- **`engine_weights`** adds [`weights`](../architecture/slot-contract.md#a-bundles-own-weights) for arenas that permit checkpoint tensor replacement (including DeepSeek-V4 NVFP4 input scales). An arena opens either `engine` or `engine_weights`; bundles on an `engine_weights` arena that omit weights must still declare `target = "engine_weights"` explicitly.
 
-`prefix_cache` owns only `tree_cache`, the scheduler's
-[prefix cache](../architecture/slot-contract.md#the-prefix-cache). It has one
-runtime-object contract across models. It is a separate stack entry, so replacing
-a cache contribution preserves the incumbent `forward_pass` contribution. A new
-cache version replaces the previous cache version in full; the validator does not
-merge their source or combine their policies automatically.
+### Scheduler-only intake gate
 
-`engine` spans every root and adds the scheduler's decisions. `queue_order` asks
-for the order of the waiting queue through a view without output lengths, which the
-replay fixes. The other roots are the validator-listed objects in
-[`ENGINE_OBJECTS`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py),
-each named by its [dotted path](../architecture/slot-contract.md#engine-objects)
-where SGLang defines it: `PrefillAdder` (admission, chunking, preemption to
-schedule), `SchedulePlanner.chunked_req_limit`,
-the `PrefillBudget`, `SWAPrefillBudget` and `ChainPrefillBudget` classes,
-`NewTokenRatioTracker` (the decode reserve), `Scheduler.get_num_allocatable_reqs`,
-`Scheduler._should_defer_prefill` (prefill/decode interleaving), and under KV pressure
-`ScheduleBatch.check_decode_mem` and the functions `retract_decode` and
-`decode_retraction_order`. Every other SGLang object is refused at
-intake, among them configuration publication, `Scheduler.__init__`, `flush_cache`
-and `init_req_max_new_tokens`, `SchedulePlanner.calc_priority`, speculative
-verification, the sampler, cache classes and model code.
+Scheduler slots (`queue_order`, `batch_policy`, `sglang.*`) have no per-call numerical check and are judged at the engine boundary alongside audited model/cache slots. An `engine` or `engine_weights` submission that names **no audited slot** (`model.*`, `logits_processor`, `tree_cache`, or `weights`) against a stock baseline with no crowned `forward_pass` or `prefix_cache` entry closes at intake as `target_unavailable:<target>` (`target_unavailable:engine` or `target_unavailable:engine_weights`) without spending the miner's hotkey. Pair scheduler slots with a model node or `tree_cache`.
 
-One bundle may name model nodes, the cache, the queue order and engine objects, and
-is timed as one engine against the arena's single record. A node keeps its check
-against stock on the same call and the cache its content check; an engine object
-or the queue order has no check per call and is judged at the engine boundary, and
-a submission that names either is audited on every model and cache slot of the
-stack it is assembled on.
-The pieces are never timed apart and multiplied: across 43 GLM-5.3-Flash rows a
-kernel bundle's gain moved about 2% between the arena's three loads. The stack
-holds one `engine` entry, so a later `engine` win replaces an earlier one. An
-`engine` submission naming no model or cache slot is parked at intake as
-`target_unavailable:engine` until the arena has crowned a `forward_pass` or
-`prefix_cache` contribution.
+### Allowed SGLang `ENGINE_OBJECTS`
 
-`engine_weights` is `engine` plus the bundle's
-[own weights](../architecture/slot-contract.md#a-bundles-own-weights), under the same
-contract. An arena opens one or the other: an arena that times one engine record for
-kernels and weights opens `engine_weights` alone. A bundle there that names no weights
-must declare the target, since inference picks the narrowest one.
+The 11 dotted paths admitted under `sglang.*` (exact classes, methods, or functions in [`goldsplit/seams.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py); wildcards and every other SGLang symbol are refused):
 
-`forward_pass` and `prefix_cache` have disjoint roots, so they never compete for
-the same live region: a transition replaces its own stack entry and leaves the
-other byte-identical.
+```text
+sglang.srt.managers.schedule_batch.ScheduleBatch.check_decode_mem
+sglang.srt.managers.schedule_batch.decode_retraction_order
+sglang.srt.managers.schedule_batch.retract_decode
+sglang.srt.managers.schedule_policies.planner.SchedulePlanner.chunked_req_limit
+sglang.srt.managers.scheduler.Scheduler._should_defer_prefill
+sglang.srt.managers.scheduler.Scheduler.get_num_allocatable_reqs
+sglang.srt.managers.scheduler_components.new_token_ratio_tracker.NewTokenRatioTracker
+sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder
+sglang.srt.mem_cache.prefill_budget.ChainPrefillBudget
+sglang.srt.mem_cache.prefill_budget.PrefillBudget
+sglang.srt.mem_cache.prefill_budget.SWAPrefillBudget
+```
 
-Catalog registration defines identity and admission; it does not by itself
-prove that an arena opens the target. See
-[current arena availability](../miner-guide/slots.md#current-availability).
+## Resolution and admitted features
 
-## Resolution
-
-A new contribution should declare its competition target explicitly:
+Declare `[competition]` explicitly in `manifest.toml` (`mode = "slot"` is the sole accepted mode):
 
 ```toml
 [competition]
-target = "forward_pass"
+target = "engine"
 mode = "slot"
+arena = "<published-arena-id>"
 ```
 
-Without the table, the resolver infers the narrowest target whose roots hold
-every declared address. Inference never creates a target or broadens allowed
-features. Legacy `mode = "atomic"` and `mode = "system"` manifests remain
-parseable so retained bundles stay readable, but do not resolve to a current
-reward title.
+If `[competition]` is omitted, intake infers the narrowest target whose roots contain every declared slot. Inference never creates a target or widens admitted features.
 
-Intake independently observes every feature in the bundle, including CUDA
-sources and rebuild operations, and requires the complete set to be admitted by
-the registered target. An unknown field or extra capability cannot enlarge the
-target; engine-wide `setup` is refused by every target.
+Every registered target admits the same 5 observed bundle features: `entry`, `variants`, `prepare`, `cuda_sources`, and `rebuild:build_cuda_ext`. Intake independently observes all files and op keys; unknown op keys are recorded as `op_extra:<key>` and fail target resolution. Check [Slots, targets & ABIs](../miner-guide/slots.md) for which target each live arena opens.
 
-## Versioning and identity
+## Catalog versioning and identity
 
-The complete catalog snapshot is embedded in stack manifests and bound by a
-digest. Each target also binds a target-spec digest and a contract digest. A
-validator does not reinterpret a historical contribution through whatever
-catalog happens to be installed later: evaluation materializes a stack only
-under the exact catalog it was sealed with, and a standing reward claim binds
-the sealed target-spec digest. Reward projection reads each stack's own retained
-catalog, including historical v1 composition and v2 displacement and conflict
-rows from the retired operation-slot catalog, without loading retired admission
-or provider registries. A changed installed catalog does not require
-re-crowning; changed retained bytes or a substituted target-spec digest still
-fail their existing evidence bindings.
+Every [`EvaluationStackManifest`](stack-manifests.md) embeds the complete target-catalog snapshot alongside its `catalog_digest`, and every `TargetSpec` binds a `target_spec_digest` and contract digest. Historical qualifications and standing reward claims reopen strictly against the catalog snapshot sealed with their stack, so installing an updated catalog never reinterprets or invalidates earlier evidence.
 
-Source: [`goldsplit/target_catalog.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py).
+Source: [`goldsplit/target_catalog.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py) and [`goldsplit/seams.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py).

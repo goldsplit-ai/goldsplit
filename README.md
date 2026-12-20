@@ -1,18 +1,18 @@
 # Goldsplit
 
-Goldsplit is an inference-speed competition for SGLang and vLLM on Bittensor.
-Miners optimize model modules, prefix caching or scheduler decisions within the
-arena's registered slots. Validators measure end-to-end speed and quality in
-an isolated engine.
+Goldsplit is an inference-speed competition for **vLLM** and **SGLang** on
+Bittensor. Miners optimize model modules, prefix caching, or scheduling within
+an arena's registered slots; validators measure end-to-end speed and output
+quality in isolated GPU containers.
 
-This repository—published as [`goldsplit-ai/goldsplit`](https://github.com/goldsplit-ai/goldsplit)—contains
-the miner SDK and examples, validator and chain control plane, evaluation
-runtime, and settlement and incentive machinery.
+This repository ([`goldsplit-ai/goldsplit`](https://github.com/goldsplit-ai/goldsplit))
+contains the miner SDK, example kits, validator/chain control plane, evaluation
+runtime, and settlement and weight-publication machinery.
 
 > [!IMPORTANT]
-> Goldsplit is pre-release software. Implemented paths, retained empirical evidence,
-> and production readiness are separate claims. Start with the
-> [validator first hour](docs/validator-guide/first-hour.md) for what a deployment must prove.
+> Goldsplit is pre-release software; code, schemas, and tests take precedence
+> over prose. See [Deployment readiness](docs/validator-guide/first-hour.md)
+> for validator prerequisites.
 
 ## Start here
 
@@ -20,50 +20,44 @@ runtime, and settlement and incentive machinery.
 
 | Goal | Documentation |
 |---|---|
-| Understand the system | [Concepts](docs/get-started/concepts.md) and the [product model](docs/architecture/product-model.md) |
-| Understand why miners participate and how rewards work | [How miners earn rewards](docs/miner-guide/incentives.md) |
-| Build a miner contribution | [Miner guide](docs/miner-guide/overview.md) |
+| Understand the system | [Core concepts](docs/get-started/concepts.md) and [Product model](docs/architecture/product-model.md) |
+| Run the 5-minute CPU quickstart | [Local quickstart](docs/get-started/quickstart.md) |
+| Learn how miners earn rewards | [How rewards work](docs/miner-guide/incentives.md) |
+| Build and submit a bundle | [Miner guide](docs/miner-guide/overview.md) |
 | Operate a validator | [Validator guide](docs/validator-guide/overview.md) |
-| Review trust boundaries | [Security model](docs/security/threat-model.md) |
-| Contribute to the repository | [Contributing](CONTRIBUTING.md) |
+| Review trust boundaries | [Threat model](docs/security/threat-model.md) |
+| Contribute to this repository | [Contributing](CONTRIBUTING.md) |
 
-The canonical documentation source lives under [`docs/`](docs/) in this
-repository and is rendered at [goldsplit.ai/docs](https://goldsplit.ai/docs/).
+Canonical docs live in [`docs/`](docs/) and render at [goldsplit.ai/docs](https://goldsplit.ai/docs/).
 
 ## Local correctness loop
 
-Python 3.11 or newer is required.
+Requires **Python >= 3.10** (CI runs 3.11; GPU arena images use 3.12).
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e ".[cpu,dev]"
 
 python -m goldsplit.cli scan examples/miner_node_identity
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-`scan` and `verify` are development checks; `check` runs the node audit and
-graph checks in the published arena image. They do not establish serving
-throughput, end-to-end quality, settlement eligibility, or a production
-release. Those decisions belong to the validator-owned qualification path
-described in the documentation.
+For the active vLLM Qwen4 `engine` kit, pass
+`examples/arena_inputs/qwen435b/controls/combined` instead. `scan` and `verify`
+are local checks only; numerical audits, CUDA graphs, and speed scoring run
+under `goldsplit check` in the arena image and validator qualification.
 
 ## Design boundaries
 
 - The validator owns the model, workload, references, timing, outputs, and
-  reward policy. A miner contribution owns only its registered target.
-- Candidate build and execution run in validator-owned, no-egress OCI workers;
-  wallet and chain-signing authority remain outside candidate lifetimes.
-- One complete audited qualification PASS makes a contribution eligible for
-  settlement, which reopens its retained evidence before recording a crown.
-- Evaluation acceptance and serving are different decisions. Nothing in the
-  repository turns a crown into a release; that is a maintainer decision made
-  outside it.
-
-See the [product model](docs/architecture/product-model.md) and
-[slot contract](docs/architecture/slot-contract.md) for the normative
-invariants.
+  reward policy; a miner bundle owns only its declared slots.
+- Candidate build and execution run in validator-owned, no-egress OCI
+  containers; wallet and chain signing stay outside candidate lifetimes.
+- One complete audited PASS qualifies for settlement, which reopens retained
+  evidence before recording a crown.
+- Qualification and serving are separate authorities; nothing here promotes a
+  crown into a serving release. See the [product model](docs/architecture/product-model.md)
+  and [slot contract](docs/architecture/slot-contract.md).
 
 ## Tests
 
@@ -71,12 +65,10 @@ invariants.
 python -m pytest -q tests
 ```
 
-Documentation checks are described in
-[Contributing](CONTRIBUTING.md#documentation).
+Documentation and hygiene checks are listed in [Contributing](CONTRIBUTING.md#documentation).
 
 ## License
 
-The repository is licensed under [Apache-2.0](LICENSE). Miner submissions are
-governed separately by the
-[draft submission terms](docs/legal/submission-terms.md); those terms require
+Licensed under [Apache-2.0](LICENSE). Miner submissions are governed separately
+by the [draft submission terms](docs/legal/submission-terms.md), which require
 legal review before production use.

@@ -1,307 +1,141 @@
-# A validator's first hour
+# Deployment readiness
 
-This checklist proves that the repository, local contract checks, and public intake
-surface work on your host. It does **not** create a production arena, run authoritative
-qualification, or make the host safe for arbitrary candidate code.
+Bring a validator host from a fresh checkout to a verified intake pass, private recovery snapshot, commissioned arena supervisor, and split-role weight pipeline. Record `git rev-parse HEAD`, `python --version`, `python -m pip freeze`, and command outputs at each step as commissioning evidence.
 
-There are consequently two useful meanings of “first hour”:
+## 1. Install and run contract checks
 
-1. **Public host acceptance**, which you can complete from this repository and ends with
-   a restart-safe intake-only pass.
-2. **Production commissioning**, which continues only after your deployment supplies a
-   reviewed `ArenaServiceProvider`, worker fleet, evidence store, calibration, signer
-   policy, and release procedures. The second path is a checklist, not a hidden turnkey
-   command.
-
-Record the exact source revision, Python build, installed dependency set, host identity,
-and command output as commissioning evidence. A later green run on different bytes is not
-evidence for this host.
-
-## 1. Create a clean development environment
-
-Goldsplit requires Python 3.10 or newer. The core package deliberately does not pin PyTorch,
-because GPU installations must match the host's CUDA and SGLang environment.
-
-For a CPU-only contract check:
+Goldsplit requires Python 3.10+. On a CPU validator host, install the CPU/dev extras and run the contract suite:
 
 ```bash
-git clone https://github.com/goldsplit-ai/goldsplit.git
-cd goldsplit
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[cpu,dev]"
+git clone https://github.com/goldsplit-ai/goldsplit.git && cd goldsplit
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install --upgrade pip && python -m pip install -e ".[cpu,dev]"
+pytest -q && git rev-parse HEAD && python --version && python -m pip freeze
 ```
 
-For a GPU host, install the reviewed CUDA-compatible PyTorch and SGLang stack first, then
-install Goldsplit editable without asking pip to replace those packages. Follow
-[GPU setup](../dev/gpu-setup.md).
+On a GPU worker host, install your reviewed CUDA-matched PyTorch and vLLM or SGLang stack first, then install Goldsplit without replacing them (see [GPU setup](../dev/gpu-setup.md)).
 
-## 2. Inspect the contracts
+## 2. Check runtime and chain compatibility
 
-```bash
-pytest -q
-```
+Run the static seam canary matching your arena runtime, plus the offline Bittensor SDK canary:
 
-The test suite is the executable behavior
-contract; a passing CPU suite does not prove a GPU topology or OCI deployment.
-The CPU extras do not install SGLang, so a clean CPU-only environment should not
-run `compat` and expect green output.
+=== "vLLM"
 
-Capture the environment alongside the results:
+    ```bash
+    python -m goldsplit.cli compat --sglang-version vllm:<PINNED_VLLM_VERSION>
+    python -m goldsplit.cli chain-compat
+    ```
 
-```bash
-git rev-parse HEAD
-python --version
-python -m pip freeze
-```
+=== "SGLang"
 
-On a host where the reviewed SGLang stack is installed, run:
+    ```bash
+    python -m goldsplit.cli compat
+    python -m goldsplit.cli chain-compat
+    ```
 
-```bash
-python -m goldsplit.cli compat
-```
+`compat` exits nonzero on a version mismatch or broken seam. Before treating a runtime build as arena-qualified, verify the empirical gates in [Runtime compatibility](../dev/sglang-tracking.md).
 
-`compat` checks installed SGLang integration points and exits nonzero if the
-package is absent, its version differs from the exact reviewed pin, or a chokepoint is
-broken. It is only the static seam canary.
-Before treating the installed runtime as an arena-qualified pin, follow the
-empirical gates and dated status linked from
-[SGLang compatibility](../dev/sglang-tracking.md).
+## 3. Local vs validator checks
 
-If the Bittensor SDK is installed, also run:
-
-```bash
-python -m goldsplit.cli chain-compat
-```
-
-This introspects the SDK methods Goldsplit uses. It does not connect to a network.
-
-## 3. Verify a known bundle locally
+Verify a known bundle locally before touching live chain state:
 
 ```bash
 python -m goldsplit.cli scan examples/miner_node_identity
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-`verify` checks manifest routing, imports and entry signatures. Numerical truth is the
-stock module in the running engine, so `goldsplit check` in the published arena image is the
-first numerical check. Neither predicts speed, end-to-end quality, or a crown.
+`scan` and `verify` check manifest routing, imports, and signatures on CPU; `python -m goldsplit.cli check` inside the published vLLM or SGLang arena image adds the first numerical check against stock. All three are local diagnostics only — validator qualification decides speed and quality. See [GPU setup](../dev/gpu-setup.md) and [Qwen4 & example kits](../miner-guide/examples.md) for local GPU workflows.
 
-Run diagnostics only on code you are prepared to execute. `verify` loads candidate code
-in spawned workers rather than the trusted CLI process, but the public diagnostic path is
-not the production OCI authority.
+## 4. Prepare owner-private state directories
 
-## 4. Prepare state directories
-
-Choose separate durable locations for private intake, immutable worker publication, and
-the SQLite database. A local development layout is:
-
-```text
-chain_intake/
-├── chain-audit.jsonl
-├── intake.sqlite3
-├── private/
-└── worker/
-```
-
-Create the database parent and private root with an owner-private umask. The publication
-root itself is managed by the immutable publisher:
+Keep `intake.sqlite3`, the private fetch root, and the immutable worker publication root separate under a validator-owned `0700` parent directory (no shared paths or symlinks):
 
 ```bash
 umask 077
 install -d -m 0700 chain_intake chain_intake/private
 ```
 
-Do not pre-populate these paths with shared or symlinked content. Production code checks
-owner, mode, link shape, and content identity. Plan SQLite-aware backups and disk/inode
-monitoring before daemon mode.
-
-The parent of `intake.sqlite3` must be exactly validator-owned mode `0700`; an existing
-database and its lock/WAL sidecars must be regular, owner-owned files with safe modes. If
-this validation fails, correct the filesystem deployment. Do not weaken the check.
+Production code checks directory owner, `0700` mode, regular file/WAL sidecars, and content identity; fix filesystem permissions rather than bypassing checks.
 
 ## 5. Exercise finalized intake
 
-After configuring a real chain endpoint and netuid, run a single intake-only pass:
+Run one intake-only pass against your finalized WebSocket endpoint and netuid, then run the exact command a second time to verify cursor and publication idempotency:
 
 ```bash
-goldsplit chain-validate \
-  --netuid <NETUID> \
-  --network <WSS_ENDPOINT> \
+python -m goldsplit.cli chain-validate \
+  --netuid <NETUID> --network <WSS_ENDPOINT> \
   --intake-db chain_intake/intake.sqlite3 \
   --private-root chain_intake/private \
   --publication-root chain_intake/worker \
-  --audit-log chain_intake/chain-audit.jsonl \
-  --once
+  --audit-log chain_intake/chain-audit.jsonl --once
 ```
 
-This command reads finalized history, reserves arrivals, verifies bundle hashes, and
-publishes immutable copies. It needs no wallet. The commissioned standing supervisor
-owns qualification and settlement.
-Intake enforces the per-hotkey limit of one evaluated submission per registered
-hotkey (infrastructure faults do not spend the hotkey; GPU evaluation is funded
-via Gamma).
-
-Interpret the one-pass summary by stage:
+`chain-validate` needs no wallet; qualification and settlement run separately in `standing_cpu_supervisor`. Intake enforces one evaluated submission per registered hotkey (infrastructure faults do not spend the hotkey). Each pass prints `PassResult` counters:
 
 | Counter | Meaning |
 |---|---|
-| `seen` | Newly read finalized reveal records, including invalid payload dispositions |
-| `reserved` | New rows durably placed in canonical priority order |
+| `seen` | Newly read finalized reveals, including invalid payload dispositions |
+| `reserved` | New rows persisted in canonical finalized priority order |
 | `published` | New hash-verified immutable worker publications |
-| `copies` | Later authoritative submitted-delta copies demoted against an earlier miner |
+| `copies` | Later submitted-delta copies demoted against an earlier miner or `validator_reference` |
 | `rejected` | Terminal attributable intake failures |
-| `held` | Work requiring operator or bounded retry disposition |
-| `decisions` | Always empty; qualification runs in the standing supervisor |
-| `settlements` | Always empty; settlement runs in the standing supervisor |
+| `held` | Work awaiting operator review or bounded retry |
 
-Run the identical command a second time. With no newly finalized reveals, it should not
-refetch or republish the same arrival. That checks the finalized cursor and idempotent
-publication join; it does not yet exercise interruption during a live fetch.
+## 6. Exercise private recovery snapshots
 
-### Exercise the private recovery path
-
-Configure private S3-compatible credentials, install the optional client, and publish
-one recovery snapshot:
+Install object-store support, upload one online SQLite + evidence snapshot to a private bucket, and verify a temporary restore plus a retained staging restore:
 
 ```bash
 python -m pip install -e ".[object-store]"
-
-goldsplit chain-snapshot \
-  --intake-db chain_intake/intake.sqlite3 \
-  --audit-log chain_intake/chain-audit.jsonl \
-  --object-store-bucket <PRIVATE_BUCKET> \
-  --object-store-endpoint <S3_COMPATIBLE_ENDPOINT> \
-  --object-store-region <SIGNING_REGION>
+python -m goldsplit.cli chain-snapshot \
+  --intake-db chain_intake/intake.sqlite3 --audit-log chain_intake/chain-audit.jsonl \
+  --object-store-bucket <PRIVATE_BUCKET> --object-store-endpoint <S3_ENDPOINT> --object-store-region <REGION>
+python -m goldsplit.cli chain-snapshot-verify --manifest-key <MANIFEST_KEY> \
+  --object-store-bucket <PRIVATE_BUCKET> --object-store-endpoint <S3_ENDPOINT> --object-store-region <REGION>
+python -m goldsplit.cli chain-snapshot-verify --manifest-key <MANIFEST_KEY> --restore-root /srv/goldsplit/restore-drill-001 \
+  --object-store-bucket <PRIVATE_BUCKET> --object-store-endpoint <S3_ENDPOINT> --object-store-region <REGION>
 ```
 
-Capture the printed manifest key, verify it through a full temporary semantic restore,
-then repeat into a retained fresh staging root:
+Confirm anonymous reads are denied and never upload wallets, models, OCI images, or caches. Restore drills always stage into a fresh directory.
 
-```bash
-goldsplit chain-snapshot-verify \
-  --manifest-key <MANIFEST_KEY> \
-  --object-store-bucket <PRIVATE_BUCKET> \
-  --object-store-endpoint <S3_COMPATIBLE_ENDPOINT> \
-  --object-store-region <SIGNING_REGION>
+## 7. Commission the arena and standing supervisor
 
-goldsplit chain-snapshot-verify \
-  --manifest-key <MANIFEST_KEY> \
-  --restore-root /srv/goldsplit/restore-drill-001 \
-  --object-store-bucket <PRIVATE_BUCKET> \
-  --object-store-endpoint <S3_COMPATIBLE_ENDPOINT> \
-  --object-store-region <SIGNING_REGION>
-```
+Freeze the arena's service identity — runtime/engine/model digests, GPU topology and lane width, sealed replay slice and workload policy, capacity bounds, provider digest, and OCI resource policy — then render and launch via [Commissioning a new arena](new-arena.md).
 
-The archive is a private recovery mirror, not the live database or evidence root.
-Confirm anonymous reads are denied and that the restore root contains only the
-consistent database, redacted audit journal, database-referenced worker/evidence
-artifacts, and explicitly requested sealed inputs. Do not upload wallets, credentials,
-models, OCI images, caches, unredacted logs, or unrelated data. A successful staged
-restore still requires a reviewed cutover procedure before it may replace live state.
-
-## 6. Optional GPU diagnostics
-
-On a configured GPU development host, use [Running diagnostics](running-evals.md) to
-compare a bundle against a local model. Keep CUDA graphs enabled when testing graph-bound
-targets, and treat all results as diagnostic.
-
-Do not make a diagnostic pass crownable by wrapping it in a shell script. Production
-qualification requires the registered arena, immutable engine trees, OCI execution,
-pristine reference, retained evidence, and audited qualification described in
-[Qualification](qualification.md).
-
-## 7. Commission the arena integration
-
-This step begins deployment-owned work. Before starting the standing supervisor, freeze
-and review all of the following as one service identity:
-
-1. exact runtime, base engine, validator overlay, worker distribution, model revision,
-   model content, GPU architecture, topology, GPU count, and TP size;
-2. prompt-corpus digest, seed scheme, the workload cells, and the sealed replay slice that is scored;
-3. queue depth, queue age, active-qualification, and cohort bounds;
-4. provider implementation digest and qualification-policy digest; and
-5. adaptive resident speed policy, one commissioned physical TP lane, audit-only
-   plan, calibration, pristine reference, evidence-root, entropy, OCI
-   executor, and absolute-deadline authorities used by `build_qualification`.
-
-Deployment code then constructs the provider and `ArenaService` and starts
-`python -m goldsplit.chain.standing_cpu_supervisor --config <SEALED_CONFIG>` beside the
-intake-only `chain-validate` process, over the same store; see
-[Standing CPU supervisor](chain-loop.md#standing-cpu-supervisor). The `provider`
-object is not supplied by this repository.
-
-Do not substitute a shell command, dynamic import path, or fake provider that declares
-success. A commissioned provider must construct the sealed replay speed
-work, audit, and pristine-T qualification work.
-
-The tracked operator that performs this commissioning for one worker, rendered
-per arena from its local, untracked `operator.json`, is described in
-[Commissioning a new arena](new-arena.md).
+Start `python -m goldsplit.chain.standing_cpu_supervisor --config <SEALED_CONFIG>` beside `chain-validate` over the same `intake.sqlite3`: run one qualification supervisor per worker (`enable_settlement=false`) plus one settlement supervisor (`enable_qualification=false`). See [Standing CPU supervisor](chain-loop.md#standing-cpu-supervisor).
 
 ## 8. Observe one complete reservation lifecycle
 
-Before daemonizing, retain evidence for one deliberately controlled admission and verify
-these transitions in order:
+Before enabling daemon mode, retain evidence for controlled off-chain twin and live runs covering:
 
 ```text
-reserved → fetching → published → qualifying → qualified
-         → leased settlement → crowned/held
+reserved -> fetching -> published -> qualifying -> qualified -> leased settlement -> crowned / held
 ```
 
-A controlled negative should terminate as `failed`; an induced validator-side outage
-should become retryable or `NO_DECISION`/`held`, never an economic loss. Confirm that the one complete audited PASS creates a settlement candidate,
-its exact retained evidence reopens, and no second qualification is scheduled.
+Verify four outcomes before enabling live intake:
 
-Structural qualification fixtures can validate transitions, independence checks, and
-evidence reopening. They cannot satisfy the production-provider, GPU-performance, or
-calibration requirements of this commissioning step.
+- A faithful candidate earns one audited `PASS` and reopens without scheduling a second run.
+- A faster corrupted control fails Audit A.
+- An induced validator outage becomes retryable or `NO_DECISION`/`held` (never candidate `FAIL`).
+- The lane measures and reuses its 2-boot stock reference while proving quiescence before Audit A and Pristine T.
 
-For resident authority, also confirm that every engine boot conditions and flushes
-before each window, the first qualification on a lane measures and publishes the
-stock reference while later ones reuse it, and the lane proves
-quiescence before audit/T.
+## 9. Commission the split-role weight pipeline
 
-## 9. Commission the signer separately
+Production weights separate projection, HTTP distribution, and chain signing so the hotkey signer never opens `intake.sqlite3`:
 
-For legacy V1, only after the store contains a genuine current-schema crown and complete
-active arena state should the signer run `goldsplit set-weights --dry-run`. The explicit
-`--burn-hotkey` bootstrap is valid only in an all-uncrowned database and disables itself
-when any real economic authority exists. Use the exact emissions-policy arguments
-approved by the validator set.
+1. **Bootstrap before the first crown (optional):** run `python -m goldsplit.cli set-weights --burn-to-subnet-owner --watch` (or `--burn-hotkey <HOTKEY>`) in an all-uncrowned database; `--burn-to-subnet-owner` runs through the durable journal and stops at the first crown.
+2. **Mint gateway and push credentials:** provision the HTTP gateway wallet/manifest with `python -m goldsplit.cli mint-weight-gateway` and HMAC push keys with `python -m goldsplit.cli mint-push-credentials`.
+3. **Run the eval-side offer producer:** start `python -m goldsplit.chain.weight_offer_service --config <SEALED_CONFIG>` (single-store, static multi-arena, or Joint Ingot mode). It pushes signed offers to `serve-weights` and never signs chain extrinsics.
+4. **Run the gateway and separate signer:** start `python -m goldsplit.cli serve-weights` backed by your object store, then exercise `python -m goldsplit.cli follow-weights --url <OFFER_URL> --journal-db <SIGNER_DB> --netuid <NETUID> --network <WSS_ENDPOINT> --refresh-blocks <BLOCKS> --dry-run` (add `--require-ingot` for joint Ingot offers) before enabling `--watch`.
 
-The signer and validator loop open the same single-writer SQLite authority. Coordinate a
-clean reconciliation window between validator passes. A dry run creates no publication
-journal intent. A real run must persist intent before signing and is not confirmed until
-the exact recipient set, normalized values within the fixed verifier tolerance,
-and a sufficiently new `last_update` are read back from chain. See
-[Emissions policy](../reference/emissions-policy.md).
+See [Shared current weights endpoint](settlement-and-weights.md#shared-current-weights-endpoint) and [Emissions policy](../reference/emissions-policy.md).
 
 ## Production-readiness checklist
 
-Before enabling full validation, an operator still needs to supply and review:
-
-- a digest-pinned OCI runtime and seccomp policy;
-- trusted native prebuild and runtime hosts with durable lease recovery;
-- sealed model bytes and exact runtime/topology identities;
-- a representative workload and frozen calibration;
-- an `ArenaServiceProvider` and a sealed standing-supervisor configuration;
-- an evidence-retention root and restore procedure;
-- a private object-store archive policy plus scheduled semantic restore drills;
-- queue, timeout, retry, and disk-capacity monitoring;
-- a separate hotkey-only weight signer and publication journal procedure; and
-- release-key, registry, integration-review, and serving-fleet processes if operating
-  the release plane.
-
-Also require explicit incident procedures for transport exhaustion, qualification
-retry exhaustion, interrupted controller state, evidence-root loss, settlement lease
-expiry, stale projections, held publication journals, signer mismatch, release-key
-rotation, and serve-receipt failure. Each procedure must preserve the original record and
-append a reviewed disposition; deleting SQLite rows is not recovery.
-
-The repository enforces the interfaces between these parts; it does not provision the
-fleet for you.
+- Digest-pinned OCI runtime, seccomp policy, sealed model receipts, and verified GPU host CPU pins.
+- Sealed `ArenaServiceProvider`, standing supervisor configs, evidence retention root, and scheduled `chain-snapshot-verify` drills.
+- Monitoring on queue depth/age, `held`/`NO_DECISION` rates, worker heartbeats, disk/inode headroom, and `weight_reveal_monitor`.
+- Written incident procedures preserving SQLite and evidence rows (never deleting rows to recover).
 
 ## Source anchors
 

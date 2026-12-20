@@ -1,205 +1,182 @@
-# Bundle manifest
+# Bundle and manifest schema
 
-Every contribution bundle has a `manifest.toml`. The manifest is parsed as
-data before any contribution module is loaded. Its current ABI identifier is
-`goldsplit-op-abi-v0`. Branding does not version this hash-bound protocol
-identifier, so Goldsplit authors continue to emit the published spelling.
+Every Goldsplit contribution is a source-only directory rooted at `manifest.toml`. The validator parses `manifest.toml` as data before importing any candidate code and binds proposal identity to the canonical SHA-256 hash of the extracted bundle tree.
 
-## What parsing does—and does not do
+## Directory layout and tree allowlist
 
-A manifest passes through distinct layers:
-
-```mermaid
-flowchart LR
-    T["TOML + contained paths"] --> M["Manifest object"]
-    M --> F["Observed bundle features"]
-    F --> C["Target-catalog resolution"]
-    C --> S["Static scan"]
-    S --> V["Component verification"]
-    V --> Q["Arena qualification"]
+```text
+my_bundle/
+  manifest.toml          # ABI, target request, [[ops]] rows
+  kernels/
+    forward.py           # Python / Triton / CuTeDSL sources
+    mlp_sm90.cu          # Optional declared CUDA C++20 sources (.cu/.cuh)
+  metadata/
+    forward.json         # Optional capability routing predicates
+  rebuild.json           # Optional validator-owned native prebuild plan
+  weights.safetensors    # Optional tensors for a `weights` op row
+  README.md              # Optional human notes (still part of content hash)
 ```
 
-`load_manifest()` covers only the first step: required syntax, identifier
-shape, path containment/existence, variant uniqueness, and structural CUDA
-declarations. It does not import source, prove that the requested target
-exists, or verify numerical behavior. `scan`, target resolution, `verify`, and
-production qualification are separate gates so a structurally valid document
-cannot grant itself authority.
+Only `.py` files, declared `cuda_sources` (`.cu`/`.cuh`), declared `weights` (`.safetensors`), and metadata files (`manifest.toml`, `rebuild.json`, `metadata/*.json`, `.gitignore`, `README*`, `LICENSE*`) are admitted. Intake rejects symlinks, path traversal, `.patch`/`.diff` files, and compiled/binary artifacts (`.so`, `.o`, `.a`, `.dylib`, `.bin`, `.pyc` outside `__pycache__`).
 
-## Minimal node example
+## Example manifests
 
-```toml
-bundle_id = "example-mlp-v1"
-abi_version = "goldsplit-op-abi-v0"
+=== "Node (`forward_pass`)"
 
-[competition]
-target = "forward_pass"
-mode = "slot"
+    ```toml
+    bundle_id = "example-mlp-v1"           # (1)!
+    abi_version = "goldsplit-op-abi-v0"    # (2)!
 
-[[ops]]
-slot = "model.layers.*.mlp"
-source = "kernel.py"
-entry = "forward"
-dtypes = ["bfloat16"]
+    [competition]
+    target = "forward_pass"                # (3)!
+    mode = "slot"                          # (4)!
+    arena = "inkling2mini-h200-node-v1"    # (5)!
+
+    [[ops]]
+    slot = "model.layers.*.mlp"            # (6)!
+    source = "kernels/forward.py"
+    entry = "forward"
+    prepare = "prepare"                    # (7)!
+    dtypes = ["bfloat16"]
+    architectures = ["sm90"]
+    ```
+
+    1. Display label only (`[0-9A-Za-z._-]+`); proposal identity is the tree's SHA-256 `content_hash`.
+    2. Sole accepted ABI version string.
+    3. Requested registered target from the [target catalog](target-catalog.md).
+    4. `slot` is the only valid competition mode.
+    5. Exact logical arena ID (`[a-z0-9][a-z0-9._-]{0,255}`); omit only for a default-arena deployment.
+    6. Disjoint slot address (`*` matches one module segment).
+    7. Optional one-time `prepare(module) -> state` hook for node slots.
+
+=== "Combined vLLM (`engine`)"
+
+    ```toml
+    bundle_id = "qwen4-decoder-cache-admission"
+    abi_version = "goldsplit-op-abi-v0"
+
+    [competition]
+    arena = "qwen435b-h100-node-v1"
+    target = "engine"
+    mode = "slot"
+
+    [[ops]]
+    slot = "model.layers.*"
+    source = "kernels/combined.py"
+    entry = "forward"
+
+    [[ops]]
+    slot = "logits_processor"
+    source = "kernels/combined.py"
+    entry = "forward"
+
+    [[ops]]
+    slot = "tree_cache"
+    source = "kernels/combined.py"
+    entry = "cache"
+
+    [[ops]]
+    slot = "queue_order"
+    source = "kernels/combined.py"
+    entry = "order"
+
+    [[ops]]
+    slot = "batch_policy"
+    source = "kernels/combined.py"
+    entry = "plan"
+    ```
+
+=== "Custom weights (`engine_weights`)"
+
+    ```toml
+    bundle_id = "dsv4-nvfp4-scales-v1"
+    abi_version = "goldsplit-op-abi-v0"
+
+    [competition]
+    arena = "<published-arena-id>"
+    target = "engine_weights"
+    mode = "slot"
+
+    [[ops]]
+    slot = "model.layers.*.mlp"
+    source = "kernels/moe.py"
+    entry = "forward"
+
+    [[ops]]
+    slot = "weights"
+    source = "weights/expert_scales.safetensors"
+    ```
+
+## `[[ops]]` schema by slot family
+
+All declared paths are relative regular files inside the bundle. Unknown op keys become `op_extra:<key>` and fail target resolution.
+
+| Field | Node (`model.*`, `logits_processor`) | `tree_cache` | `queue_order`, `batch_policy`, `sglang.<path>` | `weights` |
+|---|---|---|---|---|
+| `slot` | Required (`NODE_ADDRESS`, 1–128 chars, `*` = 1 segment) | Required (`"tree_cache"`) | Required (no `*`; dotted path for `sglang.*`) | Required (`"weights"`) |
+| `source` | Required (`.py`) | Required (`.py`) | Required (`.py`) | Required (`.safetensors`) |
+| `entry` | Required (`entry(prepared, *args, **kwargs)`) | Required (`entry(cache)`) | Required (`entry(view)` or `entry(stock)`) | **Omitted** (`set(op) == {"slot", "source"}`) |
+| `prepare` | Optional (`prepare(module)`) | Forbidden | Forbidden | Forbidden |
+| `variant` | Default `"default"`; unique required if slot repeats | Default `"default"` | Forbidden (must stay default) | Forbidden |
+| `dtypes`, `architectures`, `metadata` | Optional capability routing | Allowed by parser, but live descriptor is empty — declaring any constraint makes it never select | Forbidden | Forbidden |
+| `cuda_sources` | Optional `.cu`/`.cuh` list | Optional `.cu`/`.cuh` list | Optional `.cu`/`.cuh` list | Forbidden |
+
+## Capability routing and variants
+
+`metadata` points to a JSON file containing a `"capabilities"` object whose predicates accept scalar (`exact`), list (`one_of`), or range (`{"min": ..., "max": ...}`) constraints. If both `manifest.toml` (`dtypes`, `architectures`) and `metadata` constrain a field, their canonical intersection is used; an empty intersection fails at load time.
+
+- **Live node descriptor fields**: The live node `CallDescriptor` populates only four fields — `dtype`, `last_dim`, `architecture`, and `graph_mode`. Constraining any other supported field fails closed (never selects).
+- **Token-count predicates rejected**: `num_tokens`, `min_num_tokens`, and `max_num_tokens` are rejected at registration on `forward_pass` roots so data-parallel ranks cannot route to different collective implementations; branch on token count inside `entry`.
+- **Disjoint variants**: Multiple rows for the same slot require unique `variant` names and provably disjoint capability domains (e.g., `architectures = ["sm90"]` vs `["sm103"]`). Manifest order never sets priority; gaps fall back to stock.
+
+```json
+{
+  "capabilities": {
+    "dtype": "bfloat16",
+    "last_dim": { "exact": 4096 },
+    "architecture": ["sm90", "sm103"],
+    "graph_mode": "cuda_graph"
+  }
+}
 ```
 
-`bundle_id` and identifiers accept letters, numbers, `.`, `_`, and `-`.
-Paths are relative to the bundle and must resolve to regular contained files.
-
-## Top-level fields
-
-| Field | Required | Meaning |
-|---|---:|---|
-| `bundle_id` | yes | Human-readable bundle identifier; not the content identity |
-| `abi_version` | yes | Bundles must emit `goldsplit-op-abi-v0`; every other spelling is refused |
-| `[competition]` | recommended | Explicit requested target and `slot` mode |
-| `[[ops]]` | yes | One or more implementation rows |
-
-The canonical bundle hash, not `bundle_id`, is the proposal's content identity.
-
-### Identity versus display name
-
-The content hash walks the bundle's own regular files in sorted relative-path
-order and hashes length-prefixed path and byte sequences. Git and Python cache
-noise is excluded; symlinks are not part of the hashed file set and the bundle
-loader/scanner rejects unsafe tree structure. Editing source, metadata,
-or even the manifest produces a new identity. Renaming only the outer
-directory does not.
-
-`bundle_id` is useful in logs and diagnostics but never proves that two reveals
-contain the same artifact. Commit/reveal, immutable publication, copy checks,
-and qualification use digest-bound content.
-
-### Competition table
-
-| Field | Values |
-|---|---|
-| `target` | A validator-registered target ID |
-| `mode` | `slot` |
-| `arena` | Exact logical arena ID; omitted or empty selects the existing default competition |
-
-The table is a request, not policy. Intake resolves it against the frozen
-[target catalog](target-catalog.md) and complete observed feature set. The
-current resolver infers the target whose node roots hold every declared
-address. New competitive bundles should declare `[competition]` explicitly. Additional arenas
-require an explicit `arena`, for example `arena = "inkling2mini-h200-node-v1"`.
-It participates in the bundle hash and selects one evaluation; submissions are
-not broadcast to every model.
-An unknown selector stays unclaimed and is subject to the ordinary intake SLA.
-
-## Operation rows
-
-| Field | Required | Meaning |
-|---|---:|---|
-| `slot` | yes | A [node address](../architecture/slot-contract.md#node-addresses) such as `model.layers.*.mlp` (target `forward_pass`), or `tree_cache` (target `prefix_cache`) |
-| `source` | yes | Python source module within the bundle |
-| `entry` | yes | Entry callable name |
-| `variant` | conditional | Capability variant; required on every row when a slot repeats |
-| `prepare` | no | `prepare(module)`, called once per bound node |
-| `dtypes` | no | Declared dtype capability domain; an empty array adds no dtype restriction |
-| `architectures` | no | Declared architecture capability domain; an empty array adds no architecture restriction |
-| `metadata` | no | Eligibility/capability JSON within the bundle |
-| `cuda_sources` | no | Inspectable `.cu`/`.cuh` inputs for a reviewed builder |
-
-Unknown operation fields are retained for observation. They do not grant a
-capability; complete feature resolution can reject a bundle that asks for more
-than its target admits.
-
-### How an operation row is selected
-
-The `slot` chooses a validator-owned semantic ABI, not an arbitrary import
-hook. The validator resolves `source` inside the bundle and looks up the named
-Python identifier only after structural and static gates. Candidate code does
-not redefine shapes, references, tolerances, or the call site.
-
-A node-address row is called in place of the named module: `entry`
-receives the prepared state and then the module's own forward arguments, and
-returns what the module would. Every row of such a bundle is a node address, no
-two rows may overlap, and the bundle resolves to `forward_pass` whether or not
-`[competition]` names it. A `tree_cache` row's `entry(cache)` returns the cache class.
-A `weights` row is the one without an `entry`: its `source` is a `.safetensors` file, and
-it takes [no other field](../architecture/slot-contract.md#a-bundles-own-weights).
-
-For prepare/forward slots, `prepare` names the registered one-time weight
-transformation while `entry` names the runtime call. A bundle that
-changes the scheduler names the [queue order](../architecture/slot-contract.md#the-queue-order) or the
-[listed decisions](../architecture/slot-contract.md#engine-objects) it replaces.
-
-### Variants
-
-Several rows may implement the same semantic slot only when every row has a
-unique explicit `variant`. Their validator-parsed capability domains must not
-overlap. Runtime selection is fail-closed: exactly one applicable variant is
-required, otherwise the trusted baseline is used or qualification refuses the
-candidate according to the registered boundary.
-
-Empty or omitted `dtypes` and `architectures` do not mean “supports nothing”;
-they add no restriction at the manifest-parser layer. Eligibility metadata and
-validator observation still constrain the real capability domain. Conversely,
-listing `sm103` does not prove the source builds or runs there.
-
 ```toml
 [[ops]]
 slot = "model.layers.*.mlp"
-variant = "sm90-bf16"
-source = "mlp_sm90.py"
+variant = "hopper"
+source = "kernels/mlp_sm90.py"
 entry = "forward"
-dtypes = ["bfloat16"]
 architectures = ["sm90"]
 
 [[ops]]
 slot = "model.layers.*.mlp"
-variant = "sm103-bf16"
-source = "mlp_sm103.py"
+variant = "blackwell"
+source = "kernels/mlp_sm103.py"
 entry = "forward"
-dtypes = ["bfloat16"]
 architectures = ["sm103"]
 ```
 
-This example demonstrates variant syntax only; check
-[Arena availability](../miner-guide/slots.md#arena-availability) before
-submitting.
+## Native builds (`rebuild.json`), JIT, and CuTeDSL
 
-CUDA source declarations behave similarly. Listing `.cu`/`.cuh` paths makes
-them inspectable inputs to the sanctioned build lane; it is not permission to
-ship a prebuilt binary or execute an arbitrary compiler command. Rebuild
-operations come from reviewed validator policy.
-
-## What the manifest cannot do
-
-A bundle cannot choose:
-
-- its reward family or overlap rules;
-- arena hardware, workload, or thresholds;
-- the incumbent or reference stack;
-- isolation or network policy;
-- qualification or settlement outcomes.
-
-## Failure diagnosis
-
-| Error class | Typical cause | Fix the right layer |
+| Mechanism | Declaration | Contract and constraints |
 |---|---|---|
-| TOML/required-field error | Missing `[[ops]]`, wrong ABI string, invalid identifier | Correct manifest syntax |
-| Path error | Absolute path, `..` escape, missing file, unsafe symlink | Keep every declared input as a regular contained file |
-| Duplicate-slot error | Multiple rows without explicit unique variants | Name every variant and make domains disjoint |
-| Competition error | Unknown target or non-`slot` mode | Choose a registered target from validator output |
-| Feature-admission error | Extra capability outside target policy | Remove the unsupported feature |
-| CUDA-source declaration error | Missing, uncontained, or non-`.cu`/`.cuh` input | Declare contained source paths in `cuda_sources`; build admission remains validator-owned |
-| Static scan error | Forbidden import/operation or uninspectable tree content | Rewrite the source; scanning is not a sandbox exception list |
-| Verification error | Import or entry-signature mismatch (`verify`), or audit violations against stock (`check`) | Match the node's stock arguments and result structure |
-| Qualification failure | Complete engine misses timing, drift, quality, fidelity, or resource gates | Inspect retained arena evidence; do not relabel the outcome |
+| Native prebuild (`rebuild.json`) | `{"steps": [{"type": "repo_python", "path": "goldsplit/patchers/build_cuda_ext.py"}]}` + `cuda_sources` | Sole registered patcher (`bundle_python` removed). Compiles in a GPU-free, no-network prebuild OCI with `nvcc -O3 --use_fast_math --std=c++20 -Xcompiler=-fPIC -shared` and verified static `#include` closure; runtime workers mount the output read-only. |
+| Runtime JIT (`cuda_sources`) | `cuda_sources = ["kernels/op.cu"]` (no `rebuild.json` needed) | Installed libraries compile declared `.cu`/`.cuh` inside the disposable worker. Materialization keeps `.cu`/`.cuh` beside namespaced Python under `goldsplit_c_<digest>/`, preserving paths relative to `__file__`. Do not hardcode module names like `fn.__module__ == "kernels.mlp"` — compare against `__name__`. |
+| CuTeDSL tracing JIT | `from cutlass import cute` (or `import cutlass.cute as cute`) + `cute.compile(<@cute.jit fn>, ...)` | Sole allowlisted `.compile` carve-out (`dsl_jit_policy.py`): requires a single plain absolute import alias, non-string first positional arg, no string/bytes kwargs, no local shadowing, and no wildcard import or namespace reflection in the file. |
 
-## Pre-submission checklist
+## Content hash and archive limits
 
-- Choose a registered target for the arena. The `engine` target accepts model nodes, `tree_cache`, `queue_order` and backend-specific scheduling decisions such as vLLM's [`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy).
-- Declare `[competition]` explicitly.
-- Keep `bundle_id` descriptive but assume only the content hash is identity.
-- Declare every source, metadata, and CUDA input with a contained relative
-  path; `.patch`/`.diff` files are refused.
-- Give repeated slot rows unique variants with non-overlapping domains.
-- Use only registered `prepare` and entry contracts.
-- Run `scan` and `verify`, then `check` in the published arena image.
-- Hash and package the exact verified tree; any later byte change is a new
-  proposal.
+`content_hash` walks all regular identity-bearing files in sorted POSIX relative-path order and SHA-256 hashes length-prefixed path and content bytes, excluding `.git`, `__pycache__`, `.pyc`, `.pyo`, and AppleDouble `._*` files. Editing any file (including `README.md`) or renaming a path produces a new proposal hash.
 
-Source: [`goldsplit/manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/manifest.py).
+| Limit | Maximum | Scope |
+|---|---:|---|
+| `MAX_ARCHIVE_BYTES` | `64 MiB` | Compressed or `.sealed` wire archive |
+| `MAX_EXTRACTED_BYTES` | `256 MiB` | Total extracted bundle tree |
+| `MAX_MEMBERS` | `4,096` | Archive member entries |
+| `MAX_FILE_BYTES` | `16 MiB` | Any single extracted file |
+| `MAX_INSPECTABLE_FILE_BYTES` / `MAX_INSPECTABLE_BYTES` | `8 MiB` / `32 MiB` | Single / total scanned source & metadata files |
+| `.safetensors` header | `8 MiB` | `weights` header; finite values, gapless layout, no `gate`/`router` tensors |
+
+See [Slots, targets & ABIs](../miner-guide/slots.md) and [Troubleshooting & failures](../miner-guide/diagnostics.md) for ABI signatures and load-error triage.
+
+Source: [`manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/manifest.py), [`capabilities.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/capabilities.py), [`registry.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/registry.py), [`rebuild.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/rebuild.py), [`dsl_jit_policy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/dsl_jit_policy.py), [`build_cuda_ext.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/patchers/build_cuda_ext.py), [`bundle_hash.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/bundle_hash.py), and [`chain/fetch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py).

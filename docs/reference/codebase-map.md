@@ -1,205 +1,85 @@
 # Codebase map
 
-This map groups the Goldsplit source by authority boundary. File names are links
-to the current code repository; source remains authoritative when details
-change.
-
-## Read by authority, not import depth
-
-The easiest way to get lost in Goldsplit is to follow imports as though every
-module had the same trust level. Start from the decision whose authority you
-are trying to understand:
+Goldsplit modules are organized by trust and authority boundary. Start from the decision you are investigating rather than following imports across trust lines.
 
 ```mermaid
 flowchart LR
-    M["manifest + slots + target catalog"] --> D["local dispatch and verification"]
-    M --> N["hermetic native prebuild"]
-    M --> I["finalized intake + immutable publication"]
-    I --> A["injected arena service"]
-    A --> Q["isolated qualification evidence"]
-    Q --> S["settlement + evaluation stack"]
-    S --> W["emissions + weight journal"]
-    S --> E["Engine tree"]
-    N --> Q
-    N --> E
+    M["manifest + catalog + seams"] --> D["local scan / verify / check"]
+    M --> P["hermetic OCI prebuild"]
+    M --> I["finalized intake + privacy"]
+    I --> S["standing CPU supervisor + spool"]
+    S --> Q["isolated OCI qualification (24/25 + A + T)"]
+    P --> Q
+    Q --> T["transactional settlement + stack"]
+    T --> W["emissions + weight offer -> gateway -> follower"]
 ```
 
-The local branch is useful to contributors but cannot crown anything. The
-intake, arena, qualification, settlement, and weight branch owns hostile
-evaluation and economic state.
+## Contribution contract and runtime integrations
 
-## Contribution contract
-
-| Area | Primary source |
+| Area | Primary modules |
 |---|---|
-| Bundle parsing and path rules | [`manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/manifest.py) |
-| Target identity and node roots | [`target_catalog.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py) |
-| Node binding and audit against stock | [`sglang_nodes.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py) |
-| Prefix-cache binding, content check, and state audit | [`sglang_cache.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache.py), [`sglang_cache_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache_state.py) |
-| Queue order and listed scheduler decisions | [`sglang_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_order.py), [`sglang_engine.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_engine.py) |
-| A bundle's own weights: the file, and its tensors in SGLang's loader | [`entry_weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/entry_weights.py), [`sglang_weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_weights.py) |
-| Static policy | [`sandbox.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/sandbox.py) |
-| Tracing-JIT admission | [`dsl_jit_policy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/dsl_jit_policy.py) |
-| Local interface smoke and engine check | [`miner_check.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/miner_check.py) |
-| SGLang dispatch | [`dispatch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/dispatch.py), [`seams.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py) |
-| vLLM V1 plugin seam and engine adapter | [`vllm_plugin.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_plugin.py), [`vllm_engine.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_engine.py) |
-| Sealed B300 arena-definition parsing and projection | [`b300_arena_definition.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_arena_definition.py) |
-| Scheduler-role candidate load | [`seam.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seam.py), [`sglang_scheduler_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_scheduler_gate.py) |
+| Bundle manifest & content hash | [`manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/manifest.py), [`bundle_hash.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/bundle_hash.py) |
+| Capabilities, manifest & target catalog | [`capabilities.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/capabilities.py), [`capability_manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/capability_manifest.py), [`target_catalog.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py) |
+| Static policy, CuTeDSL carve-out & audit gate | [`sandbox.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/sandbox.py), [`dsl_jit_policy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/dsl_jit_policy.py), [`audit_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py) |
+| Weights file validation & SGLang loader | [`entry_weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/entry_weights.py), [`sglang_weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_weights.py) |
+| Seam table, activation, dispatch & local check | [`seams.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seams.py), [`seam.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/seam.py), [`dispatch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/dispatch.py), [`miner_check.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/miner_check.py) |
+| SGLang scheduler gate & node binding | [`sglang_scheduler_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_scheduler_gate.py), [`sglang_nodes.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_nodes.py) |
+| SGLang prefix cache & model state audits | [`sglang_cache.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache.py), [`sglang_cache_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_cache_state.py), [`sglang_dsa_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_dsa_state.py), [`sglang_dsv4_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_dsv4_state.py), [`sglang_inkling_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_inkling_state.py) |
+| SGLang queue order, engine objects & seeded | [`sglang_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_order.py), [`sglang_engine.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_engine.py), [`sglang_seeded.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_seeded.py), [`cute_seed.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/cute_seed.py) |
+| vLLM V1 plugin, engine & scheduler | [`vllm_plugin.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_plugin.py), [`vllm_engine.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_engine.py), [`vllm_scheduler.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_scheduler.py) |
+| vLLM cache audit & seeded sampling | [`vllm_cache_audit.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_cache_audit.py), [`vllm_seeded.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_seeded.py) |
+| Runtime and chain compatibility canaries | [`compat.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/compat.py), [`chain_canary.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain_canary.py) |
 
-## Intake and referee
+## Intake, remote spool, and qualification
 
-| Area | Primary source |
+| Area | Primary modules |
 |---|---|
-| Chain-facing commands | [`cli.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py) |
-| Miner S3-compatible publication | [`chain/publish.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publish.py) |
-| Miner commit-reveal submission | [`chain/submit.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/submit.py), [`chain/payload.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py) |
-| Finalized intake and SQLite state | [`chain/intake.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py) |
-| Hardened archive fetch | [`chain/fetch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py) |
-| Validator loop | [`chain/validator_loop.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py) |
-| One-shot evaluation-lease operations | [`chain/evaluation_lease_operator.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_lease_operator.py) |
-| Remote worker registration authority | [`chain/remote_worker_registration.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_registration.py) |
-| Durable transport spool schemas | [`chain/remote_worker_spool.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_spool.py) |
-| CPU SSH shuttle and spool transport | [`chain/ssh_worker_transport.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ssh_worker_transport.py) |
-| Pod worker service | [`chain/remote_worker_pod_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_pod_service.py) |
-| Remote transport CLI composition | [`chain/remote_worker_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_service.py) |
-| Standing CPU supervisor daemon | [`chain/standing_cpu_supervisor.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/standing_cpu_supervisor.py) |
-| Qualification dispatch config, coordinator, and recovery | [`chain/mainnet_screen_dispatcher.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/mainnet_screen_dispatcher.py), [`chain/recoverable_qualification_dispatcher.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/recoverable_qualification_dispatcher.py) |
-| B300 pod evaluation adapter | [`eval/b300_remote_worker_adapter.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_remote_worker_adapter.py) |
-| Redacted chain journal | [`chain/audit_log.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/audit_log.py) |
-| Private validator snapshot/restore | [`chain/archive.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/archive.py) |
-| Injected arena boundary | [`arena_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_service.py) |
-| Qualification schema and regrading | [`eval/qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py) |
-| Adaptive single-lane qualification | [`eval/crossover_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/crossover_runtime.py), [`eval/qualification_runner.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py) |
-| Standing qualification composition | [`eval/b300_qualification_deployment.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_qualification_deployment.py), [`eval/b300_registered_qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_registered_qualification.py) |
-| Sealed qualification input authorities | [`eval/b300_registered_qualification_inputs.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_registered_qualification_inputs.py) |
-| Physical qualification lane | [`eval/b300_qualification_lanes.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_qualification_lanes.py) |
-| Remote qualification evidence products | [`chain/remote_qualification_evidence.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_qualification_evidence.py) |
-| Remote qualification adapter | [`eval/b300_remote_qualification_adapter.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_remote_qualification_adapter.py) |
-| Bundle and committed-source identity | [`bundle_hash.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/bundle_hash.py) |
-| Host audit grading | [`audit_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py) |
-| OCI lifecycle and protocol | [`eval/oci_backend.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_backend.py), [`eval/oci_session_protocol.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_session_protocol.py), [`eval/reference_execution.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_execution.py) |
-| Current speed substrate | Single-engine or prefill/decode pair boots against a retained stock reference (speed policy 24/25) in [`eval/goodput_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py), [`eval/crossover_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/crossover_runtime.py) and [`eval/agent_replay.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/agent_replay.py) |
-| Statistical speed grade | [`eval/service_capacity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py) |
-| Immutable native prebuild and the store every boot shares | [`eval/oci_prebuild.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_prebuild.py) |
-| Device conditioning/cleanup | [`eval/device_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/device_state.py) |
+| CLI, miner publish, submit & encryption | [`cli.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/cli.py), [`chain/publish.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publish.py), [`chain/submit.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/submit.py), [`chain/payload.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py), [`chain/bundle_privacy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/bundle_privacy.py), [`object_store.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/object_store.py) |
+| Finalized intake loop, SQLite & fetch | [`chain/intake.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py), [`chain/fetch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py), [`chain/validator_loop.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/validator_loop.py) |
+| Copy detection, duplicate replay & pruning | [`copy_fingerprint.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/copy_fingerprint.py), [`chain/reference_copy_policy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/reference_copy_policy.py), [`chain/duplicate_replay.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/duplicate_replay.py), [`chain/pruning_review.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/pruning_review.py) |
+| Operator diagnostics, leases, journal & backups | [`chain/operator_status.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/operator_status.py), [`chain/miner_feedback.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/miner_feedback.py), [`chain/evaluation_lease_operator.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_lease_operator.py), [`chain/audit_log.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/audit_log.py), [`chain/archive.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/archive.py), [`eval/explain.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/explain.py) |
+| Standing CPU supervisor & dispatchers | [`chain/standing_cpu_supervisor.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/standing_cpu_supervisor.py), [`chain/mainnet_screen_dispatcher.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/mainnet_screen_dispatcher.py), [`chain/recoverable_qualification_dispatcher.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/recoverable_qualification_dispatcher.py) |
+| Remote worker registration, SSH spool & pod service | [`chain/remote_worker_registration.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_registration.py), [`chain/remote_worker_spool.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_spool.py), [`chain/ssh_worker_transport.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ssh_worker_transport.py), [`chain/remote_worker_pod_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_pod_service.py), [`chain/remote_worker_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_worker_service.py) |
+| Remote evidence products & crash forensics | [`chain/remote_qualification_evidence.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/remote_qualification_evidence.py), [`eval/remote_run_forensics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/remote_run_forensics.py) |
+| Arena boundary & B300 commissioning | [`arena_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_service.py), [`eval/b300_arena_definition.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_arena_definition.py), [`eval/b300_qualification_deployment.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_qualification_deployment.py), [`eval/b300_registered_qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_registered_qualification.py), [`eval/b300_registered_qualification_inputs.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_registered_qualification_inputs.py), [`eval/b300_qualification_lanes.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_qualification_lanes.py) |
+| Remote GPU pod adapters | [`eval/b300_remote_worker_adapter.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_remote_worker_adapter.py), [`eval/b300_remote_qualification_adapter.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/b300_remote_qualification_adapter.py) |
+| Speed (Policy 24/25), capacity & API revenue | [`eval/goodput_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/goodput_runtime.py), [`eval/crossover_runtime.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/crossover_runtime.py), [`eval/service_capacity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/service_capacity.py), [`eval/api_revenue.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/api_revenue.py) |
+| PD pairs, finite agent & multiturn replay | [`eval/pd_engine.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/pd_engine.py), [`eval/agent_replay.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/agent_replay.py), [`eval/multiturn_replay.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/multiturn_replay.py) |
+| Qualification runner & Pristine T quality | [`eval/qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py), [`eval/qualification_runner.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py), [`eval/reference_quality.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_quality.py), [`eval/reference_execution.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/reference_execution.py) |
+| OCI isolation, prebuild & host preflight | [`eval/oci_backend.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_backend.py), [`eval/oci_session_protocol.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_session_protocol.py), [`eval/oci_prebuild.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_prebuild.py), [`eval/oci_cpuset.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/oci_cpuset.py), [`eval/runtime_preflight.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/runtime_preflight.py), [`eval/tokenizer_identity.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/tokenizer_identity.py), [`eval/device_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/device_state.py) |
 
-## State, economics, and weights
+## Settlement, stacks, emissions, and weights
 
-| Area | Primary source |
+| Area | Primary modules |
 |---|---|
-| Evaluation stack identities | [`stack_manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_manifest.py) |
-| Transactional settlement state | [`chain/intake.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py) |
-| Accepted qualification candidates | [`settlement_acceptance.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement_acceptance.py) |
-| Reward comparison against the previous best PASS | [`chain/evaluation_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py) |
-| Pure emissions projection | [`economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py) |
-| Weight publication reconciliation | [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py) |
-| Copy and attribution evidence | [`copy_fingerprint.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/copy_fingerprint.py) |
+| Evaluation stacks, planning & Engine tree | [`stack_manifest.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_manifest.py), [`stack_plan.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/stack_plan.py), [`engine_tree.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/engine_tree.py), [`model_provision.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/model_provision.py) |
+| Transactional settlement & reward ordering | [`settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), [`settlement_acceptance.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement_acceptance.py), [`chain/qualification_settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/qualification_settlement.py), [`chain/evaluation_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py) |
+| Baseline bands & segments | [`chain/baseline_band.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/baseline_band.py), [`chain/baseline_segments.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/baseline_segments.py) |
+| Emissions math, static allocation & Ingot | [`economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py), [`arena_allocation.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_allocation.py), [`chain/arena_weight_projection.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/arena_weight_projection.py), [`chain/ingot.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py) |
+| Weight offer service, HTTP share & HMAC push | [`chain/weight_offer_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py), [`chain/weight_share.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_share.py), [`chain/weight_push_auth.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_push_auth.py) |
+| Weight commit-reveal journal & records | [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py), [`chain/weight_commit.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_commit.py), [`chain/weight_projection.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_projection.py), [`chain/weight_publication_record.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_publication_record.py) |
+| Follower fallback & reveal monitoring | [`chain/follower_fallback.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/follower_fallback.py), [`chain/weight_reveal_monitor.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_reveal_monitor.py) |
 
-## Engine integration
+## Reading paths
 
-| Area | Primary source |
-|---|---|
-| Deterministic Engine tree | [`engine_tree.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/engine_tree.py) |
-| Model provisioning | [`model_provision.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/model_provision.py) |
-
-## Compatibility
-
-| Area | Primary source |
-|---|---|
-| SGLang and vLLM compatibility canaries | [`compat.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/compat.py) |
-| Bittensor SDK canary | [`chain_canary.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain_canary.py) |
-
-## Follow a concrete task
-
-### “Why was this bundle rejected?”
-
-Read in this order:
-
-1. `manifest.py` for exact TOML shape and contained-path rules;
-2. `sandbox.py` for observed source/build features;
-3. `target_catalog.py` for target resolution and admitted features; and
-4. `miner_check.py` and `integrations/sglang_nodes.py` for the entry interface and
-   the audit against stock.
-
-This ordering separates syntax, capability admission, ABI, and numerical
-failure. They are different diagnoses even when the CLI reports them in one
-run.
-
-### “How did a finalized reveal become a crown?”
-
-Start at `chain/intake.py`, then follow `chain/fetch.py` and
-`chain/publication.py` into `chain/validator_loop.py`. The loop reserves finalized
-order and publishes bundles; `chain/standing_cpu_supervisor.py` and
-`chain/evaluation_coordinator.py` claim qualification work, persist evidence
-references, and invoke transactional settlement. Read
-`eval/qualification_runner.py` alongside `eval/qualification.py`: the runner
-orchestrates work; the schema and regrader define what counts as authority.
-
-One complete audited PASS makes the reservation `qualified` and may settle the
-contribution and advance the evaluation stack. Console output and evaluator summary
-text are never the settlement input.
-
-### “Why did weight publication remain pending?”
-
-Read `economics.py` first: it computes the pure global projection from reopened
-active contribution state. Then read `chain/weights.py`: it refreshes the live
-metagraph, journals intent before submission, records SDK results without
-treating them as confirmation, and reconciles later chain observation. The journal stores
-status/chronology metadata and a projection digest, not raw pre/post readback vectors.
-`--dry-run` creates no journal intent, while reconciliation and submission have
-different durable states.
-
-### “What exactly ships?”
-
-Follow `stack_manifest.py` into `engine_tree.py` and `model_provision.py`.
-The selected payload remains bound to its crowned digest; later
-materialization owns deterministic module namespaces and packaging. This
-repository contains no release product or release commands; the subnet does not
-need one to run.
+- **Why was a bundle rejected?**
+  Read `manifest.py` (syntax/paths) → `sandbox.py` (AST/tree scan) → `target_catalog.py` (target/feature admission) → `miner_check.py` and `sglang_nodes.py` / `vllm_plugin.py` (ABI and eager audit).
+- **How does a finalized reveal earn a crown?**
+  Read `chain/validator_loop.py` and `chain/intake.py` (intake/publication) → `chain/standing_cpu_supervisor.py` and `eval/qualification_runner.py` (dispatch + Policy 24/25 + A + T) → `settlement.py` and `chain/qualification_settlement.py` (transactional crown).
+- **How are weights built and confirmed?**
+  Read `economics.py` and `chain/ingot.py` (pure projection / joint split) → `chain/weight_offer_service.py` and `chain/weight_share.py` (HMAC push + signed GET) → `chain/weights.py` and `chain/follower_fallback.py` (commit-reveal journal).
+- **What actually runs inside the worker?**
+  Read `stack_manifest.py` → `engine_tree.py` (namespace rewrite under `goldsplit_c_<digest>/`) → `eval/oci_prebuild.py` and `eval/oci_backend.py` (no-egress container mounts and protocol).
 
 ## State and evidence locations
 
-| Object | Owner | Identity / persistence rule |
+| Object | Owner | Persistence and identity rule |
 |---|---|---|
-| Parsed bundle | Contributor/diagnostic process | Content hash over the admitted bundle tree |
-| Finalized publication | Intake controller | Validator-owned immutable worker publication |
-| Qualification evidence | External evidence root plus deployment-owned expected plan/provider context | Typed attempt and referenced artifacts; full regrade additionally requires reconstructed `CausalQualificationInput`, while settlement restart performs narrower byte/PASS authentication |
-| Evaluation stack | Referee state | Canonical manifest that may reference hostile proposals |
-| Settlement and weight state | Chain-scoped SQLite controller | Transactional single-writer state plus projection-linked intent/status journal; live readback vectors are not serialized |
-| Validator recovery snapshot | Private S3-compatible object store | Consistent SQLite image plus database-referenced publications/evidence, redacted journal, and explicit sealed inputs under a closed digest-bound manifest; staged restore never replaces live state |
-| Integrated source | Reviewed source control | Full reviewed commit plus selected-payload and attribution digests |
+| Parsed bundle | Miner / diagnostic process | SHA-256 `content_hash` over admitted bundle tree |
+| Finalized publication | Intake controller | Validator-owned immutable `0555/0444` tree under `--publication-root` |
+| Qualification evidence | External evidence root + sealed inputs | Typed artifacts reopened by digest; full regrade requires reconstructed `CausalQualificationInput` |
+| Evaluation stack | Validator state | Canonical `EvaluationStackManifest` referencing untrusted proposals |
+| Settlement & weight journal | Single-writer SQLite stores | Intake DB owns settlement; each follower owns a separate `--journal-db` |
+| Recovery snapshot | Private S3-compatible bucket | Consistent SQLite online backup + DB-referenced publications/evidence + explicit `--sealed-input` roots |
 
-Paths are deliberately not identities. A local directory name, URL, database
-row number, or registry tag cannot replace the corresponding digest-bound
-object.
-
-## Tests as executable maps
-
-End-to-end tests drive the production entrypoints over private deployment
-roots, and the remaining focused tests mirror authority boundaries:
-
-- `test_validator_end_to_end.py` drives intake through weight projection, and the
-  other `test_validator_*.py` modules hostile input (target admission and the
-  component parser's import and CUDA closures included), pod faults, crowns,
-  weights, a second target, the weight service, arenas and the operator commands,
-  including private digest-bound recovery;
-- the off-chain twin proves the replay speed stage, registered eager audit A and
-  pristine T on the commissioned node; and
-- chain-intake, settlement, economics, and weight-publication tests cover
-  durable economic transitions.
-
-When learning a type, search for both its successful construction and its
-rejection tests. The negative cases usually reveal which fields are security
-inputs rather than descriptive metadata.
-
-## Production authority entry points
-
-Development helpers and test fixtures are not alternate qualification authorities. Audit
-production intake from the validator loop and durable intake store, then follow the
-registered arena, qualification runner, settlement transition, and weight-publication
-journal. A path that does not emit and reopen the typed products for those boundaries
-cannot substitute for them.
-
-Tests are organized under `tests/` by the same boundaries. Contract tests are
-often the clearest executable examples because they build exact typed objects
-and assert fail-closed behavior.
+Contract and end-to-end tests under [`tests/`](https://github.com/goldsplit-ai/goldsplit/tree/main/tests) mirror these boundaries (`test_validator_*.py` covers intake, untrusted input, pod faults, crowns, weight roles, Ingot, and recovery).
