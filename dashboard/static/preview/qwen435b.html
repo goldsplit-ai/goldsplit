@@ -31,7 +31,7 @@ nav,footer,.state,.links{font-size:14px}
 .eyebrow,dt,.tag{font:600 12px/1.4 var(--mono);letter-spacing:.09em;color:var(--gold);text-transform:uppercase}
 .hero{padding:58px 0 38px}
 h1,h2,h3,p,figure,dl,dd{margin:0}
-h1,h2,h3{font-family:var(--serif);font-weight:500;line-height:1.05;letter-spacing:-.045em}
+h1,h2{font-family:var(--serif);font-weight:500;line-height:1.05;letter-spacing:-.045em}
 h1{font-size:clamp(54px,7vw,90px);margin:17px 0 13px}
 h2{font-size:clamp(32px,3vw,40px)}
 .intro{font-size:clamp(18px,2vw,21px);line-height:1.5;max-width:620px;color:var(--muted)}
@@ -61,7 +61,8 @@ figcaption{font-size:13px}
 .copy{font:13px var(--mono);border:1px solid var(--line);border-radius:4px;padding:5px 10px;flex:none}
 .copy:hover{border-color:var(--accent);color:var(--ink)}
 .fields{min-width:0}
-code{display:block;overflow-wrap:anywhere;user-select:all;font:14px/1.6 var(--mono)}
+code{overflow-wrap:anywhere;user-select:all;font:14px/1.6 var(--mono)}
+.field code{display:block}
 .field{padding:0 0 21px}
 .field+.field{border-top:1px solid var(--line);padding:16px 0 0}
 .field .row{margin-bottom:6px}
@@ -92,10 +93,10 @@ footer{border-top:1px solid var(--line);padding:20px 0 36px;flex-wrap:wrap}
   <section class="hero">
     <div class="row"><div class="eyebrow">Inference arena &nbsp;/&nbsp; Developer preview</div><span class="state">Submissions closed</span></div>
     <h1>Qwen4 35B</h1>
-    <p class="intro">Make one H100 serve more tokens per second across 96 concurrent sessions while preserving model quality.</p>
+    <p class="intro">Increase streamed output tokens per second on one H100 while preserving model quality. The validator offers 96 concurrent sessions and stock admits up to 64 at once.</p>
     <div class="links">
       <a class="primary" href="https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b">Open miner kit &nbsp;↗</a>
-      <a href="#scoring">How scoring works ↓</a>
+      <a href="https://goldsplit.ai/docs/miner-guide/examples/#qwen4-on-a-single-h100">Run the H100 check ↗</a>
     </div>
   </section>
   <dl>
@@ -135,7 +136,9 @@ footer{border-top:1px solid var(--line);padding:20px 0 36px;flex-wrap:wrap}
   <section class="prepare" id="prepare">
     <div>
       <h2>Prepare your bundle</h2>
-      <p class="muted">Set <code style="display:inline">competition.arena</code> in your manifest. Use the public key to test encryption locally. Wait for intake to open before submitting.</p>
+      <p class="muted">Use the kit’s <code>combined</code> example as a starting point. Keep the <code>engine</code> target and <code>slot</code> mode. Claim a layer or its children. Overlapping claims are rejected.</p>
+      <p class="muted">Include a model node or <code>tree_cache</code> with scheduler changes. Scheduler-only bundles receive no evaluation on this stock baseline.</p>
+      <p class="muted">You can test encryption now. Wait for the opening block before submitting. Read the <a href="https://goldsplit.ai/docs/miner-guide/submitting/">submission guide</a> for hotkey limits and source disclosure.</p>
     </div>
     <div class="fields">
       <div class="field">
@@ -156,7 +159,7 @@ const byId = id => document.getElementById(id);
 const modes = [
   [byId("stage").textContent, byId("description").textContent, byId("caption").textContent],
   ["Through the last reply", "Every reply must finish. Throughput measured through the final reply must reach at least 97% of the stock engine’s rate.", "The completion check includes the time spent draining the last requests."],
-  ["Pristine T", "The validator checks numerical correctness and graph execution. A separate stock engine checks whether sampling quality shifts in either direction.", "The quality check catches changes such as artificially sharpening logits."]
+  ["Pristine T", "The validator audits model outputs, reused KV blocks and graph execution. A separate stock engine checks entropy delta within ±0.009 and applies two-sided bounds to tail NLL and tail rate.", "The quality check catches changes such as artificially sharpening logits."]
 ];
 const buttons = document.querySelectorAll(".modes button");
 buttons.forEach((button, i) => button.onclick = () => {

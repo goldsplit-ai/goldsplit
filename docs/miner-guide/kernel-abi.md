@@ -24,8 +24,8 @@ that other miners' child implementations are retained inside a parent claim.
 
 The candidate must preserve the node's result structure, tensor semantics and
 engine-state effects. It must leave the module's methods and unrelated serving
-behavior alone. The scheduler, batching policy and engine configuration remain
-outside the contribution. Ordinary CUDA compilation, library calls, workspaces
+behavior alone. A model node cannot change scheduler policy. Use the registered
+scheduler slots in an `engine` bundle for that. CUDA compilation, library calls, workspaces
 and prepared weight layouts are permitted within the declared computation.
 
 There is no extra validator-provided `out` argument in the node ABI. Follow the

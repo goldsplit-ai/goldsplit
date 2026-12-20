@@ -32,6 +32,9 @@ coverage are checked separately.
 
 ## Current availability
 
+The [Qwen4 H100 kit](examples.md#qwen4-on-a-single-h100) uses `engine` for every
+submission. Include a model node or `tree_cache` alongside scheduler policies.
+
 Use the published arena development inputs — for example the
 [Inkling 2 Mini development inputs](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini)
 (SGLang) or the

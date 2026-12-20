@@ -1,9 +1,9 @@
 # Qwen4 35B on one H100
 
-This is a development kit for one dedicated 80 GB H100. The target is
-`engine`. All entries in one submission are measured together. The operator
-owns the checkpoint, workload, request timing, sampler, draft count and
-hardware configuration.
+Use one 80 GB H100. All entries in one `engine` submission are measured together.
+See the [setup and GPU check](https://goldsplit.ai/docs/miner-guide/examples/#qwen4-on-a-single-h100)
+and [intake status](https://dash.goldsplit.ai/). The validator owns the workload,
+checkpoint, timing, sampler, draft count and hardware configuration.
 
 Use the local `Qwen/Qwen4-35B-A3B-FP8` checkpoint at revision
 `96ea0a8503cae69ab63ba4710bce595e50d2998e`. The private worker uses vLLM
@@ -67,18 +67,18 @@ python -m goldsplit.cli check "$kit/controls/combined" \
 | `logits_processor` | Project sampled hidden states into logits before the stock sampler. This runs after graph replay. |
 | `tree_cache` | Supply a subclass of the running vLLM KV cache manager. Reused blocks undergo a content check. |
 | `queue_order` | Return a permutation of waiting requests. |
-| `batch_policy` | Raise or lower the token, prefill and admission budgets, reserve KV blocks, order and retract requests. |
+| `batch_policy` | Adjust scheduling within the profiled limits, reserve KV blocks, order and retract requests. |
 
-Use a whole layer or its children. Overlapping claims are rejected. For the
-exact policy input and output see the [slot contract](../../../docs/architecture/slot-contract.md#vllm-batch-policy).
+Use a whole layer or its children. The wildcard MLP and explicit draft MoE
+addresses overlap too. Pair scheduler changes with a model node or `tree_cache`.
+On stock, scheduler-only bundles close without evaluation or spending the hotkey.
+See the [batch policy contract](../../../docs/architecture/slot-contract.md#vllm-batch-policy).
 The `combined` example uses stock layer, projection and cache implementations.
 Stock admits up to 64 of the 96 offered sessions at once. The engine
 allocates and schedules up to 4,096 tokens per step. Miners can raise the
 active limit to 160, adjust prefill chunks and lower the step budget.
-The example requests the full allocation on opening prefill. Draft slots
-and memory availability can reduce actual scheduled work.
-Inspect the audit and graph receipts for each
-claimed address. A startup exception does not establish a numerical failure.
+Draft slots and memory availability can reduce actual scheduled work.
+Check each slot's receipts. A startup error leaves correctness unresolved.
 
 For an independent MoE check use `controls/identity` and `controls/wrong`.
 The latter deliberately corrupts routed outputs. Use `sg-engine-config.json`

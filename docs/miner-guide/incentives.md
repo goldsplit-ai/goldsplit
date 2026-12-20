@@ -39,10 +39,8 @@ The value proposition has three parts:
 - **Results, not promises.** Reward eligibility follows an end-to-end improvement
   measured by the validator with retained speed and correctness evidence. It does not depend on a
   self-reported benchmark or how large the submission is.
-- **One focused improvement.** A miner can improve the model's modules
-  (`forward_pass`) or the scheduler's prefix cache (`prefix_cache`) against the
-  manually commissioned incumbent. A crown leaves that comparison baseline
-  unchanged until the operator replaces it.
+- **One measured improvement.** A Qwen4 `engine` bundle can combine model, cache
+  and scheduler changes. The validator measures them together against stock.
 - **Verifiable credit.** The chain records which hotkey submitted each exact
   bundle and when. Qualification, settlement, and the reward claim retain that
   identity, creating an auditable record of the measured contribution.
@@ -77,8 +75,8 @@ for the same or overlapping work. V1 credit includes every distinct retained
 qualified contribution that beats the best earlier rewarded PASS in its reward
 group by the margin, including one that does not become the crown. A reward group
 is one arena and one incumbent stack, so kernel and cache PASSes against the same
-baseline compete with each other. Bundles committed before a baseline's first crown
-still run against it; later ones are returned until a new baseline is commissioned.
+baseline compete with each other. A crown leaves the commissioned baseline
+open to new submissions.
 
 The speedup used for settlement is the policy-24/25 revenue-rate point estimate:
 
@@ -88,8 +86,8 @@ settled speedup = candidate revenue rate per span second
 ```
 
 Qualification passes only when the one-sided lower bound on that speedup exceeds 1
-and all decode, TTFT, ITL, and service-attainment gates hold, while credit uses
-the point estimate rather than the lower bound.
+and the arena's service gates hold. Qwen4 measures streamed output with a
+full-replay throughput floor. Credit uses the point estimate.
 
 ## What “validator weight” means
 

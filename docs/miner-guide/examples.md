@@ -16,65 +16,89 @@ omit it so local checks do not invent an arena identity.
 Follow [Your first bundle](your-first-kernel.md) to copy, scan, smoke-test and
 run the real engine check. Keep results and compiler caches outside the bundle.
 
-## Arena development inputs
-
-The tracked arena input kits —
-[Inkling 2 Mini](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini)
-and
-[Kimi K3.1 Pro](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro)
-— provide image recipes, engine settings, development requests, and the node
-addresses that execute on each model. They do not change the qualification
-workload.
-
 ## Qwen4 on a single H100
 
-The [Qwen4 development kit](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b)
-includes a Linux x86-64 Dockerfile, runtime pins and three controls.
-Keep `arena = "qwen435b-h100-node-v1"` in the bundle's `[competition]`
-section to select this arena. Build the image from the repository root.
-For the Qwen4 RL profile, optimize aggregate decoded tokens per GPU-second
-with 96 sessions offered. The engine can admit fewer at once. The validator
-counts streamed output during the busy interval and requires at least 97%
-of stock throughput through the final reply. Per-stream latency is diagnostic.
-Pristine T checks sampling quality against stock in both directions.
+Check the [arena dashboard](https://dash.goldsplit.ai/qwen435b) for intake status.
+Use the [Qwen4 development kit](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b)
+and keep its `[competition]` settings in your own bundle.
 
-The operator selects vLLM with `GOLDSPLIT_ENGINE_BACKEND`. The same
-`goldsplit check` command also accepts the SGLang development configuration
-in its own environment. Each environment needs the installed Goldsplit
-distribution and the process bootstrap used by its worker image.
+```toml
+[competition]
+arena = "qwen435b-h100-node-v1"
+target = "engine"
+mode = "slot"
+```
 
-Use a disposable development host with a local Qwen4-35B-A3B-FP8 checkpoint.
-Run these commands from the repository root. Set `MODEL` to the checkpoint
-directory and `OUT` to a new path outside the bundle.
+### Prepare on CPU
+
+Run the following with Python 3.12. The combined control exercises five interfaces.
+Even the deliberately incorrect `wrong` control passes `verify`, which checks imports
+and signatures. Use the GPU check below for numerical and graph coverage.
+
+```bash
+git clone https://github.com/goldsplit-ai/goldsplit.git
+cd goldsplit
+kit=examples/arena_inputs/qwen435b
+python -m goldsplit.cli scan "$kit/controls/combined"
+python -m goldsplit.cli verify "$kit/controls/combined"
+```
+
+### Choose the slots
+
+- Choose whole layers or disjoint submodules. For example, `model.layers.*.mlp`
+  overlaps `model.layers.40.mlp`. Use the latter on its own for the MTP draft MoE.
+- Pair `queue_order` or [`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy)
+  with a model node or `tree_cache`. On this stock baseline, a scheduler-only
+  proposal closes as `target_unavailable:engine` without evaluation. It consumes
+  no hotkey allowance. The combined example shows how to retain stock cache behavior.
+- Stock admits 64 of 96 offered sessions. The admission cap can rise to 160.
+  The step budget can decrease from 4,096 tokens. This allocation is the ceiling.
+  The validator controls sampling, three-token MTP, weights and workload.
+
+### Check the bundle on an H100
+
+Use a Linux x86-64 host with Docker GPU access, one H100 80 GB and the
+Hugging Face CLI. Allow space for the [60.2 GB checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e),
+the image and compilation caches. From the repository root, set `BUNDLE` to
+your own source directory to test edits. Keep the output directory writable.
 
 ```bash
 kit=examples/arena_inputs/qwen435b
-python -m goldsplit.cli verify "$kit/controls/identity"
-python -m goldsplit.cli check "$kit/controls/identity" \
-  --model "$MODEL" --engine-config "$kit/engine-config.json" \
-  --requests "$kit/development-requests.json" --audit-row-floor-ppm 150000 --output "$OUT"
+MODEL="$HOME/models/qwen435b-96ea0a8"
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir "$MODEL" \
+  --revision 96ea0a8503cae69ab63ba4710bce595e50d2998e
+docker build --platform linux/amd64 -f "$kit/Dockerfile" -t goldsplit-qwen4-dev .
+BUNDLE="$PWD/$kit/controls/combined"
+OUT=$(mktemp -d)
+docker run --rm --gpus device=0 --network none --shm-size=16g \
+  --user "$(id -u):$(id -g)" -v "$MODEL:/model:ro" \
+  -v "$BUNDLE:/bundle:ro" -v "$OUT:/out" goldsplit-qwen4-dev \
+  python -m goldsplit.cli check /bundle --model /model \
+  --engine-config "$kit/engine-config.json" --requests "$kit/development-requests.json" \
+  --audit-row-floor-ppm 150000 --output /out/check
 ```
 
-The identity control exercises `model.layers.*.mlp` on the `engine` target.
-Check the eager audit for comparisons and the graph report for a completed,
-captured invocation. Repeat with `controls/wrong` and a fresh output path.
-Scaling the routed output should cause a numerical violation. An engine
-exception or a missing receipt leaves this check unresolved.
+Inspect `$OUT/check/audit/result.json` and `$OUT/check/graph/result.json`. Use
+a fresh `OUT` per run. Expect `controls/identity` to match stock and
+`controls/wrong` to trigger a numerical violation. Startup errors leave the
+comparison unresolved. Only the validator runs the sealed speed and quality tests.
 
-For vLLM, `controls/combined` puts the decoder layers, output projection, `tree_cache`, `queue_order` and
-[`batch_policy`](../architecture/slot-contract.md#vllm-batch-policy) in one
-submission. Use it in place of `controls/identity` with a fresh output path.
-The policy raises the prefill budget when the engine is empty and prioritizes
-decode as the batch fills. vLLM allocates KV pages and checks admission. The validator measures
-the combined engine on the same replay. Changing an engine configuration in
-the local kit does not change the validator's configuration.
+### How the validator scores a bundle
 
-For SGLang use `sg-engine-config.json` on the trusted pinned checkpoint.
-The small development requests test dispatch and capture. Qualification uses
-a separate sealed multi-turn workload. Zero input weights give credit only
-for completed output tokens. The validator still charges time spent on new
-inputs and tool results. Per-stream decode rates and latency are diagnostics
-for this profile.
+The [score](../validator-guide/scoring.md) counts output tokens received by
+the host during the busy interval, including partial replies. Prefill takes
+time but earns no tokens. The slower of two candidate runs must show a
+statistically significant gain. Every reply must finish and full-replay
+throughput must reach 97% of stock. Individual latency is diagnostic.
+The eager audit compares numerical results and reused KV content. Pristine T
+checks the entropy delta against ±0.009 and applies two-sided tail NLL and rate bounds.
 
-No registered target permits an engine-wide setup hook. A candidate optimizes only
-its declared node, not unrelated model-serving policy.
+Read [reward eligibility](incentives.md#how-v1-standing-rewards-work) and
+[submission instructions](submitting.md) before committing. Submit original
+work only. The examples are controls.
+
+## Other arena inputs
+
+[Inkling 2 Mini](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini)
+and [Kimi K3.1 Pro](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro)
+have their own engine settings and development requests.
