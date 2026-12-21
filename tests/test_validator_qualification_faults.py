@@ -1,6 +1,6 @@
 """Qualification faults, end to end: a pod answer short of a verdict never fails the candidate.
 
-Invariant (AGENTS.md): infrastructure, baseline, reference or incomplete evidence never
+Invariant: infrastructure, baseline, reference or incomplete evidence never
 becomes a candidate FAIL. Each test builds one private deployment root with
 ``tests/support/e2e.py`` and drives the standing CPU supervisor process
 (``python -m goldsplit.chain.standing_cpu_supervisor``) through its sealed configs.
