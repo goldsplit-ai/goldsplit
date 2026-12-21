@@ -12,7 +12,7 @@ diff so the gain is locked in.
 Python file at or above ``OVERSIZED`` lines. A listed file may only shrink.
 An unlisted file that reaches ``OVERSIZED`` lines must be added to the
 ceilings in the same diff and justified in review, or split first. This is
-what keeps the files already over the AGENTS.md cap from growing by even one
+what keeps the files already over the 1,000-line cap from growing by even one
 line while their decomposition waits.
 
 The generated snapshot under ``scripts/surface_baseline/`` is not counted.

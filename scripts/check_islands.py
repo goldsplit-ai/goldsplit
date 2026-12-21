@@ -24,8 +24,8 @@ ratchet: shrinking the baseline is cleanup, growing it is a reviewed decision
 visible in the diff.
 
 The checker also reports (without failing) test files using a ``_part<N>``
-suffix, a design smell under the repository's code-volume discipline in
-``AGENTS.md``. Per-file line ceilings live in ``check_loc_ratchet.py``.
+suffix, a design smell under the repository's code-volume discipline.
+Per-file line ceilings live in ``check_loc_ratchet.py``.
 """
 
 from __future__ import annotations
