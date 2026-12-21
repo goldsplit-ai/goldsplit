@@ -18,6 +18,10 @@ chain_intake/
 .env
 .DS_Store
 
+# Local agent instructions
+/AGENTS.md
+/CLAUDE.md
+
 # Private operator continuity and deployment state
 /docs/reference/state-of-record.md
 /chainops/
