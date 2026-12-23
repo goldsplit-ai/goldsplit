@@ -396,15 +396,13 @@ class VllmEngineAdapter:
         if not out.outputs:
             return None
         comp = out.outputs[0]
-        ids = [int(t) for t in comp.token_ids]
+        # Share vLLM's live list until the last chunk, as SGLang does: copying every open reply on every step took the
+        # whole event loop near 400k held tokens, and the stream fell from 7,200 to 100 tok/s for good (2026-12-23).
+        ids = list(comp.token_ids) if out.finished else comp.token_ids
         if not ids and not out.finished:
             return None
         prompt_token_ids = getattr(out, "prompt_token_ids", None)
-        prompt_tokens = (
-            len(prompt_token_ids)
-            if prompt_token_ids is not None
-            else (fallback_prompt_len or 0)
-        )
+        prompt_tokens = len(prompt_token_ids) if prompt_token_ids is not None else (fallback_prompt_len or 0)
         cached = getattr(out, "num_cached_tokens", None)
         cached_tokens = int(cached) if type(cached) is int and cached >= 0 else 0
         finish = None

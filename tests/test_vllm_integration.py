@@ -270,6 +270,15 @@ def test_async_generate_phase_latency_and_flush(monkeypatch) -> None:
     assert all(sp.detokenize is False and sp.seed is not None for _, sp, _ in seen_calls[:2])
     assert flush_res.success is True and flushed["count"] == 1
     assert isinstance(non_stream, list) and non_stream[0]["output_ids"] == [10, 11]
+    # An open reply shares vLLM's live list, with the count it had then; only the last chunk owns a copy.
+    live = [10, 11]
+    chunk = SimpleNamespace(finished=False, outputs=[SimpleNamespace(token_ids=live, finish_reason=None)])
+    rows = []
+    for chunk.finished in (False, True):
+        rows.append(adapter._format_gen_row(0, chunk, fallback_prompt_len=1, return_logprob=False, top_k=0))
+    live.append(12)
+    assert rows[0]["output_ids"] is live and rows[0]["meta_info"]["completion_tokens"] == 2
+    assert rows[1]["output_ids"] == [10, 11]
     adapter.shutdown()
 
 
