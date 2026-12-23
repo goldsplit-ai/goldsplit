@@ -8,7 +8,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from goldsplit.chain.evaluation_order import reward_visibility_sql, reward_comparisons
+from goldsplit.chain import evaluation_order as order
+from goldsplit.chain.evaluation_order import V17_REWARD_MARGIN, reward_visibility_sql, reward_comparisons
 
 
 def excluded_claims() -> set[str]:
@@ -71,7 +72,8 @@ def reward_status(comparisons: dict, reservation_id: str, offer, shares, exclude
     if reservation_id not in comparisons:
         return {}
     return reward_comparison_summary(comparisons[reservation_id]) | winner_reward(
-        {"reservation_id": reservation_id, "waiting_for_queue": False, "excluded": reservation_id in excluded}, offer, shares)
+        {"reservation_id": reservation_id, "waiting_for_queue": False, "excluded": reservation_id in excluded,
+         "reward_eligible": comparisons[reservation_id]["reward_eligible"]}, offer, shares)
 
 
 def submission_reward_comparison(con, reservation_id: str, offer=None, shares=None) -> dict:
@@ -80,7 +82,7 @@ def submission_reward_comparison(con, reservation_id: str, offer=None, shares=No
 
 
 def result_summary(speed: object) -> dict[str, Any] | None:
-    """What a replay row leads with: measured and required gain, passes run, decode and first-token time per arm.
+    """What a replay row leads with: measured gain, what it needed (the sealed payment bar when higher), boots run, both arms.
 
     A batch-cell attempt has no retained grade, and its raw C/B lane ratio is not the gain that was credited.
     """
@@ -91,15 +93,15 @@ def result_summary(speed: object) -> dict[str, Any] | None:
     def mean(role: str, field: str) -> float | None:
         values = [lane[field] for lane in speed["lanes"] if lane["role"] == role and lane[field] is not None]
         return sum(values) / len(values) if values else None
-    return {"speedup": speed["speedup"], "required_speedup": grade["required_speedup"],
+    return {"speedup": speed["speedup"], "required_speedup": max(grade["required_speedup"], grade.get("payment_bar") or 0),
             "audit": speed.get("audit"),
-            "passes": speed["windows"], "pass_limit": speed["window_limit"], "detail": grade["detail"],
+            "passes": speed["windows"], "pass_limit": speed["window_limit"] * (speed.get("reference_boots") or 1), "detail": grade["detail"],
             "decode_tps": [mean("B", "decode_tps"), mean("C", "decode_tps")],
             "ttft_s": [mean("B", "mean_ttft_s"), mean("C", "mean_ttft_s")]}
 
 
-def list_results(con, items: list[dict[str, Any]], roots, offer, shares) -> dict[tuple[str, str], dict[str, Any]]:
-    """Give each listed submission its last graded result and what it earns; return the pay bars.
+def list_results(con, items: list[dict[str, Any]], roots, offer, shares):
+    """Give each listed submission its last graded result and what it earns; return the pay bar lookup.
 
     On 2026-10-01 the list read "PASS / qualified" for a +6.13% pass and a +1.06% pass alike,
     and nothing at all for a FAIL that had measured +0.84% against a required +1.21%.
@@ -116,25 +118,33 @@ def list_results(con, items: list[dict[str, Any]], roots, offer, shares) -> dict
     return reward_bars(con, comparisons)
 
 
-def reward_bars(con, comparisons=None) -> dict[tuple[str, str], dict[str, Any]]:
-    """Best paid PASS per (arena, baseline stack): what a later PASS on that baseline must beat.
+def reward_bars(con, comparisons=None):
+    """Return the lookup for what one submission must reach to earn, as the grader's ``payment_bar`` seals it.
 
-    On 2026-10-01 every GLM row read "must beat 1.048008x": the crown lineage of an operator-excluded
-    result. Lineage adoption has not decided pay since previous-paid-winner scoring replaced it, and a
-    PASS the operator priced at zero is not shown as the result to beat.
+    That is the best paid PASS that arrived earlier, at its re-time on this baseline when one is recorded, plus
+    the margin. On 2026-12-23 a new image's rows read "no PASS on it yet" while the bar on them was 1.4142x.
     """
-    bars: dict[tuple[str, str], dict[str, Any]] = {}
-    comparisons, excluded = reward_comparisons(con) if comparisons is None else comparisons, excluded_claims()
-    for row in con.execute("SELECT reservation_id, candidate_json FROM settlement_candidates"):
-        comparison = comparisons.get(row["reservation_id"])
-        if not comparison or not comparison["reward_eligible"] or row["reservation_id"] in excluded:
-            continue
-        primary = json.loads(row["candidate_json"])["primary"]
-        group = primary.get("arena_digest"), primary.get("incumbent_stack_digest")
-        score = float(comparison["previous_best_speedup"] * comparison["relative_speedup"])
-        if score > bars.get(group, {"speedup": 0.0})["speedup"]:
-            bars[group] = {"speedup": score, "reservation_id": row["reservation_id"]}
-    return bars
+    comparisons = reward_comparisons(con) if comparisons is None else comparisons
+    continuations = order.reward_group_continuations(con)
+    remeasured = order._reward_group_remeasurements(con, continuations)
+    arrival = "r.block,r.event_index,r.event_subindex,r.hotkey,r.content_hash"
+    paid = []
+    for *at, reservation_id, candidate in con.execute(f"SELECT {arrival},r.reservation_id,sc.candidate_json FROM "
+                                                      f"settlement_candidates sc JOIN reservations r USING(reservation_id) ORDER BY {arrival}"):
+        row = comparisons.get(reservation_id)
+        if row and row["reward_eligible"] and row["relative_speedup"] > 1:
+            primary = json.loads(candidate)["primary"]
+            group = order._continued_group(continuations, f"{primary['arena_digest']}:{primary['incumbent_stack_digest']}")
+            paid.append((at, group, (row["previous_best_speedup"] * row["relative_speedup"], reservation_id)))
+
+    def bar(reservation_id: str, arena: str, stack: str) -> dict[str, Any] | None:
+        decision, *at = con.execute(f"SELECT r.decision,{arrival} FROM reservations r WHERE reservation_id=?", (reservation_id,)).fetchone()
+        if decision == "FAIL":  # Its result names the bar it was graded on, and a later PASS may have raised this one.
+            return None
+        earlier = {group: record for when, group, record in paid if when < at}
+        best, best_id = order._previous_best(earlier, continuations, remeasured, f"{arena}:{stack}")
+        return {"speedup": float(best * (1 + V17_REWARD_MARGIN)), "best_speedup": float(best), "reservation_id": best_id}
+    return bar
 
 
 def baseline_kind(primary: dict[str, Any]) -> dict[str, str]:
@@ -206,7 +216,9 @@ def winner_reward(row, offer, shares) -> dict[str, Any]:
         status = "attribution_unavailable"
     else:
         share = float(shares.get(row["reservation_id"], Decimal(0)))
-        status = "earning" if share else "excluded" if row.get("excluded") else "not_earning"
+        # A PASS that clears the bar has no share until the next offer is served.
+        status = ("earning" if share else "excluded" if row.get("excluded")
+                  else "not_in_current_offer" if row.get("reward_eligible") else "not_earning")
     return {"weight_share": share, "reward_claim_status": status}
 
 
@@ -221,34 +233,35 @@ def latest_hold(connection: Any, reservation_id: str, fallback: str) -> tuple[st
     return fallback, None
 
 
-def settlement_label(connection: Any, reservation_id: str, status: object, reason: object) -> str:
-    """A crown hold is a PASS, not a fault; reward records are checked separately.
+def settlement_label(status: object) -> str:
+    """Only a PASS reaches settlement, so one that is not the champion reads ``passed``, never ``held``.
 
     On 2026-09-22 two earning Qwen passes read as unpaid under "held"; on 2026-10-01 a PASS
     earning 17% did, held as ``lost_potential`` because it did not exceed the crown record.
     """
-    if status != "held":
-        return str(status or "")
-    held_reason, _ = latest_hold(connection, reservation_id, str(reason or "held"))
-    return "passed" if held_reason in ("stale_incumbent", "lost_potential") else "held"
+    return "passed" if status == "held" else str(status or "")
 
 
 def settlement_hold_notice(connection: Any, reservation_id: str,
                            settlement: dict[str, Any]) -> dict[str, Any] | None:
-    """Explain a finalized reward loss or the latest retained settlement hold."""
+    """Say why a PASS earns nothing, or why it earns without being the champion."""
     lost = settlement.get("reward_eligible") is False
     if settlement.get("status") != "held" and not lost:
         return None
     reason, sequence = latest_hold(connection, reservation_id, settlement.get("reason") or "held")
-    if lost or reason == "lost_potential":
-        # On 2026-10-01 a PASS earning 17% of the offer was titled "lost comparison": its crown hold, not its pay.
-        title = "Potential winner lost comparison" if lost else "Passed evaluation — did not take the crown"
-        comparison = ("the best earlier PASS, or stock for the first PASS, by the reward margin" if lost
-                      else "the current champion on the measured baseline. Rewards are decided separately from the crown")
-        message = ("This submission passed evaluation, but did not beat " + comparison
-                   + ". Its PASS and measurements are retained.")
+    speedup, best = settlement.get("speedup_primary"), settlement.get("previous_best_speedup")
+    if lost:
+        title = "Passed, but earns no reward"
+        message = f"A PASS earns when it beats the best earlier PASS, or stock, by {V17_REWARD_MARGIN:.1%}."
+        if speedup and best:
+            message = (f"This submission is {speedup - 1:.2%} faster than stock. "
+                       + (f"One that arrived earlier is {best - 1:.2%} faster. " if best > 1 else "") + message)
         sequence = sequence if reason == "lost_potential" else None
         reason = "lost_potential"
+    elif reason == "lost_potential":
+        # On 2026-10-01 a PASS earning 17% of the offer was titled "lost comparison": its crown hold, not its pay.
+        title = "Passed and earns, but is not the champion"
+        message = "The current champion is faster on the measured baseline. Rewards are decided separately from the crown."
     elif reason == "stale_incumbent":
         title = "Passed evaluation — not the champion"
         message = ("This submission passed evaluation. Rewards require beating the best earlier "
@@ -256,10 +269,9 @@ def settlement_hold_notice(connection: Any, reservation_id: str,
                    "It was timed against an earlier baseline than the current champion, "
                    "so it was not adopted as the champion itself.")
     else:
-        title = "Submission held"
-        message = ("Settlement is holding this submission. "
-                   + ("No more specific reason was retained." if reason == "held"
-                      else "Recorded reason: " + reason.replace("_", " ") + "."))
+        title = "Passed evaluation — not the champion"
+        message = "This submission passed evaluation and did not become the champion."
+        reason = "not_champion" if reason == "held" else reason
     return {"title": title, "message": message, "reason": reason,
             "event_sequence": sequence}
 

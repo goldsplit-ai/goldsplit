@@ -31,7 +31,7 @@ from dashboard.forensics import (
 from dashboard.enrichment import Enrichment
 from dashboard.social import install_social, submission_page
 from dashboard.sources import (
-    DashboardJSON, selected, value, install_sources, process_matches, scope_reservations, worker_heartbeats, worker_spools,
+    DashboardJSON, selected, value, install_sources, process_matches, scope_reservations, current_spools, worker_heartbeats,
 )
 from dashboard.disclosure import disclose_bundle, install_disclosure_routes
 from dashboard.competition import competition_label, submission_baseline, target_summary
@@ -231,7 +231,7 @@ def worker_status(now: int, *, queue: bool = False) -> dict:
         detail = {"supervisor": supervisor_status(epoch)} if queue else {"worker_epoch": epoch}
         return {**detail, **worker_heartbeats(value("HEARTBEAT_PATH", HEARTBEAT_PATH), reg, now)}
     workers = []
-    for i, spool in enumerate(worker_spools(value("SPOOL", SPOOL)), 1):
+    for i, spool in enumerate(current_spools(value("SPOOL", SPOOL)), 1):
         reg = load_json(spool / "state/current-registration.json")
         if reg.get("worker_readiness", {}).get("arena_id") != value("WORKER_ARENA", ""):
             raise HTTPException(503, "Worker registration differs from the selected arena")
@@ -247,7 +247,7 @@ def worker_status(now: int, *, queue: bool = False) -> dict:
 
 def spool_requests() -> list[dict[str, Any]]:
     """Outstanding GPU work requests in the CPU→GPU spool (wall-clock view)."""
-    return [item for i, spool in enumerate(worker_spools(value("SPOOL", SPOOL)), 1)
+    return [item for i, spool in enumerate(current_spools(value("SPOOL", SPOOL)), 1)
             for item in _pending_requests(spool, i)]
 
 
@@ -304,9 +304,14 @@ def submission_row(r: dict[str, Any]) -> dict[str, Any]:
 
 
 def evidence_roots(con: sqlite3.Connection) -> tuple[Path, ...]:
-    """Evidence stores of the selected arena source."""
-    return qualification_evidence_roots(
-        value("QUAL_EVIDENCE_STATE", QUAL_EVIDENCE_STATE), value("QUAL_EVIDENCE_EXTRA", QUAL_EVIDENCE_EXTRA), con)
+    """Evidence stores of the selected arena source, one per lane under a configured root.
+
+    The intake names a lane's store only once a PASS settles from it, so on 2026-12-23 every FAIL of a new
+    rental listed no measured speed.
+    """
+    extra = value("QUAL_EVIDENCE_EXTRA", QUAL_EVIDENCE_EXTRA)
+    lanes = tuple(store.parent for root in extra for store in sorted(root.glob("*/qualification.stage-exit")))
+    return qualification_evidence_roots(value("QUAL_EVIDENCE_STATE", QUAL_EVIDENCE_STATE), (*extra, *lanes), con)
 
 
 def safe_float(value: Any) -> float | None:
@@ -493,6 +498,7 @@ def submissions(
     shaped = [submission_row(r) for r in data]
     bars = list_results(con, shaped, evidence_roots(con), *current_offer(submissions=True))
     for item in shaped:
+        item["uid"] = value("ENRICHER", ENRICHER).hotkey_info(item["hotkey"]).get("uid")
         item["baseline"] = submission_baseline(con, item["reservation_id"], item["target_id"], bars=bars)
     con.close()
     return {
@@ -540,6 +546,8 @@ def submission_detail(reservation_id: str, response: Response) -> dict[str, Any]
         detail["settlement"].update(submission_reward_comparison(con, rid, *current_offer(submissions=True)))
     detail["reward_notice"] = reward_exclusion_notice(r["hotkey"], OFFER_PATH, rid)
     detail["hold_notice"] = settlement_hold_notice(con, rid, detail.get("settlement", {}))
+    if cand:
+        detail["settlement"].update({key: settlement_label(cand[key]) for key in ("status", "reason")})
     detail["baseline"] = submission_baseline(con, rid, detail["target_id"])
     measured_attempts = [a for a in detail["qualification_attempts"] if a["decision"] == "PASS"] or detail["qualification_attempts"]
     speed_reads = [a["speed"] for a in measured_attempts if a["speed"]]
@@ -663,7 +671,7 @@ def winners() -> dict[str, Any]:
                 continue
             speeds_by_reservation.setdefault(
                 disposition["reservation_id"], []).append(speed)
-    labels = {row["reservation_id"]: settlement_label(con, row["reservation_id"], row["status"], row["reason"]) for row in passed}
+    labels = {row["reservation_id"]: settlement_label(row["status"]) for row in passed}
     con.close()
     offer, shares = current_offer(submissions=True)
 

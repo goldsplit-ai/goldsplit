@@ -12,7 +12,7 @@ const replayLine = (r) => r && r.decode_tps[0] != null
 const neededLine = (r) => `needed ${metricGain(r.required_speedup)} · ${r.passes}${r.pass_limit ? " of " + r.pass_limit : ""} passes`;
 // A result measured on a retired scale lists the operator's estimate for the current one; its own number stays in the title.
 const estimateMark = (r) => r.scale_estimate ? ` <span class="muted small" title="Measured ${metricGain(r.measured_speedup)} on the earlier scale">est.</span>` : "";
-const resultLine = (decision, r) => `<b${{PASS: ' style="color:var(--ok)"', FAIL: ' style="color:var(--bad)"'}[decision] || ""}>${esc(decision)} ${metricGain(r.speedup)}</b>${estimateMark(r)}
+const resultLine = (decision, r, credited) => `<b${{PASS: ' style="color:var(--ok)"', FAIL: ' style="color:var(--bad)"'}[decision] || ""}>${esc(decision)} ${metricGain(credited || r.speedup)}</b>${estimateMark(r)}${credited ? `<div class="muted small">credited from its first run · re-run ${metricGain(r.speedup)}</div>` : ""}
   <div class="muted small" title="${esc(r.detail)}">${neededLine(r)}</div><div class="muted small">${replayLine(r)}</div>`;
 
 function replayPerformance(speed, title) {
@@ -20,7 +20,7 @@ function replayPerformance(speed, title) {
   // A first lifetime under the continue line ends the stage; its statistical "needed" figure was never the test.
   const stopped = grade.continue_at != null && speed.candidate_boots > 1
     && speed.lanes.filter((lane) => lane.role === "C").every((lane) => lane.boot === 0);
-  const needed = stopped ? grade.continue_at : grade.required_speedup;
+  const needed = stopped ? grade.continue_at : Math.max(grade.required_speedup, grade.payment_bar || 0);
   const margin = (speed.speedup - needed) * 100;
   const early = speed.window_limit > speed.windows;
   // One engine at a time runs on the whole lane: rows are fresh boots, not simultaneous pairs.

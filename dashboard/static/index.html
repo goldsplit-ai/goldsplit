@@ -266,10 +266,11 @@ const STATUS_TONE = {
   reserved: "mute", deferred: "mute", fetching: "info", transport_retry: "warn",
   held: "warn", no_decision: "warn", failed: "bad", expired: "mute",
   active: "ok", idle: "ok", completed: "ok", released: "mute", inactive: "warn",
-  confirmed: "ok", pending: "info", earning: "ok", excluded: "bad", passed: "ok",
+  confirmed: "ok", pending: "info", not_in_current_offer: "info", earning: "ok", excluded: "bad", passed: "ok",
   awaiting_settlement: "info", stale: "warn",
 };
-const pill = (s) => `<span class="pill ${STATUS_TONE[s] || "mute"}">${esc(s || "—")}</span>`;
+// "held" is an intake pause on our side, never a verdict: miners see that the submission is still waiting.
+const pill = (s) => `<span class="pill ${STATUS_TONE[s] || "mute"}">${esc(/^held$/i.test(s) ? "waiting" : s || "—")}</span>`;
 function workerActive(hb) {
   return Boolean(hb.fresh && hb.adapter_alive && hb.active_request_id
     && ["evaluating", "running"].includes(hb.state));
@@ -326,8 +327,8 @@ function baselineSummary(b) {
   const queued = b.assigned && !b.evaluated
     ? '<span class="pill info">assigned baseline</span> '
     : "";
-  return `${queued}<div class="small">${artifact}</div><div class="muted small">${b.reward_bar
-    ? "best result so far " + metricGain(b.reward_bar.speedup) : "no PASS on it yet"}</div>`;
+  return `${queued}<div class="small">${artifact}</div>${b.reward_bar ? `<div class="small">to earn <b>${metricGain(b.reward_bar.speedup)}</b></div>
+    <div class="muted small">${b.reward_bar.reservation_id ? "best earlier PASS " + metricGain(b.reward_bar.best_speedup) : "no earlier paid PASS"}</div>` : ""}`;
 }
 
 async function api(path) {
@@ -397,7 +398,7 @@ async function viewOverview() {
       ${card(t.active, "In progress")}
       ${card(t.active_leases, "Active leases")}
       ${card(t.qualified, "Qualified", "ok")}
-      ${card(t.held, "On hold", t.held ? "warn" : "")}
+      ${card(t.held, "Waiting", t.held ? "warn" : "")}
     </div>
     <div class="activity"><section>
     <div class="section-head"><h2>Latest submissions</h2><a href="#submissions" onclick="go('submissions')">View all →</a></div>
@@ -483,10 +484,11 @@ async function viewSubmissions() {
   const rows = d.items.map((s) => `<tr class="clickable" onclick="openDetail('${s.reservation_id}')">
     <td><code>${esc(short(s.reservation_id, 12))}</code></td>
     <td>${pill(s.status)}</td>
+    <td>${s.uid ?? "—"}</td>
     <td>${key(s.hotkey, s.hotkey_links)}</td>
     <td style="white-space:nowrap">${fmtTime(s.submitted)}<div class="muted small">block ${blockLink(s.submitted, s.block_links)}</div></td>
     <td>${esc(s.target_id || "—")}<div class="small"><span class="pill info">${esc(s.competition)}</span></div></td>
-    <td style="overflow-wrap:anywhere;min-width:215px">${s.result ? resultLine(s.decision, s.result) : plainResult(s)}</td>
+    <td style="overflow-wrap:anywhere;min-width:215px">${s.result ? resultLine(s.decision, s.result, rewardBasis(s.reward && {...s.reward, speedup_primary: s.result.speedup})) : plainResult(s)}</td>
     <td style="white-space:nowrap">${rewardCell(s.reward, s.decision)}</td>
     <td>${baselineSummary(s.baseline)}</td>
   </tr>`);
@@ -499,7 +501,7 @@ async function viewSubmissions() {
       <input type="text" id="subq" placeholder="Search id / hotkey / hash / target / reason…"
         value="${esc(subFilters.q)}" onkeydown="if(event.key==='Enter'){subFilters.q=this.value;subFilters.offset=0;refresh();}"/>
       <select onchange="subFilters.status=this.value;subFilters.offset=0;refresh();">
-        ${statuses.map((s) => `<option value="${s}" ${s === subFilters.status ? "selected" : ""}>${s || "all statuses"}</option>`).join("")}
+        ${statuses.map((s) => `<option value="${s}" ${s === subFilters.status ? "selected" : ""}>${s === "held" ? "waiting" : s || "all statuses"}</option>`).join("")}
       </select>
       <span class="muted small">${d.total} match${d.total === 1 ? "" : "es"}</span>
       <span style="margin-left:auto"></span>
@@ -509,7 +511,7 @@ async function viewSubmissions() {
       <button class="btn" ${subFilters.offset + 50 < d.total ? "" : "disabled"}
         onclick="subFilters.offset+=50;refresh();">Next ›</button>
     </div>
-    ${table(["Reservation","Status","Hotkey","Submitted","Target","Result","Reward","Baseline"],
+    ${table(["Reservation","Status","UID","Hotkey","Submitted","Target","Result","Reward","Baseline"],
       rows, "No submissions match.")}`;
 }
 
@@ -517,10 +519,12 @@ async function viewWinners() {
   const [d] = await Promise.all([api("/api/winners"), metrics()]);
   const winnerRow = (w) => {
     const hc = w.hotkey_chain || {};
+    const credited = rewardBasis(w);
     return `<tr class="clickable${w.waiting_for_queue ? " waiting-winner" : ""}" onclick="openDetail('${w.reservation_id}')">
     <td><code title="${esc(w.reservation_id)}">${esc(short(w.reservation_id, 12))}</code>${w.waiting_for_queue ? '<div><span class="pill mute">Potential winner</span></div>' : ""}</td>
     <td style="overflow-wrap:anywhere;min-width:110px"><b>${esc(w.target_id)}</b><div class="muted small">${esc(w.target_summary)}</div><span class="pill info">${esc(w.competition)}</span></td>
-    <td>${w.improvement_pct != null ? `<b>+${w.improvement_pct.toFixed(2)}%</b>${estimateMark(w)}` : "—"}
+    <td>${credited ? `<b>${metricGain(credited)}</b> credited<div class="muted small">Recorded ${metricGain(w.speedup_primary)}</div>`
+        : w.improvement_pct != null ? `<b>+${w.improvement_pct.toFixed(2)}%</b>${estimateMark(w)}` : "—"}
         <div class="muted small">${w.result ? neededLine(w.result) : ""}</div></td>
     <td>${rewardComparison(w)}</td>
     <td>${replayLine(w.result)}
@@ -556,7 +560,13 @@ function plainResult(s) {
   return `<b>${esc(s.decision)}${gain}</b> ${why ? `<span class="small muted" title="${esc(s.reason)}">${esc(short(why.replace(/_/g, " "), 70))}</span>` : ""}`;
 }
 
-// What a PASS earns: its share of the served offer, then the comparison that decided it.
+// A recovered first PASS can price the reward while the signed retry remains in the performance table.
+function rewardBasis(w) {
+  if (!w?.speedup_primary || w.scale_estimate || w.relative_improvement_pct == null) return null;
+  const credited = w.previous_best_speedup * (1 + w.relative_improvement_pct / 100);
+  return Math.abs(credited - w.speedup_primary) > 1e-9 ? credited : null;
+}
+
 function rewardCell(w, decision) {
   if (!w || w.relative_improvement_pct == null)
     return decision === "PASS" ? '<span class="muted small">Awaiting queue comparison</span>' : '<span class="muted">—</span>';
@@ -600,19 +610,19 @@ async function viewMiners() {
   </tr>`);
   return `<h2>Miners (by hotkey)</h2>
     ${offerLine(d.offer)}
-    ${table(["Hotkey","Registered","Weight share","Subs","Crowns","Qualified","Active","Held","Failed / expired","First seen","Last seen","Emission"],
+    ${table(["Hotkey","Registered","Weight share","Subs","Crowns","Qualified","Active","Waiting","Failed / expired","First seen","Last seen","Emission"],
       rows, "No submissions yet.")}`;
 }
 
 async function viewTimeline() {
   const [ev, w] = await Promise.all([api(allArenaEvents && arenas.length ? "/api/arena-events" : "/api/events?limit=200"), api("/api/weights?limit=20")]);
-  const tone = { CROWN: "crown", ADOPTION: "ok", HOLD: "warn", STACK_TRANSITION: "info" };
+  const tone = { CROWN: "crown", ADOPTION: "ok", HOLD: "ok", STACK_TRANSITION: "info" };
   const rows = ev.items.map((e) => `<tr>
     <td>${esc(e.source || arena || "current")}</td><td class="muted">#${e.sequence}</td>
-    <td><span class="pill ${tone[e.event_type] || "mute"}">${esc(e.event_type)}</span></td>
+    <td><span class="pill ${tone[e.event_type] || "mute"}">${esc(e.event_type === "HOLD" ? "PASSED" : e.event_type)}</span></td>
     <td>${e.when ? fmtTime(e.when) : '<span class="muted">—</span>'}</td>
     <td>${esc(e.target_id)}<div class="muted small">${esc(e.target_summary)}</div></td>
-    <td class="small muted">${esc(e.reason || "—")}</td>
+    <td class="small muted">${esc(e.reason === "lost_potential" ? "did not take the crown" : e.reason || "—")}</td>
     <td class="clickable" onclick="openArenaDetail('${e.source || arena}','${e.reservation_id}')"><code>${esc(short(e.reservation_id, 12))}</code></td>
   </tr>`);
   const vRows = (w.vector || []).map((v) => `<tr>
@@ -755,6 +765,7 @@ window.openDetail = async (rid) => {
     <h2>Reward and crown</h2>
     <dl class="kv">
       ${kv("Reward", rewardCell(d.settlement, d.decision))}
+      ${rewardBasis(d.settlement) ? kv("Reward basis", `${metricGain(rewardBasis(d.settlement))} vs baseline from the recovered first PASS. The signed retry measured ${metricGain(d.settlement.speedup_primary)}.`) : ""}
       ${kv("Crown", d.settlement.status === "crowned" ? "Took the crown" : "Not taken")}
     </dl>
     ${d.hold_notice ? `<div class="hold-note">
@@ -776,10 +787,8 @@ window.openDetail = async (rid) => {
           : baseline.evaluated || baseline.assigned
             ? (baseline.artifact_digest ? "Sealed by the validator — no submission link retained" : "Base engine — no submission")
             : "Not assigned yet")}
-        ${kv("To earn on this baseline", baseline.reward_bar
-          ? baseline.reward_bar.reservation_id === d.reservation_id ? `This is the best retained PASS on this baseline, ${metricGain(baseline.reward_bar.speedup)}.`
-          : `Beat the best retained PASS, ${metricGain(baseline.reward_bar.speedup)} by ${submissionLink(baseline.reward_bar.reservation_id)}, by the reward margin (1.5% for replay evaluations).`
-          : baseline.evaluated || baseline.assigned ? "No PASS is retained on this baseline yet: the first complete PASS earns." : "—")}
+        ${kv("To earn", baseline.reward_bar ? `<b>${metricGain(baseline.reward_bar.speedup)}</b> over stock, 1.5% above ${baseline.reward_bar.reservation_id
+          ? `the best earlier paid PASS, ${metricGain(baseline.reward_bar.best_speedup)} by ${submissionLink(baseline.reward_bar.reservation_id)}` : "stock: no earlier PASS is paid"}.` : "—")}
         ${kv(baseline.evaluated ? "Evaluated artifact" : "Assigned artifact",
           baseline.evaluated || baseline.assigned
           ? (baseline.artifact_digest
@@ -919,9 +928,9 @@ function renderArenas() {
     `<option value="${esc(s.key)}" ${s.key === arena ? "selected" : ""}>${esc(s.label)}${s.submissions_open === false ? " (closed)" : ""}</option>`).join("");
   $("#arena-status").innerHTML = arenas.filter(s => s.submissions_open !== false).map(s => {
     const status = arenaState(s);
-    const weight = Number.isInteger(s.target_weight_ppm) ? `${(s.target_weight_ppm / 10000).toLocaleString(undefined, {maximumFractionDigits: 4})}% target` : "target unavailable";
+    const weight = Number.isInteger(s.target_weight_ppm) ? `${(s.target_weight_ppm / 10000).toLocaleString(undefined, {maximumFractionDigits: 4})}% target` : "";
     const basis = "Current configured arena target, not the actual reward split.";
-    return `<span class="pill ${status.tone}" title="${esc(status.detail)}">${esc(s.label)}: ${esc(status.label)} <span title="${esc(basis)}">· ${esc(weight)}</span></span>`;
+    return `<span class="pill ${status.tone}" title="${esc(status.detail)}">${esc(s.label)}: ${esc(status.label)} ${weight && `<span title="${esc(basis)}">· ${esc(weight)}</span>`}</span>`;
   }).join(" ");
   const current = arenas.find(s => s.key === arena);
   if (current) $("#arena-status").innerHTML += `${current.submissions_open ? "" : esc(current.label) + " · submissions closed · "}
