@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from urllib.parse import urlencode
 
 from fastapi import HTTPException, Request
@@ -59,6 +60,15 @@ def worker_spools(root):
         return (root,)
     return tuple(sorted(path for path in root.glob("*") if not path.is_symlink()
                         and (path / "state/current-registration.json").is_file()))
+
+
+def current_spools(root):
+    """Leave out workers silent for an hour: a retired rental's folders stay on disk with its last requests."""
+    spools = worker_spools(root)
+    if not value("WORKER_ARENA", ""):
+        return spools
+    beats = {path: path / "state/heartbeat.json" for path in spools}
+    return tuple(path for path in spools if beats[path].is_file() and time.time() - beats[path].stat().st_mtime < 3600)
 
 
 def worker_heartbeats(heartbeat_path, registration, now):

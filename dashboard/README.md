@@ -27,7 +27,7 @@ to run the dashboard and its API tests.
 | Submissions | All reservations: status, hotkey, submit time/block, decisions, full detail drawer (qualification attempts, leases, settlement, plain-English worker forensics, downloadable logs) |
 | Winners | Retained PASS settlement candidates: credited gain, the replay result (decode tok/s per user and first-token time, baseline → candidate), baseline kind, served weight share, settlement status, and current on-chain emission |
 | Miners | Per-hotkey leaderboard sorted by served weight share: submissions, crowns, qualified/failed, registration + emission |
-| Timeline | Settlement events (CROWN/ADOPTION/HOLD/…), the served weight offer's vector, and this validator's follower journal (intent/pending/held/confirmed) |
+| Timeline | Settlement events (CROWN/ADOPTION/…; a HOLD reads PASSED, since only a PASS settles), the served weight offer's vector, and this validator's follower journal (intent/pending/held/confirmed) |
 | System | DB/chain/process/heartbeat health, intake lag |
 
 In the `GOLDSPLIT_DASH_SOURCES` JSON, each source may set `submissions_open: false`
@@ -131,14 +131,15 @@ remain readable by intake and cannot be made confidential retroactively.
 The evaluation baseline card links to the submission recorded by the evaluated
 artifact's lineage transition, preserving the selected arena. A base-engine
 baseline has no submission; missing historical links are labelled explicitly.
-The card and the Submissions list also name the best retained PASS on that same
-arena and baseline stack: the result a later PASS must beat by the reward margin
-to earn. The crown lineage decides adoption, not pay, and is not shown.
+The card and the Submissions list also show what that submission must reach to
+earn: the best paid PASS that arrived before it, at its re-time on this baseline
+when one is recorded, plus the reward margin. It is the bar the grader seals into
+the request; a failed submission shows only the bar it was graded on. The crown lineage decides adoption, not pay, and is not shown.
 The previous-best scoring comparison also links to that submission's details.
 
 A replay-graded submission leads with its `result` in the Submissions list, the
 Winners table and the detail: the verdict with the measured gain, the gain that
-was needed and the passes run, then pooled decode tok/s and mean first-token
+was needed (the sealed payment bar when it is higher) and the boots run, then pooled decode tok/s and mean first-token
 time, baseline → candidate. `reward` is its share of the served offer and the
 ordered comparison that decided it (the detail carries the same fields under
 `settlement`). Both are null where nothing is retained to report, which
@@ -198,40 +199,26 @@ Metagraph emission is denominated in the subnet's own alpha token, so
 The installed bittensor unit table can disagree with the chain, so the UI
 renders the served symbol and never a local one.
 
-Reward shares come from the served weight offer, not from settlement status:
-a complete audited PASS earns only when its credited speedup clears the best earlier
-PASS by the sealed minimum margin. Pre-policy runtime generations retain their
-existing eligibility; a crown is not required. The weight producer and Winners
-view share this arrival-ordered filter.
-A pass that settlement held as `stale_incumbent` (timed against an earlier
-baseline than the champion) or `lost_potential` (did not exceed the crown
-record) is shown as `passed` in `settlement_status`: it earns like any other
-pass and only the crown was withheld. The detail's **Reward and crown** block
-states the two separately. A PASS named in the `claims` of
-`GOLDSPLIT_DASH_EXCLUSIONS` reads `excluded` and is never shown as the result to beat.
-Historical retained pairs keep their identities. `/api/winners` carries each
-reservation's `weight_share` from the served offer's allocation evidence
-(`submission_weights_ppm`), including the allocator's integer rounding. A
-submission absent from an available breakdown has zero share; pending rows and
-offers without a readable breakdown have null shares. Older offers without this
-field show `attribution_unavailable` until the producer publishes a new breakdown.
-`/api/miners` continues to carry the hotkey's total fraction of the served vector,
-null when the offer file is unavailable. Both include an `offer` summary (projection digest, effective block,
-standing-claim count, named `crown_count` on the wire). `/api/weights` returns that vector with UIDs and on-chain
-incentive beside the follower journal rows, so the lag between the served
-offer and chain consensus is visible rather than mistaken for a wrong number.
+Winners uses the producer's arrival order and payment margin. A recovered first
+PASS can determine credit while the original signed retry stays in the performance
+table. Winners and **Reward and crown** show both gains when they differ. The
+champion and the earners can differ. Other settled rows read `passed`, paused
+intake reads `waiting`, and `GOLDSPLIT_DASH_EXCLUSIONS` removes excluded claims
+from the record.
 
-For producers that redistribute weights after static allocation, set
-`GOLDSPLIT_DASH_SUBMISSION_SHARES` to their final submission-breakdown JSON file.
-It must contain `projection_digest` matching the served offer and
-`submission_weights_ppm` keyed by reservation ID after redistribution. This
-explicitly selects that report instead of pre-redistribution allocation evidence;
-a missing or mismatched snapshot shows unavailable attribution. Miners always
-uses the served hotkey vector.
+`/api/winners` reads each reservation's rounded `weight_share` from the served
+offer's `submission_weights_ppm`. An absent submission gets zero. Waiting rows and
+offers without a readable breakdown get null. `/api/miners` gives the hotkey
+total. Both include the projection digest, effective block and `crown_count`.
+`/api/weights` shows the vector, UID, on-chain incentive and follower journal.
 
-`/api/winners` keeps settlement credit (`improvement_pct`) separate from measured
-candidate and baseline throughput. `baseline_kind` identifies stock, incumbent,
-or unknown; missing retained measurements stay null.
+After static redistribution, point `GOLDSPLIT_DASH_SUBMISSION_SHARES` at the final
+JSON with matching `projection_digest` and `submission_weights_ppm` by reservation.
+A missing or mismatched report makes attribution unavailable. Miners still uses the served vector.
+
+`improvement_pct` describes the signed replay. The credited gain uses the previous
+best and relative improvement. The baseline can be stock, incumbent or unknown.
+Missing retained measurements stay null.
 
 ## Multiple arenas
 
@@ -331,8 +318,8 @@ that source. This keeps the queue readable even with no rented GPUs. Put each
 registration in `spool/<tag>/state/current-registration.json`, the two
 heartbeats beside it, and the supervisor output in
 `stage/<tag>/logs/supervisor.log`. Keep the spool for each retired worker
-while its results are retained. Health and queue responses list workers in
-tag order. Each worker has an independent epoch and relay. The queue reports
+while its results are retained. Health and queue responses list the workers heard
+from in the last hour, in tag order. Each worker has an independent epoch and relay. The queue reports
 only outstanding requests. Delayed log disclosure uses the spool containing
 the reservation and request together. A missing worker never implies a loss.
 
@@ -405,14 +392,14 @@ to 100% using the existing allocator; totals below 100% stay unchanged. Future
 rows do not display early, and earnings or historical submission terms do not
 alter the displayed target. A single-source producer without an allocation
 schedule shows 100% for its configured intake database and 0% for other sources.
-Missing configuration or unreadable settings display “target unavailable”.
+Missing configuration, unreadable settings or a joint plan with Ingot show no target.
 `/api/arenas` exposes the result as `target_weight_ppm`; this does not enable
 weights for an arena marked weights-off. For live process tracking, set
 `weight_producer_pidfile` to the active service manager's absolute PID-file path.
 On every refresh the dashboard resolves that PID's current `--config` argument;
 this takes precedence over the fixed `weight_producer_config` path and follows
 producer restarts or configuration relocations without a dashboard restart.
-A stopped producer or unreadable PID/command displays “target unavailable”;
+A stopped producer or unreadable PID/command shows no target;
 it never falls back to a stale fixed configuration. If the service is deleted
 and recreated with a different PID-file path, update the dashboard setting.
 The header shows its last successful target check and the 15-second refresh

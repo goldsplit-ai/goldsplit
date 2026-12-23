@@ -25,7 +25,7 @@ def checkpoint_for_engine(engine: str) -> dict | None:
 
 
 def submission_baseline(con: sqlite3.Connection, reservation_id: str, target_id: str, *, bars=None) -> dict[str, Any]:
-    """Describe the baseline a submission is measured on and the best retained result on it."""
+    """Describe the baseline a submission is measured on and what it must reach to earn."""
     from dashboard.winners import reward_bars
 
     candidate = con.execute(
@@ -62,8 +62,8 @@ def submission_baseline(con: sqlite3.Connection, reservation_id: str, target_id:
         "checkpoint": checkpoint_for_engine(manifest.get("base_engine_digest") or ""),
         "evaluated": evaluated, "assigned": assigned, "artifact_digest": artifact, "reservation_id": None,
         "stack_digest": stack, "tree_digest": raw.get("incumbent_tree_digest") or "", "arena_digest": arena,
-        # Pay compares a PASS with the best retained PASS on its own baseline, never with the crown lineage.
-        "reward_bar": (reward_bars(con) if bars is None else bars).get((arena, stack)),
+        # Pay compares a PASS with the best earlier paid PASS in its record, never with the crown lineage.
+        "reward_bar": (bars or reward_bars(con))(reservation_id, arena, stack),
     }
     if artifact and _has_table(con, "target_lineage_nodes"):
         reservation = con.execute(
