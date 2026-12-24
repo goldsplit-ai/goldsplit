@@ -170,6 +170,7 @@
  "goldsplit.integrations.sglang_weights": {"all":null,"exceptions":[],"public":["ADDRESS","install"]},
  "goldsplit.integrations.vllm_cache_audit": {"all":null,"exceptions":[],"public":["CacheAudit","install","wanted"]},
  "goldsplit.integrations.vllm_engine": {"all":null,"exceptions":[],"public":["VllmEngineAdapter","VllmTokenizerManager","eager_audit_vllm_kwargs","translate_engine_kwargs"]},
+ "goldsplit.integrations.vllm_gdn_audit": {"all":null,"exceptions":[],"public":["SpeculativeStates","supports"]},
  "goldsplit.integrations.vllm_plugin": {"all":null,"exceptions":[],"public":["bind_vllm_model","make_vllm_node_dispatcher","reconcile_specialized_decode","register"]},
  "goldsplit.integrations.vllm_scheduler": {"all":null,"exceptions":[],"public":["make_goldsplit_scheduler_class"]},
  "goldsplit.integrations.vllm_seeded": {"all":null,"exceptions":[],"public":["TOP_P_ENV","accept","check_request","install","teacher_picks"]},

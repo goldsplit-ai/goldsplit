@@ -24,11 +24,17 @@ def _claims_draft_layer(tree: MaterializedEngineTree, model: Path) -> bool:
 
 
 def worker_policy_files(
-    tree: MaterializedEngineTree, model: Path, worker_destination: str, error: type[Exception], *, native_router=False,
+    tree: MaterializedEngineTree, model: Path, worker_destination: str, error: type[Exception], *,
+    native_router=False, vllm_audit=False,
 ) -> tuple[list[str], dict[str, str]]:
     """Bind the commissioned policy files that this engine will actually import inside the image."""
     worker = Path(__file__).with_name("engine_worker.py")
     files = [(worker, worker_destination, "GOLDSPLIT_CONTROLLER_ENGINE_WORKER_SHA256")]
+    if vllm_audit:
+        for name in ("vllm_plugin", "vllm_gdn_audit"):
+            module = Path("integrations") / (name + ".py")
+            files.append((worker.parents[1] / module, str(Path(worker_destination).parents[1] / module),
+                          f"GOLDSPLIT_CONTROLLER_{name.upper()}_SHA256"))
     if native_router:
         for name in ("pd_engine", "oci_engine_options"):
             filename = name + ".py"

@@ -704,6 +704,7 @@ def build_runtime_argv(
     runtime: OCIRuntimeResourcePolicy,
     session_protocol: str = "ordinary",
     native_router: bool = False,
+    vllm_audit: bool = False,
 ) -> tuple[str, ...]:
     """Construct the exact runtime argv from trusted, already-reopened inputs."""
     if session_protocol not in {"ordinary", "reference"}:
@@ -716,7 +717,8 @@ def build_runtime_argv(
         f"{publication.build_spec_digest}"
     )
     policy_mounts, policy_digests = worker_policy_files(
-        resolved.materialized_tree, model_root, CONTAINER_ENGINE_WORKER_POLICY, OCIBackendError, native_router=native_router)
+        resolved.materialized_tree, model_root, CONTAINER_ENGINE_WORKER_POLICY, OCIBackendError,
+        native_router=native_router, vllm_audit=vllm_audit)
     site_bootstrap = Path(__file__).with_name("oci_site")
     environment = {
         **policy_digests,
@@ -1218,6 +1220,7 @@ class OCIEngineExecutor:
         session_protocol: str,
         native_router: bool,
         run: Callable[[AttachedSessionTransport, float, str, tuple], object],
+        vllm_audit: bool = False,
         gpu_ids: tuple[int, ...] | None = None,
     ) -> _RawRuntimeExecution:
         """Own the common prebuild/lease/mount/teardown shell for ordinary and T; drains cover ``gpu_ids``."""
@@ -1236,12 +1239,8 @@ class OCIEngineExecutor:
             expected_publication_digest=prebuild.publication.publication_digest,
             limits=self.config.native_limits,
         )
-        if session_protocol == "reference" and not _reference_publication_is_control_only(
-            publication
-        ):
-            raise OCIBackendError(
-                "stock-launched session exposes candidate native artifacts"
-            )
+        if session_protocol == "reference" and not _reference_publication_is_control_only(publication):
+            raise OCIBackendError("stock-launched session exposes candidate native artifacts")
         _validate_mount_roots(
             model_root,
             resolved.materialized_tree_root,
@@ -1312,11 +1311,9 @@ class OCIEngineExecutor:
                 cache_root=cache_root,
                 seccomp_path=seccomp_copy,
                 runtime=self.config.runtime,
-                session_protocol=session_protocol, native_router=native_router,
+                session_protocol=session_protocol, native_router=native_router, vllm_audit=vllm_audit,
             )
-            argv_digest = hashlib.sha256(
-                json.dumps(argv, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
+            argv_digest = hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode("utf-8")).hexdigest()
             reserve = float(self.device_policy.drain_timeout_s)
             remaining = _remaining(
                 absolute, clock=self.manager.clock, stage="runtime session"
@@ -1460,6 +1457,8 @@ class OCIEngineExecutor:
                 preflight=preflight,
                 model_root=model_root,
                 session_protocol="ordinary",
+                vllm_audit=plan.audit_policy is not None and
+                    (plan.engine_config.engine_env or {}).get("GOLDSPLIT_ENGINE_BACKEND", "").strip().lower() == "vllm",
                 native_router=bool(plan.engine_config.engine_kwargs.get("pd_prefill", {}).get("routing_policy")),
                 run=run,
                 gpu_ids=engine_gpu_ids,
