@@ -266,7 +266,7 @@ def _index_pages(raw, *, page: int):
     return dequantize_mxfp4_e8m0(keys, scales, torch.float32)
 
 
-def _state_rows(module) -> list[tuple]:
+def _state_rows(module, *, gdn=None) -> list[tuple]:
     """Engine-owned state rows an eager call of ``module`` may write, as ``(buffer, index, graded format)``.
 
     ``index`` is a tuple of row tensors for ``buffer[index]``: the image's caches
@@ -320,6 +320,11 @@ def _state_rows(module) -> list[tuple]:
                 continue
             index = (live(torch.cat([t.reshape(-1) for t in found])),)
             rows += [(state, index, state.dtype) for state in cache if state.numel()]
+            if gdn is not None and getattr(m, "recoverssm_records", None) is None:
+                from goldsplit.integrations.vllm_gdn_audit import supports
+
+                if supports(cache, md):
+                    gdn[id(cache[1])] = md
             records = getattr(m, "recoverssm_records", None)
             if records is not None and getattr(md, "num_spec_decodes", 0):
                 rows += [(t, (torch.arange(t.shape[0], device=t.device),), t.dtype)
@@ -442,6 +447,7 @@ def make_vllm_node_dispatcher(
     _miss = object()
     reported = False
     node_key = node_name or slot
+    stock_history = {}
     tensor_cls = torch.Tensor
     invoking_get = _receipts._INVOKING.get
     invoke_fn = _receipts.invoke
@@ -472,19 +478,30 @@ def make_vllm_node_dispatcher(
                 raise failure
             handed = _once(_tensors((args, kwargs), []))
             before = [t.clone() for t in handed]
-            # Stock and the twin each start from the state the call found, and so does
-            # the candidate: a KDA layer reads the recurrent rows it updates.
-            rows = _state_rows(module)
+            # A GDN verification can leave updates in scratch pages. In a
+            # fully sampled audit both stock calls have their own prior state.
+            gdn, replay = {}, {}
+            rows = _state_rows(module, gdn=gdn)
+            if gdn and audit_state["rate"] == 1.0 and kwargs.get("positions") is not None:
+                from goldsplit.integrations.vllm_gdn_audit import SpeculativeStates
+
+                for buffer, index, _ in rows:
+                    key = id(buffer)
+                    if key in gdn:
+                        replay[key] = SpeculativeStates(buffer, gdn[key], kwargs["positions"],
+                                                        stock_history.setdefault(key, {}), index[0])
             pieces = [_row_pieces(buffer, index) for buffer, index, _ in rows]
             # More than one piece waits on the host (sglang_nodes._references).
             saved = [[buffer[p] if len(ps) < 2 else _host_piece(buffer[p]) for p in ps]
                      for (buffer, _, _), ps in zip(rows, pieces)]
 
             def run_stock_ref(keep):
-                out = _audit.capture_reference(
-                    slot, lambda: _once(_tensors(stock(*args, **kwargs), [], fields=True))
-                )
                 try:
+                    for state in replay.values():
+                        state.seed()
+                    out = _audit.capture_reference(
+                        slot, lambda: _once(_tensors(stock(*args, **kwargs), [], fields=True))
+                    )
                     return None if out is None else keep(out)
                 finally:
                     for tensor, held in zip(handed, before):
@@ -494,13 +511,17 @@ def make_vllm_node_dispatcher(
                         for p, part in zip(ps, parts):
                             buffer.index_put_(p, part.to(buffer.device))
 
-            def graded(outputs):
+            def graded(outputs, *, candidate=False):
                 """Row errors of a result and of the live state rows against stock's."""
                 if len(outputs) != len(expected[0]):
                     raise ValueError("the result does not have stock's tensor structure")
                 found = [_row_errors(a.detach(), e, 0) for a, e in zip(outputs, expected[0])]
-                for (buffer, _, held), ps, answer in zip(rows, pieces, expected[1]):
-                    parts = [_row_errors(state_values(buffer[p], held), e.to(buffer.device), 0)
+                for (buffer, index, held), ps, answer in zip(rows, pieces, expected[1]):
+                    state = replay.get(id(buffer)) if candidate else None
+                    if state is not None:
+                        state.observe(index[0], answer)
+                    parts = [_row_errors(state.values(p[0]) if state is not None else state_values(buffer[p], held),
+                                         e.to(buffer.device), 0)
                              for p, e in zip(ps, answer)]
                     found.append(torch.cat(parts) if parts else torch.empty(0))
                 return found
@@ -545,7 +566,7 @@ def make_vllm_node_dispatcher(
         result = invoke_fn(slot, entry, target, *args, kwargs=kwargs or None)
         if expected is not None and twin is not None:
             try:
-                actual = graded(_once(_tensors(result, [], fields=True)))
+                actual = graded(_once(_tensors(result, [], fields=True)), candidate=True)
                 grade = _grade(slot, id(module), actual, twin, node_name=node_key)
                 if grade is not None and grade[0] < _ROW_BAR and not reported:
                     logger.error(
