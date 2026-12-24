@@ -35,7 +35,7 @@ def _updates(n, width):
     return key, delta, buf.view(torch.bfloat16).flatten(1)
 
 
-@pytest.mark.parametrize("bad", ["", "updates", "outputs", "convolution", "ordinary", "no-state"])
+@pytest.mark.parametrize("bad", ["", "mrope", "updates", "outputs", "convolution", "ordinary", "no-state"])
 def test_prefixes_and_following_acceptance(monkeypatch, tmp_path, bad):
     """Incorrect updates must fail even if the current layer returned perfect outputs."""
     n, width = 8, 4
@@ -90,10 +90,14 @@ def test_prefixes_and_following_acceptance(monkeypatch, tmp_path, bad):
     reg.enable()
     run = make_vllm_node_dispatcher(slot, mod, stock, [], registry=reg)
     x = torch.ones(n * width, 2)
-    run(x, positions=first.repeat_interleave(width))
+    def positions(offset):
+        tokens = offset.repeat_interleave(width)
+        return tokens.unsqueeze(0).expand(3, -1) if bad == "mrope" else tokens
+
+    run(x, positions=positions(first))
     stats = audit._stats[slot]
-    assert bool(stats["violations"]) == (bad not in ("", "ordinary"))
-    if bad:
+    assert bool(stats["violations"]) == (bad not in ("", "mrope", "ordinary"))
+    if bad not in ("", "mrope"):
         return
     # Reorder all requests, accept every possible length, leave the miner's
     # packed bytes intact for its next call.
@@ -105,13 +109,13 @@ def test_prefixes_and_following_acceptance(monkeypatch, tmp_path, bad):
     base = base.bfloat16().float().flip(0)
     md.num_accepted_tokens = accepted.flip(0)
     md.spec_state_indices_tensor = slots.flip(0)
-    run(x, positions=(first + accepted).flip(0).repeat_interleave(width))
+    run(x, positions=positions((first + accepted).flip(0)))
     assert torch.equal(starts[2], base) and torch.equal(starts[3], base)
     assert not stats["violations"] and not stats["compare_errors"]
     # Reusing the same blocks for unrelated prompt positions must discard the shadow.
     state.zero_()
     base.zero_()
-    run(x, positions=torch.zeros(n * width, dtype=torch.long))
+    run(x, positions=positions(torch.zeros_like(first)))
     assert not starts[-1].any()
 
 
