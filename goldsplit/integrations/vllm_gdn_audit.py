@@ -50,7 +50,9 @@ class SpeculativeStates:
             first = begins[:-1][active]
             if metadata.spec_token_indx is not None:
                 first = metadata.spec_token_indx[first].long()
-            starts = positions[first]
+            # M-RoPE passes [axes, tokens]. The first axis advances with text.
+            tokens = positions[0] if positions.ndim == 2 else positions
+            starts = tokens[first]
             accepted = metadata.num_accepted_tokens[:count]
             for row, start, length, take in zip(slots[active].tolist(), starts.tolist(), lengths[active].tolist(),
                                                  accepted[active].tolist(), strict=True):
