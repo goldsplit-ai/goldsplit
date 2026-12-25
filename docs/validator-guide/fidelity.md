@@ -46,15 +46,15 @@ PASS    when passing_rows / 256 >= 0.75 on every compared call (zero violations)
     the candidate, and grades outputs + live state rows under the `0.75` bar. Deterministic
     ops therefore rely on the sealed `row_floor_ppm` (e.g. `150_000` on Qwen4).
 
-    A fully sampled vLLM Gated DeltaNet audit checks the state after **each possible
-    accepted prefix**. The two-buffer BF16 layout can store a base matrix and packed
-    rank-one updates in speculative pages. For a complete set of recognized updates,
-    the validator reconstructs each 128 × 128 matrix in FP32, rounds it to BF16 and
-    compares it with the corresponding stock row. Both stock calls use the saved stock
-    prefix on the next matching request. The candidate retains its own cache bytes.
-    Materialized rows, unrecognized layouts, convolution state, prefill and exported
-    checkpoints keep their usual comparisons. The timing and pristine teacher roles
-    do not load the audit overlay.
+    A fully sampled vLLM Gated DeltaNet audit tracks **validator-owned stock state**
+    across speculative decode steps without coupling to any candidate scratch format.
+    Interior speculative scratch pages within a Mamba block may use any private layout
+    (full matrices, rank-one logs, deferred flushes, or side storage); both stock calls
+    seed from stock history on continuing requests while the candidate keeps its own
+    bytes. Layer outputs, convolution state, prefill/non-speculative rows, exported
+    checkpoints, and active block-boundary slots are compared physically against stock.
+    Speculative arenas seal `audit_max_new_tokens > 2` to exercise multi-step carry-over.
+    The timing and pristine teacher roles do not load the audit overlay.
 
 === "SGLang"
 

@@ -470,14 +470,14 @@ def test_policy24_seal_quality_noise_and_render_operator_rewrites(tmp_path: Path
         "api_prices": {"input_per_m": "0.15", "cached_input_per_m": "0.015", "output_per_m": "0.5"},
         "service_contract": {"decode_floor_tps": "100", "ttft_bound_s": "2", "attainment": "0.8", "max_itl_s": "0.5"},
         "tokens_per_prompt": 1024, "tokenizer_asset": "tokenizer-inkling2mini", "model_in_ram": False,
-        "owner": "inkling2mini-node", "audit_control_delta_digests": ["a" * 64],
+        "owner": "inkling2mini-node", "audit_control_delta_digests": ["a" * 64], "audit_max_new_tokens": 16,
         "node": {"name": "8-GPU H200 pod", "architecture": "sm90", "topology_class": "nvlink-sxm5",
                  "scheduler_starts": [32, 20, 3, 39, 87, 54, 77, 68],
                  "helper_starts": [42, 41, 43, 37, 78, 80, 82, 86],
                  "client_cpus": {"0,1": [2, 21], "2,3": [47, 40], "4,5": [85, 81], "6,7": [88, 89]}},
     }))
     loaded = ro.load_operator(op_path)
-    assert loaded["speed_policy_version"] == 24 and loaded["temperature"] == 1
+    assert loaded["speed_policy_version"] == 24 and loaded["temperature"] == 1 and loaded["audit_max_new_tokens"] == 16
     del loaded["decode_floors"]
     op_path.write_text(json.dumps(loaded))
     with pytest.raises(SystemExit, match="require decode_floors"):
