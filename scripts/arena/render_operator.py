@@ -43,16 +43,16 @@ KEYS = {"schema", "arena_id", "slug", "model_profile_key", "tensor_parallel_size
 # each load until active sessions fall below this share of it, sealed with decode_floors; bar_futility: true ends a
 # stage whose first lifetime reads more than the packet's futility margin below the payment bar;
 # pause_order: true releases replay turns in the order of the trace's recorded pauses, absent for arrival on completion;
-# audit_sample_rate_ppm: the share of node calls the eager audit replays and grades, absent when it grades every call;
+# audit_sample_rate_ppm / audit_max_new_tokens: eager Audit A call share (default 1e6) and token cap (default 2);
 # cold_span: true starts each load's steady span at the host's cold-round release, sealed with steady_span;
 # quality_every_load: true draws the quality controls from every load's first window, not only the top load's;
 # pause_load: true lets the requests in flight follow the trace's recorded pauses around each load (with pause_order);
 # target: the one target the prompt authority registers, engine_weights where entries may carry weights, else absent.
 OPTIONAL_KEYS = {"decode_floors", "decode_p10_floors", "replay_windows", "audit_row_floor_ppm", "load_margin",
                  "replay_warm_windows", "steady_span", "quality", "speed_policy_version", "bar_futility",
-                 "pause_order", "audit_sample_rate_ppm", "cold_span", "quality_every_load", "flush_each_load",
-                 "load_sessions", "feedback_turns", "itl_bound_s", "api_prices", "service_contract", "temperature",
-                 "pause_load", "replay_max_work_seconds", "target", "drain_ratio"}
+                 "pause_order", "audit_sample_rate_ppm", "audit_max_new_tokens", "cold_span", "quality_every_load",
+                 "flush_each_load", "load_sessions", "feedback_turns", "itl_bound_s", "api_prices",
+                 "service_contract", "temperature", "pause_load", "replay_max_work_seconds", "target", "drain_ratio"}
 # architecture and topology_class: the GPU's sm target and NVLink class the deployment profile seals (sm103 and
 # nvlink-sxm6 on the B300 pods, sm90 and nvlink-sxm5 on H200).
 NODE_KEYS = {"name", "scheduler_starts", "helper_starts", "client_cpus", "architecture", "topology_class"}
@@ -196,7 +196,7 @@ def load_operator(path: Path) -> dict:
     controls = operator["audit_control_delta_digests"]
     if controls != sorted(set(controls)) or not all(re.fullmatch(r"[0-9a-f]{64}", d) for d in controls):
         raise SystemExit(f"{path}: audit_control_delta_digests must be sorted, distinct, lowercase sha256 hex")
-    for key, top, default in (("audit_row_floor_ppm", 400_000, 20_000), ("audit_sample_rate_ppm", 1_000_000, 1_000_000)):
+    for key, top, default in (("audit_row_floor_ppm", 400_000, 20_000), ("audit_sample_rate_ppm", 1_000_000, 1_000_000), ("audit_max_new_tokens", 1024, 2)):
         if (value := operator.get(key)) is not None and (type(value) is not int or not 0 < value <= top or value == default):
             raise SystemExit(f"{path}: {key} is an integer in (0, {top}], absent at the {default} default")
     return operator
@@ -380,7 +380,7 @@ def main() -> None:
         text = bind_parent(text, *parent)
     # The registered audit controls are the arena's own bundles (a wrong control for this model's node address):
     # their digests replace the previous arena's in the sealed policy, as the replay load does.
-    sealed = [(key, operator[key]) for key in ("audit_row_floor_ppm", "audit_sample_rate_ppm") if operator.get(key)]
+    sealed = [(k, operator[k]) for k in ("audit_row_floor_ppm", "audit_sample_rate_ppm", "audit_max_new_tokens") if operator.get(k)]
     controls = lambda match: "".join((*(f'{match["indent"]}"{key}": {value},\n' for key, value in sealed),
                                       f'{match["indent"]}"audit_control_delta_digests": [\n',
                                       *(f'{match["indent"]}    "{digest}",\n'
