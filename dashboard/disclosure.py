@@ -1,4 +1,7 @@
-"""Delay dashboard source disclosure until eight hours after evaluation."""
+"""Delay dashboard source disclosure until eight hours after evaluation.
+
+A crash's one-line error (``crash``) is not delayed; the traceback and the raw log are.
+"""
 
 from __future__ import annotations
 

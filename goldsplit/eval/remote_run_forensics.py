@@ -51,7 +51,7 @@ def _write_all(descriptor: int, payload: bytes) -> None:
 
 def component_for_path(path: str) -> str:
     normalized = path.replace("\\", "/")
-    if "/swap-intake/" in normalized or "/candidate-publications/" in normalized:
+    if any(root in normalized for root in ("/swap-intake/", "/candidate-publications/", "/engine-tree/goldsplit_c_")):
         return "miner_bundle"
     if any(
         marker in normalized
@@ -414,14 +414,14 @@ _SUMMARY_LOCK = Lock()
 @lru_cache(maxsize=128)
 def _worker_log_summary(result_root: Path, result_json: str) -> dict[str, Any] | None:
     """Retain only the explanation of an immutable result, never its large raw log."""
-    from goldsplit.eval.explain import worker_log_lines
+    from goldsplit.eval.explain import crash_report, worker_log_lines
 
     result = json.loads(result_json)
     worker_log = reopen_worker_log(result_root, result)
     if worker_log is None:
         return None
     artifact = next(row for row in result["artifacts"] if row["role"] == "worker_log")
-    return {"explanation": worker_log_lines(worker_log),
+    return {"explanation": worker_log_lines(worker_log), "crash": crash_report(worker_log),
             "retention": worker_log_retention(worker_log),
             "sha256": artifact["sha256"], "size": artifact["size"]}
 

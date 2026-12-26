@@ -171,7 +171,7 @@ def test_an_operator_answers_miners_from_the_live_stores_and_restores_them_elsew
     report = _cli("chain-miner-report", "--intake-db", str(db), "--miner-hotkey", "miner-raised",
                   "--evidence-root", str(root / "validator" / "evidence"), "--remote-spool-root", str(root / "spool"))
     assert "outcome: FAIL (fail_disposition)  reason: candidate_exception" in report, report
-    assert "what happened: A typed rank receipt proves the selected candidate raised." in report
+    assert "what happened: The bundle crashed the engine." in report
     assert "VERDICT  your kernel raised an exception" in report and RAISED in report
     assert f"remote request {raised[:16]}: completed" in report and "retained worker log:" in report
     assert "RAISED                     kernels/forward.py:3 in forward raised RuntimeError" in report

@@ -35,6 +35,11 @@ _OBSERVED_IN_PRODUCTION = (
     # Shown bare to miners on 2026-09-16, 09-17 and 09-18, with no explanation.
     "slot_audit_failed",
     "audit_not_covered",
+    # Shown bare until 2026-12-26.
+    "candidate_exception",
+    "invalid_payload",
+    "quality_regression",
+    "Operator FAIL (owner ruling 2026-12-26): the GPU hit an illegal instruction",
 )
 
 

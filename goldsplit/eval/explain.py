@@ -43,12 +43,25 @@ _TRACE_FRAME = re.compile(
     re.MULTILINE,
 )
 _CANDIDATE_FRAME = re.compile(
-    r"/swap-intake/(?P<bundle>[0-9a-f]{64})/(?P<source>[^\"\n]+)"
+    r"/(?:swap-intake/|engine-tree/goldsplit_c_)(?P<bundle>[0-9a-f]{64})/(?P<source>[^\"\n]+)"
 )
 _TRACE_ERROR = re.compile(
-    r"^(?P<kind>[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):\s+(?P<message>[^\n]+)$",
+    r"^(?P<kind>[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))(?::\s+(?P<message>[^\n]+))?$",
     re.MULTILINE,
 )
+#: vLLM tags every traceback line it logs. On 2026-12-24 four crashes showed miners no error because of it.
+_ENGINE_LOG_TAG = re.compile(r"^\(\w+ pid=\d+\) [A-Z]+ [\d-]+ [\d:]+ \[[^\]\n]+\] ?", re.MULTILINE)
+#: An engine's own report that some earlier traceback killed it.
+_ENGINE_DEATH = re.compile(r"EngineDeadError|EngineCore encountered|initialization failed\. See root cause")
+#: What a CUDA fault means. The GPU reports one after the launch that caused it, at whatever touches the GPU next.
+_GPU_FAULTS = {
+    "illegal instruction": "A GPU kernel contained an instruction the GPU cannot run.",
+    "illegal memory access": "A GPU kernel read or wrote memory outside its buffers.",
+    "illegal address": "A GPU kernel read or wrote memory outside its buffers.",
+    "misaligned address": "A GPU kernel used a misaligned memory address.",
+    "device-side assert": "A check inside a GPU kernel failed.",
+    "launch timed out": "A GPU kernel never finished.",
+}
 
 #: What a baseline run is called unless the product's incumbent carries crowned kernels.
 _STOCK = "SGLang alone"
@@ -350,9 +363,8 @@ def explain(product: object, *, stderr: object = None) -> list[str]:
 
 
 def _trace_path(path: str, bundle: str) -> str:
-    candidate = f"/swap-intake/{bundle}/"
-    if candidate in path:
-        return path.split(candidate, 1)[1]
+    if bundle and f"{bundle}/" in path:
+        return path.split(f"{bundle}/", 1)[1]
     for marker in ("/site-packages/", "/dist-packages/", "/sglang/python/"):
         if marker in path:
             return path.split(marker, 1)[1]
@@ -376,7 +388,7 @@ def failure_lines(stderr: object) -> list[str]:
         error = _TRACE_ERROR.search(stderr, frame.end(), segment_end)
         if error is None:
             continue
-        message = error.group("message")
+        message = error.group("message") or ""
         summary = message.split(" GPU ", 1)[0]
         key = (
             candidate.group("bundle"),
@@ -444,35 +456,57 @@ def traceback_lines(stderr: object) -> list[str]:
 
     from goldsplit.eval.remote_run_forensics import component_for_path
 
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode("utf-8", "replace")
-    if not isinstance(stderr, str):
-        return []
     lines: list[str] = []
-    seen: set[tuple] = set()
-    for segment in stderr.split("Traceback (most recent call last):")[1:]:
-        frames = tuple(
-            (frame.group("path"), int(frame.group("line")), frame.group("call").strip())
-            for frame in _TRACE_FRAME.finditer(segment)
-        )
-        errors = tuple(_TRACE_ERROR.finditer(segment))
-        if not frames or not errors:
-            continue
-        error = errors[-1]
-        key = (*frames, error.group("kind"), error.group("message"))
-        if key in seen:
-            continue
-        seen.add(key)
-        component = component_for_path(frames[-1][0])
-        lines.append(
-            f"  {'TRACEBACK':<26s} {component}: {error.group('kind')}: "
-            f"{error.group('message')}"
-        )
+    for frames, error in _tracebacks(stderr):
+        lines.append(f"  {'TRACEBACK':<26s} {component_for_path(frames[-1][0])}: {error}")
         lines.extend(
             f"    {component_for_path(path)} {path}:{line} in {call}"
             for path, line, call in frames
         )
     return lines
+
+
+def _tracebacks(stderr: object) -> list[tuple[tuple, str]]:
+    """Return each distinct traceback's frames and error, whether Python printed it or the engine logged it."""
+
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    if not isinstance(stderr, str) or "Traceback (most recent call last):" not in stderr:
+        return []
+    found: dict[tuple[tuple, str], None] = {}
+    for segment in _ENGINE_LOG_TAG.sub("", stderr).split("Traceback (most recent call last):")[1:]:
+        frames = tuple(_TRACE_FRAME.finditer(segment))
+        error = frames and _TRACE_ERROR.search(segment, frames[-1].end())
+        if error:
+            message = (error.group("message") or "").strip()
+            found[tuple((frame.group("path"), int(frame.group("line")), frame.group("call").strip()) for frame in frames),
+                  error.group("kind") + (f": {message}" if message else "")] = None
+    return list(found)
+
+
+def crash_report(value: object) -> dict[str, str] | None:
+    """Name the error that ended an engine and where it surfaced: one line, readable without the raw log.
+
+    The dashboard shows this before the raw log opens, so it carries no source lines and quotes at most
+    200 characters of an error text the bundle may have written itself.
+    """
+
+    streams = value.get("oci_streams") if isinstance(value, dict) else None
+    found = [row for stream in streams or [] if isinstance(stream, dict)
+             for row in _tracebacks(base64.b64decode(stream.get("payload_base64") or ""))]
+    if not found:
+        return None
+    frames, error = next((row for row in found if not _ENGINE_DEATH.search(row[1])), found[0])
+    path, line, _ = next((frame for frame in reversed(frames) if _CANDIDATE_FRAME.search(frame[0])), None) or next(
+        (frame for frame in reversed(frames) if "/vllm/" in frame[0] or "/sglang/" in frame[0]), frames[-1])
+    bundle = _CANDIDATE_FRAME.search(path)
+    fault = next((text for name, text in _GPU_FAULTS.items() if name in error), "")
+    return {
+        "error": error[:200],
+        "meaning": fault + " The GPU reports this late, so this line is where it was noticed, and the kernel at fault"
+        " may have run earlier." if fault else "A check in the code failed." if error == "AssertionError" else "",
+        "where": f"{'bundle' if bundle else 'engine'}: {bundle.group('source') if bundle else _trace_path(path, '')}:{line}",
+    }
 
 
 def worker_log_lines(value: object) -> list[str]:
@@ -735,6 +769,7 @@ def execution_lines(ranks: tuple[RankExecution, ...] | list[RankExecution]) -> l
 __all__ = [
     "candidate_failure_lines",
     "config_lines",
+    "crash_report",
     "execution_lines",
     "explain",
     "failure_lines",
