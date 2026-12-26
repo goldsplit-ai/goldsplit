@@ -23,6 +23,12 @@ def _claims_draft_layer(tree: MaterializedEngineTree, model: Path) -> bool:
     )
 
 
+def _claims_draft_head(tree: MaterializedEngineTree) -> bool:
+    """The vLLM drafter's output head binds through this tree's adapter alone: the graded image's copy predates it."""
+    return tree.runtime_manifest is not None and any(
+        op.slot == "model.mtp.logits_processor" for op in load_manifest(tree.root).ops)
+
+
 def worker_policy_files(
     tree: MaterializedEngineTree, model: Path, worker_destination: str, error: type[Exception], *,
     native_router=False, vllm_audit=False,
@@ -30,7 +36,7 @@ def worker_policy_files(
     """Bind the commissioned policy files that this engine will actually import inside the image."""
     worker = Path(__file__).with_name("engine_worker.py")
     files = [(worker, worker_destination, "GOLDSPLIT_CONTROLLER_ENGINE_WORKER_SHA256")]
-    if vllm_audit:
+    if vllm_audit or _claims_draft_head(tree):
         for name in ("vllm_plugin", "vllm_gdn_audit"):
             module = Path("integrations") / (name + ".py")
             files.append((worker.parents[1] / module, str(Path(worker_destination).parents[1] / module),
