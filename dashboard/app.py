@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 
 from dashboard.forensics import (
     DashboardForensicsError,
-    retained_speed, submission_forensics,
+    retained_speed, submission_crash, submission_forensics,
     submission_qualifications,
 )
 from dashboard.enrichment import Enrichment
@@ -282,10 +282,12 @@ def submission_row(r: dict[str, Any]) -> dict[str, Any]:
         "status": r["status"],
         "decision": r.get("decision") or "",
         "reason": r.get("reason") or "",
-        "admission_notice": (_guidance(r["reason"]) if r.get("reason") ==
-                             "baseline_closed_at_submission" and r.get("decision") == "NO_DECISION" else None),
+        "guidance": _guidance(r.get("reason")),
+        "crash": (submission_crash(value("SPOOL", SPOOL), r["reservation_id"], r.get("target_id") or "")
+                  if r["status"] == "held" or str(r.get("reason") or "").startswith(("candidate_exception", "Operator FAIL")) else None),
         "invalid_reason": r.get("invalid_reason") or "",
         "hotkey": r["hotkey"],
+        "uid": value("ENRICHER", ENRICHER).hotkey_info(r["hotkey"]).get("uid"),
         "hotkey_links": links_for_address(r["hotkey"]),
         "content_hash": r["content_hash"],
         "target_id": r.get("target_id") or "",
@@ -403,14 +405,9 @@ def overview() -> dict[str, Any]:
     for key in (*ACTIVE_STATUSES, *TERMINAL_STATUSES, "held", "no_decision"):
         counts.setdefault(key, 0)
 
-    fail_reasons = [{"reason": r, "n": reasons[r]} for r in
+    fail_reasons = [{"reason": r, "n": reasons[r], "cause": (_guidance(r) or {}).get("cause")} for r in
                     sorted(reasons, key=lambda r: (reasons[r], r or ""), reverse=True)[:12]]
-    recent = rows(con, """
-        SELECT reservation_id, block, status, decision, target_id
-        FROM reservations WHERE block >= ?
-        ORDER BY block DESC, event_index DESC, event_subindex DESC LIMIT 6
-    """, (cutoff,))
-    settlement = {r["status"]: r["n"] for r in rows(con, """
+    settlement ={r["status"]: r["n"] for r in rows(con, """
         SELECT sc.status, count(*) AS n
         FROM settlement_candidates sc
         JOIN reservations r ON r.reservation_id = sc.reservation_id
@@ -433,7 +430,6 @@ def overview() -> dict[str, Any]:
     active_total = sum(counts.get(s, 0) for s in ACTIVE_STATUSES)
     return {
         "counts": dict(counts),
-        "recent": recent,
         "totals": {
             "submissions": sum(counts.values()),
             "active": active_total,
@@ -497,8 +493,10 @@ def submissions(
     """, (*args, limit, offset))
     shaped = [submission_row(r) for r in data]
     bars = list_results(con, shaped, evidence_roots(con), *current_offer(submissions=True))
+    grading = {row[0] for row in con.execute("SELECT m.reservation_id FROM evaluation_lease_members m "
+                                             "JOIN evaluation_leases l USING(lease_id) WHERE l.state='active' AND m.active=1")}
     for item in shaped:
-        item["uid"] = value("ENRICHER", ENRICHER).hotkey_info(item["hotkey"]).get("uid")
+        item["grading"] = item["reservation_id"] in grading
         item["baseline"] = submission_baseline(con, item["reservation_id"], item["target_id"], bars=bars)
     con.close()
     return {
@@ -588,7 +586,7 @@ def queue() -> dict[str, Any]:
         SELECT el.lease_id, el.generation, el.stage, el.state, el.owner,
                el.claimed_block, el.initial_expires_block, el.expires_block,
                el.completed_block, el.reason,
-               m.reservation_id, r.target_id, r.hotkey, r.status AS reservation_status
+               m.reservation_id, r.target_id, r.hotkey, r.content_hash, r.status AS reservation_status
         FROM evaluation_leases el
         JOIN evaluation_lease_members m ON m.lease_id = el.lease_id AND m.active = 1
         JOIN reservations r ON r.reservation_id = m.reservation_id
@@ -628,6 +626,8 @@ def queue() -> dict[str, Any]:
             "reservation_id": lease["reservation_id"],
             "reservation_status": lease["reservation_status"],
             "hotkey": lease["hotkey"],
+            "uid": value("ENRICHER", ENRICHER).hotkey_info(lease["hotkey"]).get("uid"),
+            "content_hash": lease["content_hash"],
             "target_id": lease["target_id"] or "",
             "target_summary": target_summary(lease["target_id"] or ""),
             "claimed": claimed,

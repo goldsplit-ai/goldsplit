@@ -151,6 +151,13 @@ qualification attempt carries
 replay windows and the retained grade; `speed` is null when no local evidence
 store retains that attempt's artifact, and for an attempt graded by a retired
 batch-cell policy, whose stored lane rates are not rendered. It also reuses the validator's `worker_log` explanation.
+
+The list and the head of the detail say in plain words why a submission failed (`guidance`). For a crash, `crash`
+carries the error, what it means and the file and line where it surfaced, read from the worker log
+(`goldsplit.eval.explain.crash_report`). It shows as soon as the result lands, even without a verdict. It is one line of
+at most 200 characters and quotes no source; the source, the traceback and the raw log still open eight hours after
+the result.
+
 Each request with retained forensics links to
 `/api/submissions/{reservation_id}/forensics/{request_id}.log`. The response is
 built read-only from the hash-verified result and contains the exact

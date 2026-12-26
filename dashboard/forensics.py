@@ -92,8 +92,21 @@ def _submission_forensics(spool_root, reservation_id, *, target_id):
                 item[key] = retained
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 item["qualification_error"] = str(exc)
+        hold, graded = item.get("qualification_hold") or {}, item.get("qualification") or {}
+        if hold or graded.get("reason") == "candidate_exception":
+            told = str(hold.get("failure_message") or "").partition("\n")[0][:200]
+            item["crash"] = (worker_log or {}).get("crash") or (told and {"error": told, "meaning": "", "where": ""}) or None
         items.append(item)
     return items
+
+
+def submission_crash(spool_root: Path, reservation_id: str, target_id: str) -> dict[str, str] | None:
+    """Return the error that ended a submission's last crashed run, for the list and the head of the detail."""
+    try:
+        runs = submission_forensics(spool_root, reservation_id, target_id=target_id)
+    except DashboardForensicsError:
+        return None  # The detail names the unreadable record.
+    return next((run["crash"] for run in reversed(runs) if run.get("crash")), None)
 
 
 def _retained_qualification(
@@ -241,6 +254,7 @@ __all__ = [
     "ForensicsUnavailable",
     "forensics_log",
     "retained_speed",
+    "submission_crash",
     "submission_forensics",
     "submission_qualifications",
 ]

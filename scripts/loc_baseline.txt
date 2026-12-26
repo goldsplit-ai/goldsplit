@@ -3,9 +3,9 @@
 # that needs it; lowering one locks in a deletion. check_loc_ratchet.py
 (root) 1067
 .github 345
-dashboard 4400
-docs 6745
+dashboard 4410
+docs 6749
 examples 900
-goldsplit 91901
+goldsplit 91958
 scripts 4569
-tests 17754
+tests 17839

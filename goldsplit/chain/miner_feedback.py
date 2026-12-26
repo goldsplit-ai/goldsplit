@@ -122,10 +122,9 @@ _GUIDANCE: dict[str, tuple[str, str]] = {
         "and it may be resubmitted.",
     ),
     "remote_qualification_hold": (
-        "Evaluation stopped on validator-side infrastructure, not on anything "
-        "the bundle did.",
-        "This is not attributed to the candidate and is not a FAIL. It may be "
-        "resubmitted.",
+        "The engine stopped, and the grader could not tell whether the bundle or "
+        "the validator caused it.",
+        "This is not a FAIL. The validator reads the error and reruns or decides it.",
     ),
     "hotkey_already_evaluated": (
         "This hotkey already has an evaluated submission.",
@@ -153,8 +152,16 @@ _GUIDANCE.update(
             "Submit your own work; upstream changes are not paid.",
         ),
         "candidate_exception": (
-            "A typed rank receipt proves the selected candidate raised.",
-            "Read the attached failure product and request worker log.",
+            "The bundle crashed the engine.",
+            "Fix the error shown and submit again. The full log opens eight hours after the result.",
+        ),
+        "quality_regression": (
+            "The bundle was fast enough, but its answers were worse than stock's.",
+            "Find the approximation that costs accuracy and compare its outputs with stock's.",
+        ),
+        "invalid_payload": (
+            "The on-chain commitment was not a valid submission, so nothing was fetched or graded.",
+            "Submit with `goldsplit.cli chain-submit`, which writes the commitment in the right form.",
         ),
         "candidate_never_executed": (
             "Every expected rank loaded the slot, but none invoked the candidate.",
@@ -179,6 +186,9 @@ _GUIDANCE.update(
 def _guidance(code: object) -> dict[str, str] | None:
     if not isinstance(code, str) or not code:
         return None
+    if code.startswith("Operator FAIL"):
+        cause = code.partition(": ")[2] or code
+        return {"cause": cause[0].upper() + cause[1:], "next_step": "The operator decided this one by hand. Fix the cause and submit again."}
     key = code if code in _GUIDANCE else code.partition(":")[0]
     entry = _GUIDANCE.get(key)
     if entry is None:

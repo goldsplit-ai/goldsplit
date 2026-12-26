@@ -132,6 +132,11 @@ input[type=text] { min-width: 260px; }
 .performance .metric-note { color: var(--muted); font-size: 12px; margin: 8px 0; }
 .performance td:first-child { white-space: nowrap; }
 .workload-label { margin: 18px 0 6px; font-weight: 600; font-size: 12px; }
+.outcome { margin: 16px 0; padding: 14px 18px; border: 1px solid var(--line); border-left: 4px solid var(--info); border-radius: 8px; background: var(--panel2); }
+.outcome.ok { border-left-color: var(--ok); } .outcome.bad { border-left-color: var(--bad); } .outcome.warn { border-left-color: var(--warn); }
+.outcome h2 { margin: 0 0 6px; } .outcome p { margin: 6px 0; overflow-wrap: anywhere; } .outcome pre { margin: 10px 0 6px; background: var(--bg); }
+.more { margin: 24px 0; } .more summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+td.result { min-width: 230px; max-width: 420px; overflow-wrap: anywhere; }
 .forensics-run { border: 1px solid var(--line); border-radius: 9px; padding: 12px;
   margin: 10px 0; background: var(--bg); }
 .forensics-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -270,7 +275,9 @@ const STATUS_TONE = {
   awaiting_settlement: "info", stale: "warn",
 };
 // "held" is an intake pause on our side, never a verdict: miners see that the submission is still waiting.
-const pill = (s) => `<span class="pill ${STATUS_TONE[s] || "mute"}">${esc(/^held$/i.test(s) ? "waiting" : s || "—")}</span>`;
+const STATUS_WORDS = { reserved: "received", fetching: "downloading", transport_retry: "retrying download", published: "in queue",
+  qualifying: "grading", held: "waiting", HELD: "waiting", HOLD: "waiting", no_decision: "no verdict", qualified: "passed" };
+const pill = (s) => `<span class="pill ${STATUS_TONE[s] || "mute"}">${esc(STATUS_WORDS[s] || s || "—")}</span>`;
 function workerActive(hb) {
   return Boolean(hb.fresh && hb.adapter_alive && hb.active_request_id
     && ["evaluating", "running"].includes(hb.state));
@@ -318,18 +325,6 @@ function arenaState(source = {}) {
     return state("idle", "ok", "The evaluator is online and waiting for work.");
   return state("not ready", "warn", "Worker state: " + (hb.state || "unknown"));
 }
-function baselineSummary(b) {
-  if (!b || (!b.evaluated && !b.assigned))
-    return '<span class="pill mute">not assigned</span>';
-  const artifact = b.artifact_digest
-    ? `<code title="${esc(b.artifact_digest)}">${esc(short(b.artifact_digest, 10))}</code>`
-    : '<code>base engine</code>';
-  const queued = b.assigned && !b.evaluated
-    ? '<span class="pill info">assigned baseline</span> '
-    : "";
-  return `${queued}<div class="small">${artifact}</div>${b.reward_bar ? `<div class="small">to earn <b>${metricGain(b.reward_bar.speedup)}</b></div>
-    <div class="muted small">${b.reward_bar.reservation_id ? "best earlier PASS " + metricGain(b.reward_bar.best_speedup) : "no earlier paid PASS"}</div>` : ""}`;
-}
 
 async function api(path) {
   const url = new URL(path, location.origin);
@@ -371,7 +366,7 @@ async function updateMeta() {
 
 /* ---------------- views ---------------- */
 async function viewOverview() {
-  const o = await api("/api/overview");
+  const [o, latest] = await Promise.all([api("/api/overview"), api("/api/submissions?limit=6"), metrics()]);
   const t = o.totals;
   const days = o.submissions_per_day || [];
   const max = Math.max(1, ...days.map((d) => d.count));
@@ -383,61 +378,44 @@ async function viewOverview() {
       <div class="d">${i % labelStep === 0 ? d.day.slice(5) : ""}</div>
     </div>`).join("");
   const reasons = (o.failure_reasons || []).map((r) => `<tr>
-      <td class="mono small">${esc(short(r.reason || "(no reason)", 70))}</td>
+      <td title="${esc(r.reason)}">${esc(r.cause || r.reason || "No reason recorded")}</td>
       <td>${r.n}<div class="bar"><i style="width:${(r.n / (o.failure_reasons[0].n || 1)) * 100}%"></i></div></td>
     </tr>`);
-  const latest = o.recent.map(s => `<tr class="clickable" onclick="openDetail('${esc(s.reservation_id)}')">
-    <td><a href="${esc(submissionURL(s.reservation_id))}" onclick="event.preventDefault()"><code>${esc(short(s.reservation_id,12))}</code></a></td>
-    <td>${esc(s.target_id || "—")}</td><td>${pill(s.status)} ${esc(s.decision || "")}</td>
-    <td>${s.block.toLocaleString()}</td></tr>`);
   return `
     <h1>Overview</h1>
     <div class="cards">
       ${card(t.submissions, "Submissions")}
       ${card(t.unique_hotkeys, "Miners")}
-      ${card(t.active, "In progress")}
-      ${card(t.active_leases, "Active leases")}
-      ${card(t.qualified, "Qualified", "ok")}
-      ${card(t.held, "Waiting", t.held ? "warn" : "")}
+      ${card(t.active_leases, "Grading now", t.active_leases ? "ok" : "")}
+      ${card(Math.max(0, t.active - t.active_leases), "In queue")}
+      ${card(t.qualified, "Passed", "ok")}
+      ${card(t.failed, "Failed or rejected")}
+      ${t.held ? card(t.held, "Waiting for the operator", "warn") : ""}
     </div>
-    <div class="activity"><section>
     <div class="section-head"><h2>Latest submissions</h2><a href="#submissions" onclick="go('submissions')">View all →</a></div>
-    ${table(["Reservation", "Target", "Status", "Block"], latest, "No submissions yet.")}
+    ${submissionTable(latest.items, "No submissions yet.")}
+    <div class="activity"><section>
+      <div class="section-head"><h2>Why submissions fail</h2></div>${table(["Reason", "Count"], reasons, "None failed.")}
     </section><section>
     <div class="section-head"><h2>Daily submissions</h2><span class="muted small">UTC</span></div>
     <div class="trend">
       ${shown.length ? `<b>${shown.at(-1).count}</b> on ${shown.at(-1).day}` : ""}
       <div class="spark">${spark || '<span class="muted">No dated submissions yet.</span>'}</div>
       ${shown.length ? `<span class="muted small">${shown[0].day} – ${shown.at(-1).day} · peak ${max}</span>` : ""}
-    </div></section></div>
-    <div class="grid2">
-      <div><h2>Status breakdown</h2>
-        ${table(["Status", "Count"], Object.entries(o.counts)
-          .filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])
-          .map(([s, n]) => `<tr><td>${pill(s)}</td><td>${n}</td></tr>`))}
-      </div>
-      <div><h2>Top failure reasons</h2>${table(["Reason", "Count"], reasons)}</div>
-    </div>`;
+    </div></section></div>`;
 }
 
 async function viewQueue() {
   const q = await api("/api/queue");
-  const active = (q.active_leases || []).map((l) => `<tr>
-    <td>${pill(l.stage)}</td>
-    <td><code>${esc(short(l.reservation_id, 12))}</code></td>
-    <td>${esc(l.target_id || "—")}<div class="muted small">${esc(l.target_summary)}</div></td>
-    <td>${key(l.hotkey, { tao_app: "https://www.tao.app/portfolio/" + l.hotkey })}</td>
-    <td>${fmtTime(l.claimed)}<div class="muted small">lease age ${dur(l.running_seconds)}</div></td>
-    <td>${l.remaining_blocks < 0 ? '<span class="pill warn">expired</span>' : `${l.remaining_blocks ?? "—"} blk`}<div class="muted small">${l.remaining_blocks < 0 ? "awaiting recovery" : "renews while it runs"}</div></td>
-    <td>gen ${l.generation} ${pill(l.reservation_status)}</td></tr>`);
-  const pending = (q.pending || []).map((s) => `<tr class="clickable" onclick="openDetail('${s.reservation_id}')">
-    <td>${s.queue_position}</td>
-    <td><code>${esc(short(s.reservation_id, 12))}</code></td>
-    <td>${pill(s.status)}</td>
-    <td>${esc(s.target_id || "—")}<div class="small"><span class="pill info">${esc(s.competition)}</span></div></td>
-    <td>${key(s.hotkey, s.hotkey_links)}</td>
-    <td>${fmtTime(s.submitted)}<div class="muted small">waiting ${dur(s.waiting_seconds)}</div></td>
-    <td class="small muted">${esc(short(s.reason, 46))}</td></tr>`);
+  const grading = new Set((q.active_leases || []).map((l) => l.reservation_id));
+  const waiting = (q.pending || []).filter((s) => !grading.has(s.reservation_id));
+  const active = (q.active_leases || []).map((l) => `<tr class="clickable" onclick="openDetail('${esc(l.reservation_id)}')">
+    <td><b>${l.uid ?? "—"}</b></td><td><code>${esc(short(l.content_hash, 8))}</code></td>
+    <td>${fmtTime(l.claimed)}</td><td>${dur(l.running_seconds)}</td>
+    <td>${l.remaining_blocks < 0 ? '<span class="pill warn">expired, awaiting recovery</span>' : `${l.remaining_blocks ?? "—"} blocks <span class="muted small">renews while it runs</span>`}</td></tr>`);
+  const pending = waiting.map((s, i) => `<tr class="clickable" onclick="openDetail('${esc(s.reservation_id)}')">
+    <td>${i + 1}</td><td><b>${s.uid ?? "—"}</b></td><td><code>${esc(short(s.content_hash, 8))}</code></td><td>${pill(s.status)}</td>
+    <td>${fmtTime(s.submitted)}</td><td>${dur(s.waiting_seconds)}</td></tr>`);
   const gpu = (q.gpu_requests || []).map((r) => `<tr>
     <td><code>${esc(r.request_id)}</code>${q.workers ? " · worker " + r.worker : ""}</td>
     <td>${r.queued_unix ? ago(r.queued_unix) : "—"}</td>
@@ -451,24 +429,21 @@ async function viewQueue() {
   const status = arenaState(arenas.find(s => s.key === arena));
   return `
     <div class="cards">
-      ${card(q.pending.length, "pending in queue", q.pending.length ? "info" : "")}
-      ${card(q.active_leases.length, "active eval leases", q.active_leases.length ? "info" : "")}
-      ${card(q.gpu_requests.length, "GPU requests in spool")}
+      ${card(q.active_leases.length, "Grading now", q.active_leases.length ? "ok" : "")}
+      ${card(waiting.length, "Waiting in queue")}
       ${card(status.label, "Evaluator", status.tone)}
       ${pulseCards(q)}
     </div>
+    <h2>Grading now</h2>
+    ${table(["UID","Bundle","Started","Running for","Lease left"], active, "Nothing is being graded.")}
+    <h2>Waiting, in order</h2>
+    ${table(["#","UID","Bundle","Status","Submitted","Waiting for"], pending, "The queue is empty.")}
+    <details class="more"><summary>Workers and leases</summary>
     ${workerTable(q.workers)}
-    <h2>Claimed evaluations</h2>
-    <p class="muted small">A lease can remain active while the worker is disconnected.</p>
-    ${table(["Stage","Reservation","Target","Hotkey","Started","Lease left","State"], active,
-      "No active evaluation lease.")}
-    <h2>Pending submissions (queue order)</h2>
-    ${table(["#","Reservation","Status","Target","Hotkey","Submitted","Reason"], pending,
-      "Queue is empty — no active-pipeline submissions.")}
     <div class="grid2 queue-details">
       <div><h2>GPU spool requests</h2>${table(["Request","Queued","Deadline","Kind"], gpu, "Spool outbox empty.")}</div>
       <div><h2>Recently finished leases</h2>${table(["Stage","State","Claimed","Reason"], recent, "None.")}</div>
-    </div>
+    </div></details>
     ${q.workers ? "" : `<p class="muted small">Supervisor: ${esc(sup.phase || "—")} / ${esc(sup.last_stage || "—")}
       ${sup.time_unix ? "· " + ago(sup.time_unix) : ""}
       ${sup.hold_reason ? "· hold: " + esc(sup.hold_reason) : ""} ·
@@ -481,19 +456,7 @@ async function viewSubmissions() {
   if (subFilters.q) params.set("q", subFilters.q);
   if (subFilters.status) params.set("status", subFilters.status);
   const [d] = await Promise.all([api("/api/submissions?" + params), metrics()]);
-  const rows = d.items.map((s) => `<tr class="clickable" onclick="openDetail('${s.reservation_id}')">
-    <td><code>${esc(short(s.reservation_id, 12))}</code></td>
-    <td>${pill(s.status)}</td>
-    <td>${s.uid ?? "—"}</td>
-    <td>${key(s.hotkey, s.hotkey_links)}</td>
-    <td style="white-space:nowrap">${fmtTime(s.submitted)}<div class="muted small">block ${blockLink(s.submitted, s.block_links)}</div></td>
-    <td>${esc(s.target_id || "—")}<div class="small"><span class="pill info">${esc(s.competition)}</span></div></td>
-    <td style="overflow-wrap:anywhere;min-width:215px">${s.result ? resultLine(s.decision, s.result, rewardBasis(s.reward && {...s.reward, speedup_primary: s.result.speedup})) : plainResult(s)}</td>
-    <td style="white-space:nowrap">${rewardCell(s.reward, s.decision)}</td>
-    <td>${baselineSummary(s.baseline)}</td>
-  </tr>`);
-  const statuses = ["", "published", "qualifying", "held",
-    "qualified", "failed", "expired", "reserved", "deferred"];
+  const statuses = ["", "published", "held", "qualified", "failed", "expired", "reserved", "deferred"];
   const page = Math.floor(subFilters.offset / 50) + 1;
   const pages = Math.max(1, Math.ceil(d.total / 50));
   return `
@@ -501,7 +464,7 @@ async function viewSubmissions() {
       <input type="text" id="subq" placeholder="Search id / hotkey / hash / target / reason…"
         value="${esc(subFilters.q)}" onkeydown="if(event.key==='Enter'){subFilters.q=this.value;subFilters.offset=0;refresh();}"/>
       <select onchange="subFilters.status=this.value;subFilters.offset=0;refresh();">
-        ${statuses.map((s) => `<option value="${s}" ${s === subFilters.status ? "selected" : ""}>${s === "held" ? "waiting" : s || "all statuses"}</option>`).join("")}
+        ${statuses.map((s) => `<option value="${s}" ${s === subFilters.status ? "selected" : ""}>${s ? STATUS_WORDS[s] || s : "all statuses"}</option>`).join("")}
       </select>
       <span class="muted small">${d.total} match${d.total === 1 ? "" : "es"}</span>
       <span style="margin-left:auto"></span>
@@ -511,9 +474,22 @@ async function viewSubmissions() {
       <button class="btn" ${subFilters.offset + 50 < d.total ? "" : "disabled"}
         onclick="subFilters.offset+=50;refresh();">Next ›</button>
     </div>
-    ${table(["Reservation","Status","UID","Hotkey","Submitted","Target","Result","Reward","Baseline"],
-      rows, "No submissions match.")}`;
+    ${submissionTable(d.items, "No submissions match.")}`;
 }
+
+// Miners and the operator name a submission by UID and bundle hash, so the list leads with them.
+const submissionTable = (items, empty) => table(["UID", "Bundle", "Submitted", "Status", "Result", "Reward"],
+  items.map((s) => `<tr class="clickable" onclick="openDetail('${esc(s.reservation_id)}')">
+    <td style="white-space:nowrap"><b>${s.uid ?? "—"}</b><div class="small">${key(s.hotkey, s.hotkey_links, 6)}</div></td>
+    <td><a href="${esc(submissionURL(s.reservation_id))}" onclick="event.preventDefault()" title="${esc(s.content_hash || s.reservation_id)}"><code>${esc(short(s.content_hash, 8))}</code></a>${/^(engine)?$/.test(s.target_id) ? "" : `<div class="muted small">${esc(s.target_id)}</div>`}</td>
+    <td style="white-space:nowrap">${fmtTime(s.submitted)}<div class="muted small">block ${blockLink(s.submitted, s.block_links)}</div></td>
+    <td>${statusPill(s)}</td>
+    <td class="result">${s.result ? resultLine(s.decision, s.result, rewardBasis(s.reward && {...s.reward, speedup_primary: s.result.speedup})) + (s.decision === "FAIL" && s.result.speedup >= s.result.required_speedup ? `<div class="small">${esc(s.guidance?.cause)}</div>` : "") : plainResult(s)}</td>
+    <td>${rewardCell(s.reward, s.decision)}</td>
+  </tr>`), empty);
+const statusPill = (s) => s.grading ? '<span class="pill ok">grading now</span>'
+  : s.status === "failed" && !s.decision ? '<span class="pill mute">rejected</span>' : pill(s.status);
+const crashPlace = (c) => c.where ? c.where.replace(/^bundle: /, "In the bundle: ").replace(/^engine: /, "Noticed in the engine: ") : "";
 
 async function viewWinners() {
   const [d] = await Promise.all([api("/api/winners"), metrics()]);
@@ -555,9 +531,11 @@ async function viewWinners() {
 
 // A row with no retained replay result: the verdict, the credited gain when the reward order has one, and why.
 function plainResult(s) {
-  const why = s.admission_notice?.cause || (s.reason !== s.status && s.reason) || s.invalid_reason || (s.is_active ? "not evaluated yet" : s.decision ? "" : "—");
+  if (s.crash) return `<b style="color:var(--bad)">Crashed</b><div class="small">${esc(s.crash.error)}</div>
+    <div class="muted small">${esc(crashPlace(s.crash))}</div>`;
+  const why = s.grading ? "" : s.guidance?.cause || (s.reason !== s.status && s.reason.replace(/_/g, " ")) || s.invalid_reason || (s.is_active ? "Not graded yet" : s.decision ? "" : "—");
   const gain = s.reward ? " " + metricGain(s.reward.previous_best_speedup * (1 + s.reward.relative_improvement_pct / 100)) : "";
-  return `<b>${esc(s.decision)}${gain}</b> ${why ? `<span class="small muted" title="${esc(s.reason)}">${esc(short(why.replace(/_/g, " "), 70))}</span>` : ""}`;
+  return `<b>${esc(s.decision)}${gain}</b> ${why ? `<span class="small muted" title="${esc(s.reason)}">${esc(why)}</span>` : ""}`;
 }
 
 // A recovered first PASS can price the reward while the signed retry remains in the performance table.
@@ -776,9 +754,7 @@ window.openDetail = async (rid) => {
   const baseline = d.baseline || {};
   const checkpoint = baseline.checkpoint;
   const baselineCard = `
-    <h2>Evaluation baseline</h2>
-    <div class="card">
-      <dl class="kv" style="margin:0">
+      <dl class="kv">
         ${kv("Model checkpoint", checkpoint
           ? `<a href="${esc(checkpoint.url)}" target="_blank" rel="noopener noreferrer">${esc(checkpoint.repo)} ↗</a>`
           : '<span class="muted">No retained checkpoint mapping</span>')}
@@ -787,8 +763,6 @@ window.openDetail = async (rid) => {
           : baseline.evaluated || baseline.assigned
             ? (baseline.artifact_digest ? "Sealed by the validator — no submission link retained" : "Base engine — no submission")
             : "Not assigned yet")}
-        ${kv("To earn", baseline.reward_bar ? `<b>${metricGain(baseline.reward_bar.speedup)}</b> over stock, 1.5% above ${baseline.reward_bar.reservation_id
-          ? `the best earlier paid PASS, ${metricGain(baseline.reward_bar.best_speedup)} by ${submissionLink(baseline.reward_bar.reservation_id)}` : "stock: no earlier PASS is paid"}.` : "—")}
         ${kv(baseline.evaluated ? "Evaluated artifact" : "Assigned artifact",
           baseline.evaluated || baseline.assigned
           ? (baseline.artifact_digest
@@ -798,24 +772,20 @@ window.openDetail = async (rid) => {
         ${kv("Stack", baseline.stack_digest ? `<code>${esc(baseline.stack_digest)}</code>` : "—")}
         ${kv("Tree", baseline.tree_digest ? `<code>${esc(baseline.tree_digest)}</code>` : "—")}
         ${kv("Arena", baseline.arena_digest ? `<code>${esc(baseline.arena_digest)}</code>` : "—")}
-      </dl>
-    </div>`;
-  const performance = (d.qualification_attempts || []).map(performanceMetrics).join("");
+      </dl>`;
+  const performance = (d.qualification_attempts || []).filter((a) => a.speed || !d.crash).map(performanceMetrics).join("");
   const stopCause = (d.qualification_attempts || []).at(-1)?.speed?.grading?.detail;
   const leases = (d.leases || []).map((l) =>
     `<tr><td>${pill(l.stage)}</td><td>${pill(l.state)}</td><td>${fmtTime(l.claimed)}</td>
      <td class="small muted">${esc(short(l.reason, 40))}</td></tr>`);
   const forensicRuns = (d.forensics || []).map((r) => {
     const log = r.worker_log;
-    const hold = r.qualification_hold;
-    const holdDetail = hold ? `<p>${pill("HOLD")} ${esc(hold.reason)}</p>
-      <pre class="forensics-log">${esc(sourceHidden ? sourceNotice : hold.failure_message || "No underlying exception was retained for this attempt.")}</pre>` : "";
     const qualificationError = r.qualification_error
       ? `<p class="callout">Qualification evidence unreadable: ${esc(r.qualification_error)}</p>` : "";
     if (!log) return `<div class="forensics-run">
       <div class="forensics-head"><code>${esc(short(r.request_id, 16))}</code>
         ${pill(r.result_state || "no result")}</div>
-      ${holdDetail}${qualificationError}<p class="muted small">${esc(r.worker_log_state || "No request log was retained.")}</p>
+      ${qualificationError}<p class="muted small">${esc(r.worker_log_state || "No request log was retained.")}</p>
     </div>`;
     const complete = log.retention === "complete";
     return `<div class="forensics-run">
@@ -824,15 +794,27 @@ window.openDetail = async (rid) => {
         <span class="pill ${complete ? "ok" : "warn"}">${esc(log.retention)} logs</span>
         ${log.download_url ? `<a class="btn" href="${esc(log.download_url)}">Download ${complete ? "full" : "retained"} raw output (.log)</a>` : `<span class="muted small">${esc(sourceNotice)}</span>`}
       </div>
-      ${holdDetail}${qualificationError}
-      <p class="muted small">Worker log ${Number(log.size).toLocaleString()} bytes · sha256 <code>${esc(short(log.sha256, 18))}</code></p>
-      <pre class="forensics-log">${esc((log.explanation || []).join("\n"))}</pre>
+      ${qualificationError}
+      ${log.explanation?.length ? `<p class="muted small">Worker log ${Number(log.size).toLocaleString()} bytes · sha256 <code>${esc(short(log.sha256, 18))}</code></p>
+      <pre class="forensics-log">${esc(log.explanation.join("\n"))}</pre>` : ""}
     </div>`;
   }).join("");
-  const forensics = `<h2>What happened in evaluation</h2>
+  const grading = (d.leases || []).some((l) => l.state === "active");
+  const title = d.decision === "PASS" ? "Passed" : d.decision === "FAIL" ? (d.crash ? "Failed: it crashed the engine" : "Failed")
+    : d.status === "failed" ? "Rejected before grading" : d.status === "held" ? "Waiting for the operator" : grading ? "Being graded now" : d.is_active ? "In the queue" : STATUS_WORDS[d.status] || d.status;
+  const outcome = `<section class="outcome ${d.decision === "PASS" ? "ok" : d.decision === "FAIL" ? "bad" : d.status === "held" ? "warn" : ""}">
+    <h2>${esc(title)}</h2>
+    ${d.result ? resultLine(d.decision, d.result) : ""}
+    ${d.guidance?.cause || d.reason || d.invalid_reason ? `<p>${esc(d.guidance?.cause || d.reason || d.invalid_reason)}</p>` : ""}
+    ${d.crash ? `<pre class="forensics-log">${esc(d.crash.error)}</pre>
+      <p class="small">${esc(crashPlace(d.crash))}</p>${d.crash.meaning ? `<p class="muted small">${esc(d.crash.meaning)}</p>` : ""}` : ""}
+    ${d.guidance?.next_step ? `<p class="muted">${esc(d.guidance.next_step)}</p>` : ""}
+  </section>`;
+  const bar = d.baseline?.reward_bar;
+  const forensics = `<h2>Full log</h2>
     ${d.forensics_error ? `<div class="callout">Forensics unreadable: ${esc(d.forensics_error)}</div>` :
       forensicRuns || '<div class="empty">No request-scoped log was retained for this submission. Older evaluations predate worker-log retention.</div>'}
-    ${forensicRuns ? '<p class="muted small">The download contains the exact request-scoped adapter diagnostics and engine stdout/stderr. Engine stdout is redirected into this retained diagnostic stream after the framed protocol channel is reserved. A partial badge means a stream was truncated or removed before sealing.</p>' : ""}`;
+    ${forensicRuns && !sourceHidden ? '<p class="muted small">The download holds everything the engine and its adapter printed for this submission. "Partial" means some of it was cut off or lost.</p>' : ""}`;
   el.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:start">
       <div style="min-width:0"><h3>Submission<button class="heading-anchor" title="Copy link to this submission" aria-label="Copy link to this submission" onclick="copySubmissionLink(this)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button></h3>
@@ -849,25 +831,29 @@ window.openDetail = async (rid) => {
       ${d.reward_notice.source_reservation ? `<div class="small">Referenced submission: <code>${esc(d.reward_notice.source_reservation)}</code></div>` : ""}
       <div class="small muted">${esc(d.reward_notice.reason)} · offer block ${Number(d.reward_notice.offer_block).toLocaleString()}</div>
     </div>` : ""}
+    ${outcome}
     <dl class="kv">
-      ${kv("Status", pill(d.status) + (d.decision ? " " + pill(d.decision) : ""))}
-      ${d.result ? kv("Result", resultLine(d.decision, d.result)) : ""}
-      ${kv("Reason", esc(d.reason || d.invalid_reason || "—") + (d.decision === "FAIL" && stopCause ? `<div class="muted small">${esc(stopCause)}</div>` : ""))}
-      ${d.admission_notice ? kv("Admission", esc(d.admission_notice.cause + " " + d.admission_notice.next_step)) : ""}
-      ${kv("Hotkey", key(d.hotkey, d.hotkey_links, 20))}
+      ${kv("Miner", `${d.uid == null ? "" : `<b>UID ${Number(d.uid)}</b> · `}${key(d.hotkey, d.hotkey_links, 20)}`)}
+      ${kv("Bundle", d.content_hash ? `<code>${esc(d.content_hash)}</code>` : "—")}
       ${kv("Submitted", fmtTime(d.submitted) + " · block " + blockLink(d.submitted, d.block_links))}
-      ${kv("Target", esc(d.target_id || "—") + `<div class="muted small">${esc(d.target_summary)}</div>`)}
-      ${kv("Submission source", sourceLink)}
-      ${kv("Content hash", `<code class="small">${esc(short(d.content_hash, 26))}</code>`)}
-      ${kv("Transport attempts", d.transport_attempts)}
-      ${kv("Competition", d.competition)}
-      ${kv("Admission epoch", d.admission_epoch)}
+      ${bar ? kv("To earn", `<b>${metricGain(bar.speedup)}</b> over stock, 1.5% above ${bar.reservation_id
+        ? `the best earlier paid PASS, ${metricGain(bar.best_speedup)} by ${submissionLink(bar.reservation_id)}` : "stock: no earlier PASS is paid"}.`) : ""}
+      ${kv("Source and logs", sourceLink)}
     </dl>
     ${performance}
-    ${baselineCard}
     ${settle}
-    ${leases.length ? "<h2>Evaluation leases</h2>" + table(["Stage","State","Claimed","Reason"], leases) : ""}
-    ${forensics}`;
+    ${d.content_hash ? forensics : ""}
+    <details class="more"><summary>Technical details</summary>
+      <dl class="kv">
+        ${kv("Recorded reason", `<code>${esc(d.reason || d.invalid_reason || "—")}</code>` + (stopCause ? `<div class="muted small">${esc(stopCause)}</div>` : ""))}
+        ${kv("Target", esc(d.target_id || "—") + `<div class="muted small">${esc(d.target_summary)}</div>`)}
+        ${kv("Competition", esc(d.competition))}
+        ${kv("Admission epoch", d.admission_epoch)}
+        ${kv("Download attempts", d.transport_attempts)}
+      </dl>
+      ${baselineCard}
+      ${leases.length ? table(["Stage","State","Claimed","Reason"], leases) : ""}
+    </details>`;
 };
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeDetail();

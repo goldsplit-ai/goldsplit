@@ -214,6 +214,56 @@ def test_qualification_summary_refreshes_and_keeps_disclosure_private(tmp_path, 
     assert len(reads) == 2
 
 
+BUNDLE = f"/goldsplit/engine-tree/goldsplit_c_{'d' * 64}/kernels/layers.py"
+VLLM = "/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/sampler.py"
+
+
+@pytest.mark.parametrize(("path", "raised", "shown", "where"), [
+    # 2026-12-24: vLLM tags its log lines and an assert has no message, so four crashes showed no error at all.
+    (BUNDLE, "AssertionError", "AssertionError", "bundle: kernels/layers.py:7"),
+    # 2026-12-26: a kernel the bundle rewrote crashed, and vLLM's next launch reported it.
+    (VLLM, "RuntimeError: an illegal instruction was encountered", "RuntimeError: an illegal instruction was encountered",
+     "engine: vllm/v1/worker/sampler.py:7"),
+    (BUNDLE, "ValueError: " + "x" * 5000, "ValueError: " + "x" * 188, "bundle: kernels/layers.py:7"),
+])
+def test_a_crash_shows_its_error_before_the_raw_log_opens(tmp_path, path, raised, shown, where):
+    """The page names the root error at once, not the engine's obituary, and still withholds the log and its source lines."""
+    import base64
+    import hashlib
+    from dashboard.disclosure import disclose_bundle
+    from dashboard.forensics import submission_crash, submission_forensics
+
+    request, reservation, root = _retained_request(tmp_path)
+    tag = "(EngineCore pid=399) ERROR 12-24 11:27:42 [core.py:1829] "
+    log = "\n".join(tag + line for line in (
+        "Traceback (most recent call last):", f'  File "{path}", line 7, in attend', "    secret_source_line()", raised,
+        "Traceback (most recent call last):", f'  File "{VLLM}", line 9, in run',
+        "vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above).")) + "\n"
+    blobs = {"adapter_result": {"payload_kind": "remote_qualification_hold", "payload": {
+                 "reservation_digests": [reservation], "reason": "qualification_worker_error", "failure_message": "engine died"}},
+             "worker_log": {"schema": "goldsplit.remote-worker-log.v1", "request_id": request, "events": [], "oci_streams": [
+                 {"receipt": {}, "payload_base64": base64.b64encode(log.encode()).decode()}]}}
+    artifacts = []
+    for role, value in blobs.items():
+        payload = json.dumps(value).encode()
+        artifacts.append({"role": role, "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)})
+        (root / "blobs" / artifacts[-1]["sha256"]).write_bytes(payload)
+    (root / "result.json").write_text(json.dumps({"request_id": request, "state": "completed", "artifacts": artifacts,
+                                                  "response_sha256": artifacts[0]["sha256"]}))
+    crash = submission_crash(tmp_path, reservation, "model")
+    assert (crash["error"], crash["where"]) == (shown, where)
+    assert bool(crash["meaning"]) == (not raised.startswith("ValueError"))
+    connection = sqlite3.connect(":memory:")
+    connection.executescript("CREATE TABLE reservations(reservation_id, status); CREATE TABLE evaluation_leases(lease_id, state);"
+                             "CREATE TABLE evaluation_lease_members(lease_id, reservation_id);")
+    connection.execute("INSERT INTO reservations VALUES (?, 'held')", (reservation,))
+    detail = {"reservation_id": reservation, "crash": crash,
+              "forensics": submission_forensics(tmp_path, reservation, target_id="model")}
+    disclose_bundle(connection, detail, lambda block: {})
+    assert detail["crash"] == crash and "secret_source_line" not in json.dumps(detail)
+    assert detail["forensics"][0]["worker_log"]["explanation"] == []
+
+
 def _deploy(tmp_path: Path, monkeypatch, supervisors, gateways) -> SimpleNamespace:
     """Both arenas as production leaves them; the validator decryption key is the primary arena's."""
 
@@ -315,7 +365,7 @@ def test_closed_arena_and_distinct_worker_health_without_an_intake(tmp_path, mon
     chain = e2e.chain(root, {"miner": (reveal,)}, ("miner",))
     assert e2e.intake(root, chain, origin, monkeypatch) == [digest]
     overview = client.get("/api/overview")
-    assert overview.json()["totals"]["submissions"] == 1 and overview.json()["recent"][0]["status"] == "published"
+    assert overview.json()["totals"]["submissions"] == 1 and overview.json()["counts"]["published"] == 1
     cached = client.get("/api/overview", headers={"If-None-Match": overview.headers["etag"]})
     assert cached.status_code == 304 and not cached.content
     assert client.get("/api/queue").json()["pending"][0]["content_hash"] == digest
@@ -425,7 +475,9 @@ def test_the_dashboard_serves_both_arenas_from_what_production_wrote(
     overview = get("/api/overview")[1]
     assert {key: overview["counts"][key] for key in ("qualified", "failed", "held")} == {
         "qualified": 1, "failed": 1, "held": 1}
-    assert overview["totals"]["crowned"] == 1 and overview["failure_reasons"] == [{"reason": "speed_regression", "n": 1}]
+    (failure,) = overview["failure_reasons"]
+    assert overview["totals"]["crowned"] == 1 and (failure["reason"], failure["n"]) == ("speed_regression", 1)
+    assert "not faster than the baseline" in failure["cause"]
 
     # Each graded attempt reads back the replay witness the pod sealed, in its own units; the crown keeps the
     # pod's settled speedup beside it, measured on the commissioned stock baseline.
