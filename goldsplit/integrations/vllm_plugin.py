@@ -52,6 +52,9 @@ _TPMOE_CALLED = frozenset({"experts", "routed_output_transform"})
 _DENSE_ROUTED = "_goldsplit_vllm_bound_dense"
 _LAYER_RE = re.compile(r"model\.layers\.(\d+)\Z")
 _LAYER_INDEX_RE = re.compile(r"model\.layers\.(\d+)(?=\.|\Z)")
+# The drafter projects its rows with its own logits processor (``Qwen4ExpMTP.logits_processor``), inside the draft
+# graph; the target's ``logits_processor`` runs in ``GPUModelRunner.sample``. One name would bind the wrong one.
+_DRAFT_HEAD = "model.mtp.logits_processor"
 _MARKOV = "vllm.models.kimi_k3.nvidia.specialized_decode.drafter.markov"
 
 
@@ -745,6 +748,9 @@ def bind_vllm_model(
         if isinstance(inner, torch.nn.Module):
             named.update(inner.named_modules(prefix="model", remove_duplicate=False))
 
+    if draft and "logits_processor" in named:
+        named[_DRAFT_HEAD] = named["logits_processor"]
+
     # ``model_config`` is the target's for the drafter too (dspark/utils.py:99-131). DSpark
     # names draft layer k by the target's depth plus k (dspark_mla.py:97-112), the slot
     # address, and its module list holds it as ``model.layers.<k>``.
@@ -760,7 +766,7 @@ def bind_vllm_model(
     slots = [
         slot
         for slot in sorted(reg.slots())
-        if not scheduler_address(slot) and (draft_layer(slot) is not None) == draft
+        if not scheduler_address(slot) and (slot == _DRAFT_HEAD or draft_layer(slot) is not None) == draft
     ]
     for slot in slots:
         k = draft_layer(slot)

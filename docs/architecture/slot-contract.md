@@ -101,7 +101,9 @@ multiplicity (ignoring permutation while flagging missing, duplicated, or paddin
     - **Draft layers:** Under MTP/DSpark, draft layers bind only on the draft worker via
       target-depth offsets: `model.layers.<num_hidden_layers>` on SGLang (e.g.
       `model.layers.45.mlp` on GLM-5.3-Flash) and `model.layers.<num_hidden_layers + k>` on
-      vLLM (e.g. Qwen4 `model.layers.40.mlp`). Wildcards (`model.layers.*.mlp`) match
+      vLLM (e.g. Qwen4 `model.layers.40.mlp`). `model.mtp.logits_processor` is the vLLM
+      drafter's own output head, called once per draft step inside the draft graph;
+      `logits_processor` is the target's alone. Wildcards (`model.layers.*.mlp`) match
       target layers alone; explicit SGLang MTP claims mount the controller's node adapter
       read-only bound by SHA-256.
     - **vLLM Kimi K3.1 `specialized_decode`:** [`vllm_plugin.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/vllm_plugin.py)

@@ -47,6 +47,26 @@ def test_projection_requires_live_sample_and_restores_gate(tmp_path, monkeypatch
     assert row["calls"] == 1 and not row["captured"]
 
 
+def test_draft_head_binds_on_the_drafter_and_leaves_the_target_head_stock(tmp_path, monkeypatch):
+    monkeypatch.setenv("GOLDSPLIT_SEAM_RECEIPT_DIR", str(tmp_path))
+    monkeypatch.setattr(receipts, "_CALLS", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    target, drafter = (torch.nn.ModuleDict({"model": torch.nn.ModuleDict({"layers": torch.nn.ModuleList()}),
+                                            "logits_processor": torch.nn.Identity()}) for _ in range(2))
+    reg = KernelRegistry()
+    reg.register(KernelImpl("model.mtp.logits_processor", "control", lambda module, x: module.forward(x) + 1,
+                            eligibility=Eligibility()))
+    reg.enable()
+    assert bind_vllm_model(target, registry=reg) == []
+    assert bind_vllm_model(drafter, registry=reg, draft=True) == ["model.mtp.logits_processor"]
+    x = torch.zeros((1, 2))
+    assert target.logits_processor(x).equal(x) and drafter.logits_processor(x).equal(x + 1)
+    row, = receipts.collect(tmp_path, "completed")
+    assert row["slot"] == "model.mtp.logits_processor"
+    with pytest.raises(RuntimeError, match="names no module"):
+        bind_vllm_model(torch.nn.ModuleDict({"model": torch.nn.Identity()}), registry=reg, draft=True)
+
+
 def test_node_dispatcher_rereads_every_live_switch_per_call(tmp_path, monkeypatch) -> None:
     tuner = SimpleNamespace(is_tuning_mode=False)
     monkeypatch.setitem(sys.modules, "flashinfer.autotuner",

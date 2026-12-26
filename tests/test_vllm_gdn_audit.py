@@ -1,6 +1,7 @@
 """Exercise representation-agnostic GDN shadow-state auditing through the vLLM dispatcher."""
 
 import hashlib
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,3 +158,10 @@ def test_vllm_audit_mounts_are_read_only_and_content_bound(tmp_path):
         source = Path(mount.split("src=")[1].split(",")[0])
         assert mount.endswith(f"/integrations/{source.name},bind-propagation=rprivate,readonly")
         assert stamps[f"GOLDSPLIT_CONTROLLER_{source.stem.upper()}_SHA256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    # A timed engine gets the same adapters only for a bundle that claims the drafter's output head.
+    claims = MaterializedEngineTree(tmp_path / "tree", "", "", (), "manifest.toml")
+    shutil.copytree(Path(__file__).resolve().parents[1] / "examples/miner_node_identity", claims.root)
+    manifest = (claims.root / "manifest.toml").read_text()
+    for slot, expected in (("logits_processor", timed), ("model.mtp.logits_processor", mounts)):
+        (claims.root / "manifest.toml").write_text(manifest.replace("model.layers.*.mlp", slot))
+        assert worker_policy_files(claims, *args[1:])[0] == expected
