@@ -33,7 +33,11 @@ to run the dashboard and its API tests.
 In the `GOLDSPLIT_DASH_SOURCES` JSON, each source may set `submissions_open: false`
 to show a closed arena; omission means open. Closed arenas carry a `(closed)`
 label in the selector and their history stays readable. This is display
-configuration only and does not change intake admission or rewards. When a
+configuration only and does not change intake admission or rewards. Set
+`raw_logs_open: false` to keep an arena's raw logs closed past the eight hours,
+until its hidden test is retired; each run's summary and hold message are then cut
+at 4 KB. It covers the whole arena, so remove it only once every test its results
+were graded on is retired: the withheld logs then open. When a
 commission changes what the speedup measures, a source may set
 `scale_estimates`: a `note` shown beside the arena and `speedups`, a map from
 reservation id to that result's estimated speedup on the current scale. Lists
@@ -60,14 +64,20 @@ separate from finalized `items` / `pass_total`. Waiting rows have
 
 ## Design notes
 
+- `snapshot.py` renders the answers behind every tab every 10 seconds and the 100 most recent submissions
+  (`/api/details`) every minute, in a background thread. The page carries the tab answers inside it and fetches the
+  submissions once after it draws, so a click waits for neither the network nor the database. These answers are at most
+  that old, plus the seconds one round takes. A request that matches none of them, or finds one older than three minutes, runs the live
+  route; `/api/details` has no live route and returns 404 until the first round is done.
 - Completed qualification reports and worker-log explanations are cached as compact
   summaries. Concurrent reads share the first parse; changed result descriptors
-  invalidate the summary, and unfinished results are checked again.
-- Arena health checks share one process-table read per HTTP request. The next
-  request reads current process state again.
-- Tab content refreshes independently of arena metadata. Revisiting a tab shows
-  its last result immediately while refreshing; refresh failures remain visible
-  beside an explicit previous-data label. Closed arenas remain selectable, and
+  invalidate the summary, and unfinished results are checked again. The ordered reward
+  comparison is walked again only when a row it reads has changed.
+- Arena health checks share one process-table read per HTTP request or background round.
+- Tab content refreshes independently of arena metadata. Opening a tab shows
+  its last answer immediately while refreshing; refresh failures remain visible
+  beside an explicit previous-data label. The browser filters submissions itself
+  while it holds all of them (up to 200). Closed arenas remain selectable, and
   evaluator status distinguishes healthy idle workers from disconnected services.
 - **Never writes the intake DB.** Opens it `mode=ro` with WAL visibility. Safe to run alongside intake/supervisor.
 - Chain enrichment (block timestamps and metagraph emissions) runs on a
@@ -104,7 +114,7 @@ separate from finalized `items` / `pass_total`. Waiting rows have
 
 `/api/overview`, `/api/queue`, `/api/submissions` (filters: `status`,
 `hotkey`, `q`, `active`, `limit`, `offset`, `order`),
-`/api/submissions/{id}`, `/api/winners`, `/api/miners`,
+`/api/submissions/{id}`, `/api/details`, `/api/winners`, `/api/miners`,
 `/api/events`, `/api/weights`, `/api/hotkey/{ss58}`, `/api/health`.
 
 Bundle downloads and public raw-log downloads are withheld until **eight hours after
@@ -116,7 +126,8 @@ block and its exact cached chain timestamp; missing or estimated result times
 do not release source. Results and performance measurements remain visible.
 Raw logs and source-bearing exception messages follow the same delay because
 compiler output can contain source. Direct raw-log requests return HTTP 403
-until release; validator intake and private diagnostic access are unchanged.
+until release, and always in an arena with `raw_logs_open: false`, where
+`release_at` is null; validator intake and private diagnostic access are unchanged.
 
 Updated miner clients encrypt archives before uploading. The revealed chain URL
 points to ciphertext; `/api/bundle-encryption-key` supplies only the recipient

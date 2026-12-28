@@ -19,6 +19,7 @@ development host.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import signal
@@ -226,12 +227,14 @@ VLLM = "/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/sampler.py"
      "engine: vllm/v1/worker/sampler.py:7"),
     (BUNDLE, "ValueError: " + "x" * 5000, "ValueError: " + "x" * 188, "bundle: kernels/layers.py:7"),
 ])
-def test_a_crash_shows_its_error_before_the_raw_log_opens(tmp_path, path, raised, shown, where):
+def test_a_crash_shows_its_error_before_the_raw_log_opens(tmp_path, monkeypatch, path, raised, shown, where):
     """The page names the root error at once, not the engine's obituary, and still withholds the log and its source lines."""
     import base64
     import hashlib
+    from dashboard import disclosure
     from dashboard.disclosure import disclose_bundle
     from dashboard.forensics import submission_crash, submission_forensics
+    from dashboard.sources import selected
 
     request, reservation, root = _retained_request(tmp_path)
     tag = "(EngineCore pid=399) ERROR 12-24 11:27:42 [core.py:1829] "
@@ -262,6 +265,17 @@ def test_a_crash_shows_its_error_before_the_raw_log_opens(tmp_path, path, raised
     disclose_bundle(connection, detail, lambda block: {})
     assert detail["crash"] == crash and "secret_source_line" not in json.dumps(detail)
     assert detail["forensics"][0]["worker_log"]["explanation"] == []
+    # Past the eight hours, an arena that keeps raw logs closed links no log and shows 4 KB of the summary.
+    monkeypatch.setattr(disclosure, "bundle_visibility", lambda *a: {"available": True})
+    whole, cut = ({**detail, "forensics": submission_forensics(tmp_path, reservation, target_id="model")} for _ in range(2))
+    disclose_bundle(connection, whole, None)
+    token = selected.set(SimpleNamespace(values={"RAW_LOGS_OPEN": False}))
+    disclose_bundle(connection, cut, None)
+    selected.reset(token)
+    whole, short = (row["forensics"][0]["worker_log"] for row in (whole, cut))
+    assert whole["download_url"] and short["download_url"] is None and cut["url"] and cut["crash"] == crash
+    told = "\n".join(short["explanation"])
+    assert told and len(told.encode()) <= 4096 and "\n".join(whole["explanation"]).startswith(told)
 
 
 def _deploy(tmp_path: Path, monkeypatch, supervisors, gateways) -> SimpleNamespace:
@@ -310,11 +324,11 @@ def _deploy(tmp_path: Path, monkeypatch, supervisors, gateways) -> SimpleNamespa
                            key=PrivateKey(bytes.fromhex((root / "bundle-decryption.key").read_text())))
 
 
-def _source(tmp_path: Path, root: Path, scale: dict | None = None) -> dict:
+def _source(tmp_path: Path, root: Path, **options) -> dict:
     """One plane as the production sources file names it."""
 
     validator = root / "validator"
-    return {**({} if scale is None else {"scale_estimates": scale}),
+    return {**options,
             "key": root.name, "slug": root.name, "label": root.name, "model": PROFILE.model,
             "paths": {"db": str(validator / "intake.sqlite3"), "mission": str(validator),
                       "audit": str(validator / "chain-audit.jsonl"), "spool": str(root / "spool"),
@@ -401,11 +415,11 @@ def _dashboards():
 
     started = []
 
-    def start(tmp_path: Path, deployed: SimpleNamespace, scale: dict | None = None):
+    def start(tmp_path: Path, deployed: SimpleNamespace, **options):
         sources = tmp_path / "dashboard-sources.json"
         sources.write_text(json.dumps({"default": deployed.free.name,
                                        "weight_producer_config": str(deployed.producer.config),
-                                       "sources": [_source(tmp_path, deployed.free, scale),
+                                       "sources": [_source(tmp_path, deployed.free, **options),
                                                    _source(tmp_path, deployed.second)]}))
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -559,8 +573,13 @@ def test_the_dashboard_serves_both_arenas_from_what_production_wrote(
 
     # A commission that changed what the speedup measures: listed rows show the operator's estimate for the current
     # scale and keep the measured number; the retained attempt is untouched.
-    scaled = dashboards(tmp_path, deployed, {"note": "Earlier results are estimates on the current scale.",
-                                             "speedups": {ids["miner-pass"]: 1.03, ids["miner-fail"]: 0.99}})
+    scaled = dashboards(tmp_path, deployed, raw_logs_open=False, scale_estimates={
+        "note": "Earlier results are estimates on the current scale.",
+        "speedups": {ids["miner-pass"]: 1.03, ids["miner-fail"]: 0.99}})
+    # This arena also keeps its raw logs closed: the source stays open and the log opened above is refused.
+    code, refused = scaled(log)
+    assert (code, refused["detail"]["release_at"], refused["arena"]["raw_logs_open"]) == (403, None, False)
+    assert scaled(bundle)[0] == 200 and get(log)[0] == 200
     (winner,) = scaled("/api/winners")[1]["items"]
     assert (winner["speedup"], winner["measured_speedup"], winner["scale_estimate"]) == (1.03, 1.06, True)
     assert winner["improvement_pct"] == winner["relative_improvement_pct"] == pytest.approx(3.0)
@@ -572,6 +591,25 @@ def test_the_dashboard_serves_both_arenas_from_what_production_wrote(
     assert {row["hotkey"]: row["result"]["speedup"] for row in scaled("/api/submissions")[1]["items"]
             if row["result"]} == {"miner-pass": 1.03, "miner-fail": 0.99}
     assert get("/api/overview")[1]["arena"]["scale_note"] is None
+
+    # A browser gets answers rendered in the background, the same bytes the live routes give; ``scaled`` asks those.
+    def ready(path):
+        request = urllib.request.Request(scaled.base + path, headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return gzip.decompress(response.read())
+
+    deadline, recent = time.monotonic() + 60, None
+    while recent is None:
+        try:
+            recent = json.loads(ready("/api/details?arena=arena-free"))
+        except urllib.error.HTTPError as error:
+            assert error.code == 404 and time.monotonic() < deadline
+            time.sleep(0.1)
+    assert {row["reservation_id"] for row in recent["items"]} == set(ids.values())
+    for row in recent["items"]:
+        assert {**row, "arena": recent["arena"]} == scaled(f"/api/submissions/{row['reservation_id']}")[1]
+    boot = ready("/arena-free").decode().partition('<script id="boot" type="application/json">')[2].partition("</script>")[0]
+    assert json.loads(boot)["answers"]["/api/winners"] == scaled("/api/winners")[1]
 
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="the dashboard reads the process table from /proc")

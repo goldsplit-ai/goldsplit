@@ -18,7 +18,7 @@ python -m goldsplit.cli chain-miner-report \
   --evidence-root /path/to/evidence-store  # optional, repeatable; add --json or --remote-spool-root
 ```
 
-The [dashboard](https://dash.goldsplit.ai) says why a submission failed as soon as its result lands. For a crash it shows the error, what the error means, and the file and line where it surfaced. The GPU reports a kernel fault late, so that line can come after the kernel at fault. The full log opens eight hours after the result.
+The [dashboard](https://dash.goldsplit.ai) says why a submission failed as soon as its result lands. For a crash it shows the error, what the error means, and the file and line where it surfaced. The GPU reports a kernel fault late, so that line can come after the kernel at fault. The full log opens eight hours after the result, unless the arena keeps raw logs closed until its hidden test is retired. The first 4 KB of the run's summary opens then either way.
 
 ### Local CLI exit codes and output layers
 

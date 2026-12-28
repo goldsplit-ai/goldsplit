@@ -11,9 +11,10 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response
 
 from dashboard.forensics import retained_speed
+from dashboard.snapshot import page, render
 from dashboard.sources import selected
 from dashboard.sglang import sglang_build
 from dashboard.winners import result_summary
@@ -140,12 +141,11 @@ def submission_card(reservation, api):
 
 def submission_page(request: Request, api):
     """Serve crawler-visible metadata in the same HTML used by the interactive app."""
-    path = api["STATIC_DIR"] / "index.html"
-    reservation = request.query_params.get("submission")
+    reservation, source = request.query_params.get("submission"), selected.get()
     if not reservation:
-        return FileResponse(path)
+        return HTMLResponse(page(source), headers={"Cache-Control": "no-store"})
     card = submission_card(reservation, api)
-    source = selected.get()
+    detail = render(source, api["submission_detail"], reservation_id=card.reservation, response=Response())
     slug = source.public()["slug"] if source else ""
     canonical = "https://dash.goldsplit.ai/" + slug + "?" + urlencode({"submission": card.reservation})
     query = "?" + urlencode({"arena": source.key}) if source else ""
@@ -159,7 +159,8 @@ def submission_page(request: Request, api):
             "twitter:image": image, "twitter:image:alt": card.description}
     markup = "\n".join(f'<meta {"name" if k.startswith("twitter:") else "property"}="{k}" '
                        f'content="{escape(v, quote=True)}"/>' for k, v in tags.items())
-    return HTMLResponse(path.read_text().replace("</head>", markup + "\n</head>"),
+    html = page(source, {f"/api/submissions/{reservation}": detail})
+    return HTMLResponse(html.replace("</head>", markup + "\n</head>"),
                         headers={"Cache-Control": "no-store"})
 
 

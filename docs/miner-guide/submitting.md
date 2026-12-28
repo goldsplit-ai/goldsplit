@@ -23,7 +23,7 @@ Recipient key resolution order (fails closed — never falls back to plaintext):
 4. Default: `https://dash.goldsplit.ai/api/bundle-encryption-key`
 
 !!! info "8-hour post-result disclosure delay"
-    The dashboard withholds decrypted bundle source and raw logs until **8 hours after the final evaluation result**. Queue, running, and hold time do not count; scores and verdicts remain visible immediately.
+    The dashboard withholds decrypted bundle source and raw logs until **8 hours after the final evaluation result**. Queue, running, and hold time do not count; scores and verdicts remain visible immediately. An arena can keep raw logs closed until its hidden test is retired. The submission page says so, and after 8 hours it shows the first 4 KB of your run's summary.
 
 ## Step-by-step commands
 
@@ -170,6 +170,6 @@ python -m goldsplit.cli chain-status \
 | Archive size | 64 MiB max (`goldsplit-sealed-v1\0` recipient-encrypted gzip tar) |
 | Extracted tree bounds | 256 MiB total, 4,096 files/members, 16 MiB per regular file, 8 MiB per inspectable source/config file, 32 MiB across all inspectable files |
 | HTTP transport | 5 redirects max, 60 s absolute DNS/TLS/transfer/extraction deadline |
-| Dashboard disclosure | Decrypted bundle and raw logs published 8 hours after final evaluation result |
+| Dashboard disclosure | Decrypted bundle and raw logs published 8 hours after final evaluation result; raw logs wait for the hidden test to retire where the arena keeps them closed |
 
 Implementation references: [submit.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/submit.py), [publish.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/publish.py), [payload.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/payload.py), and [fetch.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py). For credit and weight timing after a `PASS`, see [How rewards work](incentives.md).
