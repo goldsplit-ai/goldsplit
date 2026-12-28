@@ -1,4 +1,4 @@
-"""Delay dashboard source disclosure until eight hours after evaluation.
+"""Delay source disclosure until eight hours after evaluation, and an arena's raw logs until its test is retired.
 
 A crash's one-line error (``crash``) is not delayed; the traceback and the raw log are.
 """
@@ -16,6 +16,7 @@ from fastapi.responses import Response
 from dashboard.forensics import (
     DashboardForensicsError, ForensicsNotFound, ForensicsUnavailable, forensics_log,
 )
+from dashboard.sources import value
 
 DISCLOSURE_DELAY_SECONDS = 8 * 60 * 60
 
@@ -57,22 +58,30 @@ def disclose_bundle(connection, detail, block_time):
     detail["bundle_visibility"] = visibility
     detail["url"] = (f"/api/submissions/{detail['reservation_id']}/bundle.tar.gz"
                      if visibility["available"] else "")
-    if visibility["available"]:
+    if visibility["available"] and value("RAW_LOGS_OPEN", True):
         return
+    # Both fields quote what the bundle printed, at any length. With raw logs shut, 4 KB of each names the fault.
+    limit = 4096 if visibility["available"] else 0
     for run in detail.get("forensics", []):
-        if isinstance(run.get("worker_log"), dict):
-            run["worker_log"].update(download_url=None, explanation=[])
-        if isinstance(run.get("qualification_hold"), dict):
-            run["qualification_hold"].pop("failure_message", None)
+        if isinstance(log := run.get("worker_log"), dict):
+            log.update(download_url=None, explanation=_cut("\n".join(log["explanation"]), limit).splitlines())
+        if isinstance(hold := run.get("qualification_hold"), dict):
+            message = _cut(hold.pop("failure_message", ""), limit)
+            hold.update({"failure_message": message} if message else {})
+
+
+def _cut(text, limit):
+    return text.encode(errors="ignore")[:limit].decode(errors="ignore")
 
 
 def download_public_log(connection, spool, reservation_id, request_id, block_time):
     """Apply the same disclosure gate to direct raw-log requests."""
-    visibility = bundle_visibility(connection, reservation_id, block_time)
-    if not visibility["available"]:
+    visibility, logs_open = bundle_visibility(connection, reservation_id, block_time), value("RAW_LOGS_OPEN", True)
+    if not (visibility["available"] and logs_open):
         raise HTTPException(403, {
-            "message": "Source and raw logs are available eight hours after evaluation.",
-            "release_at": visibility["release_at"],
+            "message": "Source and raw logs are available eight hours after evaluation." if logs_open
+            else "Raw logs stay closed until this arena's hidden test is retired.",
+            "release_at": visibility["release_at"] if logs_open else None,
         }, headers={"Cache-Control": "no-store"})
     try:
         log = forensics_log(spool, reservation_id, request_id)

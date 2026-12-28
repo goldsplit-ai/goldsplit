@@ -411,7 +411,7 @@ def result_dir_for_request(root: Path, request_id: str) -> Path | None:
 _SUMMARY_LOCK = Lock()
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=1024)
 def _worker_log_summary(result_root: Path, result_json: str) -> dict[str, Any] | None:
     """Retain only the explanation of an immutable result, never its large raw log."""
     from goldsplit.eval.explain import crash_report, worker_log_lines

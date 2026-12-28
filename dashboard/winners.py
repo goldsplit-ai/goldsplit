@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from dashboard.sources import value
 from goldsplit.chain import evaluation_order as order
 from goldsplit.chain.evaluation_order import V17_REWARD_MARGIN, reward_visibility_sql, reward_comparisons
 
@@ -21,9 +22,28 @@ def excluded_claims() -> set[str]:
         return set()
 
 
+_compared: dict[object, tuple[list, dict]] = {}
+
+
+def comparisons_now(con) -> dict[str, dict]:
+    """The weight producer's ordered comparison, walked again only when a row it reads has changed.
+
+    The walk reopens and hashes every rewarded attempt, 190 ms per page on 2026-12-26; attempts are content-addressed.
+    """
+    rows = [tuple(row) for query in (
+        "SELECT sc.*,r.status,r.decision,r.block,r.event_index,r.event_subindex,r.hotkey,r.content_hash "
+        "FROM settlement_candidates sc JOIN reservations r USING(reservation_id) ORDER BY sc.reservation_id",
+        "SELECT * FROM settlement_qualifications ORDER BY reservation_id,reproduction_index",
+        "SELECT key,value FROM metadata WHERE key LIKE 'reward_%' ORDER BY key") for row in con.execute(query)]
+    database = value("DB_PATH", None)
+    if database not in _compared or _compared[database][0] != rows:
+        _compared[database] = (rows, reward_comparisons(con))
+    return _compared[database][1]
+
+
 def qualified_winners(con, *, include_waiting: bool = False) -> list[dict[str, Any]]:
     """Read reward winners, optionally including PASSes awaiting queue resolution."""
-    comparisons, excluded = reward_comparisons(con), excluded_claims()
+    comparisons, excluded = comparisons_now(con), excluded_claims()
     return [dict(row) | {"reward_eligible": False, "excluded": row["reservation_id"] in excluded}
             | reward_comparison_summary(comparisons.get(row["reservation_id"], {}))
             for row in con.execute("""
@@ -78,7 +98,7 @@ def reward_status(comparisons: dict, reservation_id: str, offer, shares, exclude
 
 def submission_reward_comparison(con, reservation_id: str, offer=None, shares=None) -> dict:
     """Use the same ordered comparison as the weight producer for submission details."""
-    return reward_status(reward_comparisons(con), reservation_id, offer, shares or {}, excluded_claims())
+    return reward_status(comparisons_now(con), reservation_id, offer, shares or {}, excluded_claims())
 
 
 def result_summary(speed: object) -> dict[str, Any] | None:
@@ -108,7 +128,7 @@ def list_results(con, items: list[dict[str, Any]], roots, offer, shares):
     """
     from dashboard.forensics import retained_speed
 
-    comparisons, excluded = reward_comparisons(con), excluded_claims()
+    comparisons, excluded = comparisons_now(con), excluded_claims()
     attempts = {row["reservation_id"]: row["attempt_ref_json"] for row in con.execute(
         "SELECT reservation_id, attempt_ref_json FROM qualification_dispositions WHERE reservation_id IN ("
         + ",".join("?" * len(items)) + ") ORDER BY attempt_index", [item["reservation_id"] for item in items])}
@@ -124,7 +144,7 @@ def reward_bars(con, comparisons=None):
     That is the best paid PASS that arrived earlier, at its re-time on this baseline when one is recorded, plus
     the margin. On 2026-12-23 a new image's rows read "no PASS on it yet" while the bar on them was 1.4142x.
     """
-    comparisons = reward_comparisons(con) if comparisons is None else comparisons
+    comparisons = comparisons_now(con) if comparisons is None else comparisons
     continuations = order.reward_group_continuations(con)
     remeasured = order._reward_group_remeasurements(con, continuations)
     arrival = "r.block,r.event_index,r.event_subindex,r.hotkey,r.content_hash"

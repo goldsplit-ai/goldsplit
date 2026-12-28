@@ -116,7 +116,7 @@ input[type=text] { min-width: 260px; }
 .copy:hover { color: var(--fg); }
 #drawer { position: fixed; top: 0; right: -850px; width: 820px; max-width: 94vw;
   height: 100vh; background: var(--panel); border-left: 1px solid var(--line);
-  transition: right .18s ease; z-index: 30; overflow-y: auto; padding: 20px; }
+  z-index: 30; overflow-y: auto; padding: 20px; }
 #drawer.open { right: 0; box-shadow: -18px 0 50px rgba(0,0,0,.5); }
 #drawer h3 { margin: 0 0 4px; font-size: 14px; }
 .heading-anchor { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; margin-left:4px; padding:3px; border:0; border-radius:5px; background:transparent; color:var(--muted); cursor:pointer; vertical-align:middle; }
@@ -193,6 +193,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 10px 20px 30px; color: var(
   Read-only intake view. Times shown in your locale
   (<span id="tz"></span>); dotted times are block-estimates pending exact chain lookup.
 </footer>
+<script src="/static/performance.js"></script>
+<script id="boot" type="application/json">null</script>
 <script>
 "use strict";
 const TABS = [
@@ -202,27 +204,19 @@ const TABS = [
 ];
 let tab = location.hash.replace("#", "") || "overview";
 if (!TABS.some(([id]) => id === tab)) tab = "overview";
-let arena = decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ""))
+// The server puts every tab's answers into the page (dashboard/snapshot.py), so opening a tab needs no request.
+const BOOT = JSON.parse(document.getElementById("boot").textContent) || { arena: "", answers: {} };
+let arena = BOOT.arena || decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ""))
   || new URL(location.href).searchParams.get("arena") || "";
 let arenas = [];
 let arenasCheckedAt = "";
 let allArenaEvents = false;
 let detailRequest = 0;
 let subFilters = { q: "", status: "", offset: 0 };
-let timer, metadataTimer, metricScript;
-let refreshRequest = 0, currentViewKey = "";
-const viewCache = new Map();
-
-function metrics() {
-  if (!metricScript) metricScript = new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = "/static/performance.js";
-    script.onload = resolve;
-    script.onerror = () => { metricScript = null; reject(Error("Metrics unavailable")); };
-    document.head.append(script);
-  });
-  return metricScript;
-}
+let timer, metadataTimer;
+let refreshRequest = 0, currentViewKey = "", shownView = null;
+const FRESH = 10000;  // An answer this young is shown without asking again.
+const answers = new Map();  // Request address → its last answer and when it came.
 
 document.getElementById("tz").textContent =
   Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -326,13 +320,20 @@ function arenaState(source = {}) {
   return state("not ready", "warn", "Worker state: " + (hb.state || "unknown"));
 }
 
-async function api(path) {
+function address(path) {
   const url = new URL(path, location.origin);
   if (arena && !["/api/weights", "/api/arenas", "/api/arena-events", "/api/bundle-encryption-key"].includes(url.pathname))
     url.searchParams.set("arena", arena);
-  const res = await fetch(url);
+  return url.href;
+}
+const keep = (path, data) => { answers.set(address(path), { at: Date.now(), data }); return data; };
+async function ask(path, maxAge = 0) {
+  const known = answers.get(address(path));
+  if (known && Date.now() - known.at < maxAge) return known.data;
+  const from = arena, res = await fetch(address(path));
   if (!res.ok) throw new Error(path + " → " + res.status);
-  return res.json();
+  const data = await res.json();
+  return from === arena ? keep(path, data) : data;
 }
 function table(headers, rowsHtml, empty) {
   if (!rowsHtml.length) return `<div class="empty">${esc(empty || "Nothing here.")}</div>`;
@@ -352,7 +353,7 @@ window.go = (id) => { tab = id; location.hash = id; renderTabs(); refresh(); };
 async function updateMeta() {
   const requestedArena = arena;
   try {
-    const h = arenas.find(s => s.key === arena)?.health || await api("/api/health");
+    const h = arenas.find(s => s.key === arena)?.health || await ask("/api/health");
     if (requestedArena !== arena) return;
     const chainDot = `<span class="dot" style="background:var(--${h.chain.ok ? "ok" : "bad"})"></span>`;
     const dbDot = `<span class="dot" style="background:var(--${h.db.ok ? "ok" : "bad"})"></span>`;
@@ -365,8 +366,9 @@ async function updateMeta() {
 }
 
 /* ---------------- views ---------------- */
-async function viewOverview() {
-  const [o, latest] = await Promise.all([api("/api/overview"), api("/api/submissions?limit=6"), metrics()]);
+// Each view reads through ``api``, which refresh() points at the kept answers first and at the server after that.
+async function viewOverview(api) {
+  const [o, latest] = await Promise.all([api("/api/overview"), api(LISTED)]);
   const t = o.totals;
   const days = o.submissions_per_day || [];
   const max = Math.max(1, ...days.map((d) => d.count));
@@ -393,7 +395,7 @@ async function viewOverview() {
       ${t.held ? card(t.held, "Waiting for the operator", "warn") : ""}
     </div>
     <div class="section-head"><h2>Latest submissions</h2><a href="#submissions" onclick="go('submissions')">View all →</a></div>
-    ${submissionTable(latest.items, "No submissions yet.")}
+    ${submissionTable(latest.items.slice(0, 6), "No submissions yet.")}
     <div class="activity"><section>
       <div class="section-head"><h2>Why submissions fail</h2></div>${table(["Reason", "Count"], reasons, "None failed.")}
     </section><section>
@@ -405,7 +407,7 @@ async function viewOverview() {
     </div></section></div>`;
 }
 
-async function viewQueue() {
+async function viewQueue(api) {
   const q = await api("/api/queue");
   const grading = new Set((q.active_leases || []).map((l) => l.reservation_id));
   const waiting = (q.pending || []).filter((s) => !grading.has(s.reservation_id));
@@ -451,11 +453,21 @@ async function viewQueue() {
       worker-reported request ${esc(short(hb.active_request_id, 14))}</p>`}`;
 }
 
-async function viewSubmissions() {
-  const params = new URLSearchParams({ limit: 50, offset: subFilters.offset });
-  if (subFilters.q) params.set("q", subFilters.q);
-  if (subFilters.status) params.set("status", subFilters.status);
-  const [d] = await Promise.all([api("/api/submissions?" + params), metrics()]);
+const LISTED = "/api/submissions?limit=200";
+async function viewSubmissions(api) {
+  const { q, status, offset } = subFilters, all = await api(LISTED);
+  let d;
+  if (all.total <= all.items.length) {  // The browser holds every submission, so it filters without the server.
+    const has = (s) => [s.reservation_id, s.hotkey, s.content_hash, s.target_id, s.reason]
+      .some((v) => String(v || "").toLowerCase().includes(q.toLowerCase()));
+    const found = all.items.filter((s) => (!status || s.status === status) && (!q || has(s)));
+    d = { total: found.length, items: found.slice(offset, offset + 50) };
+  } else {
+    const params = new URLSearchParams({ limit: 50, offset });
+    if (q) params.set("q", q);
+    if (status) params.set("status", status);
+    d = await api("/api/submissions?" + params);
+  }
   const statuses = ["", "published", "held", "qualified", "failed", "expired", "reserved", "deferred"];
   const page = Math.floor(subFilters.offset / 50) + 1;
   const pages = Math.max(1, Math.ceil(d.total / 50));
@@ -491,8 +503,8 @@ const statusPill = (s) => s.grading ? '<span class="pill ok">grading now</span>'
   : s.status === "failed" && !s.decision ? '<span class="pill mute">rejected</span>' : pill(s.status);
 const crashPlace = (c) => c.where ? c.where.replace(/^bundle: /, "In the bundle: ").replace(/^engine: /, "Noticed in the engine: ") : "";
 
-async function viewWinners() {
-  const [d] = await Promise.all([api("/api/winners"), metrics()]);
+async function viewWinners(api) {
+  const d = await api("/api/winners");
   const winnerRow = (w) => {
     const hc = w.hotkey_chain || {};
     const credited = rewardBasis(w);
@@ -570,7 +582,7 @@ function offerLine(o) {
     · ${o.crown_count} standing claim${o.crown_count === 1 ? "" : "s"}</div>`;
 }
 
-async function viewMiners() {
+async function viewMiners(api) {
   const d = await api("/api/miners");
   const rows = d.items.map((m) => `<tr>
     <td>${key(m.hotkey, m.hotkey_links)}</td>
@@ -592,7 +604,7 @@ async function viewMiners() {
       rows, "No submissions yet.")}`;
 }
 
-async function viewTimeline() {
+async function viewTimeline(api) {
   const [ev, w] = await Promise.all([api(allArenaEvents && arenas.length ? "/api/arena-events" : "/api/events?limit=200"), api("/api/weights?limit=20")]);
   const tone = { CROWN: "crown", ADOPTION: "ok", HOLD: "ok", STACK_TRANSITION: "info" };
   const rows = ev.items.map((e) => `<tr>
@@ -627,7 +639,7 @@ async function viewTimeline() {
     ${table(["Seq","Status","Projection","Submit block","Confirmed","Reason"], wRows, "No follower journal rows.")}`;
 }
 
-async function viewSystem() {
+async function viewSystem(api) {
   const h = await api("/api/health");
   const hb = h.gpu_heartbeat || {}, relay = h.relay_heartbeat || {};
   const procs = h.processes.map((p) => `<tr>
@@ -718,19 +730,26 @@ window.openDetail = async (rid) => {
   const el = $("#drawer");
   el.innerHTML = '<p class="muted">Loading…</p>';
   el.classList.add("open");
-  let d;
-  try { [d] = await Promise.all([api("/api/submissions/" + rid), metrics()]); }
-  catch {
-    if (request === detailRequest) el.innerHTML = '<button class="btn" onclick="closeDetail()">✕ close</button><p class="muted">Unable to load this submission.</p>';
-    return;
+  let shown = "";
+  try {
+    for (const maxAge of [Infinity, FRESH]) {  // The kept answer at once, then the server's if that one is old.
+      const d = await ask("/api/submissions/" + rid, maxAge), next = JSON.stringify(d);
+      if (request !== detailRequest) return;
+      if (next !== shown) drawDetail(el, d);
+      shown = next;
+    }
+  } catch {
+    if (request === detailRequest && !shown) el.innerHTML = '<button class="btn" onclick="closeDetail()">✕ close</button><p class="muted">Unable to load this submission.</p>';
   }
-  if (request !== detailRequest) return;
+};
+function drawDetail(el, d) {
   history.replaceState(null, "", submissionURL(d.reservation_id));
   const kv = (k, v) => `<dt>${esc(k)}</dt><dd>${v}</dd>`;
   const sourceHidden = d.bundle_visibility && !d.bundle_visibility.available;
+  const logsShut = d.arena?.raw_logs_open === false;
   const sourceNotice = d.bundle_visibility?.release_at
-    ? `Source and raw logs available ${new Date(d.bundle_visibility.release_at * 1000).toLocaleString()}`
-    : "Source and raw logs become available eight hours after the final evaluation result.";
+    ? `Source${logsShut ? "" : " and raw logs"} available ${new Date(d.bundle_visibility.release_at * 1000).toLocaleString()}`
+    : `${logsShut ? "Source becomes" : "Source and raw logs become"} available eight hours after the final evaluation result.`;
   let sourceLink = sourceHidden ? esc(sourceNotice) : esc(d.url || "Not recorded");
   try {
     const source = new URL(d.url, location.origin);
@@ -792,7 +811,7 @@ window.openDetail = async (rid) => {
       <div class="forensics-head"><code>${esc(short(r.request_id, 16))}</code>
         ${pill(r.result_state || "no result")}
         <span class="pill ${complete ? "ok" : "warn"}">${esc(log.retention)} logs</span>
-        ${log.download_url ? `<a class="btn" href="${esc(log.download_url)}">Download ${complete ? "full" : "retained"} raw output (.log)</a>` : `<span class="muted small">${esc(sourceNotice)}</span>`}
+        ${log.download_url ? `<a class="btn" href="${esc(log.download_url)}">Download ${complete ? "full" : "retained"} raw output (.log)</a>` : `<span class="muted small">${esc(logsShut ? "Raw logs stay closed until this arena's hidden test is retired. Eight hours after the result, the first 4 KB of the run's summary appears below." : sourceNotice)}</span>`}
       </div>
       ${qualificationError}
       ${log.explanation?.length ? `<p class="muted small">Worker log ${Number(log.size).toLocaleString()} bytes · sha256 <code>${esc(short(log.sha256, 18))}</code></p>
@@ -814,7 +833,7 @@ window.openDetail = async (rid) => {
   const forensics = `<h2>Full log</h2>
     ${d.forensics_error ? `<div class="callout">Forensics unreadable: ${esc(d.forensics_error)}</div>` :
       forensicRuns || '<div class="empty">No request-scoped log was retained for this submission. Older evaluations predate worker-log retention.</div>'}
-    ${forensicRuns && !sourceHidden ? '<p class="muted small">The download holds everything the engine and its adapter printed for this submission. "Partial" means some of it was cut off or lost.</p>' : ""}`;
+    ${forensicRuns && !sourceHidden && !logsShut ? '<p class="muted small">The download holds everything the engine and its adapter printed for this submission. "Partial" means some of it was cut off or lost.</p>' : ""}`;
   el.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:start">
       <div style="min-width:0"><h3>Submission<button class="heading-anchor" title="Copy link to this submission" aria-label="Copy link to this submission" onclick="copySubmissionLink(this)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button></h3>
@@ -854,7 +873,7 @@ window.openDetail = async (rid) => {
       ${baselineCard}
       ${leases.length ? table(["Stage","State","Claimed","Reason"], leases) : ""}
     </details>`;
-};
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeDetail();
 });
@@ -866,27 +885,23 @@ const VIEWS = { overview: viewOverview, queue: viewQueue, submissions: viewSubmi
 
 async function refresh() {
   const request = ++refreshRequest;
-  const cacheSlot = JSON.stringify([arena, tab]);
   const key = JSON.stringify([arena, tab, tab === "submissions" ? subFilters : null,
     tab === "timeline" ? allArenaEvents : null]);
   clearTimeout(timer);
   const view = $("#view"), status = $("#view-status");
-  const cached = viewCache.get(cacheSlot);
-  const content = cached?.key === key ? cached.content : null;
-  if (currentViewKey !== key) view.innerHTML = content ?? '<p class="muted">Loading…</p>';
+  const opened = currentViewKey !== key;
+  if (opened) { view.innerHTML = '<p class="muted">Loading…</p>'; shownView = null; }
   currentViewKey = key;
   status.textContent = "";
   try {
-    const next = await VIEWS[tab]();
-    if (request !== refreshRequest) return;
-    if (next !== content && !view.querySelector("input:focus,select:focus")) {
-      viewCache.set(cacheSlot, {key, content:next});
-      view.innerHTML = next;
+    for (const maxAge of opened ? [Infinity, FRESH] : [FRESH]) {
+      const next = await VIEWS[tab]((path) => ask(path, maxAge));
+      if (request !== refreshRequest) return;
+      if (next !== shownView && !view.querySelector("input:focus,select:focus")) view.innerHTML = shownView = next;
     }
-    status.textContent = "";
   } catch (err) {
     if (request !== refreshRequest) return;
-    if (content === null) view.innerHTML = `<div class="empty">Failed to load: ${esc(err.message)}</div>`;
+    if (shownView === null) view.innerHTML = `<div class="empty">Failed to load: ${esc(err.message)}</div>`;
     else status.textContent = `Refresh failed: ${err.message}. Showing previous data.`;
   }
   if (request === refreshRequest && !document.hidden) timer = setTimeout(refresh, 15000);
@@ -898,7 +913,7 @@ async function refreshMetadata() {
   if (!document.hidden) metadataTimer = setTimeout(refreshMetadata, 15000);
 }
 async function loadArenas() {
-  const data = await api("/api/arenas");
+  const data = await ask("/api/arenas", FRESH);
   arenasCheckedAt = new Date().toLocaleTimeString();
   arenas = data.items;
   arena = arenas.find(s => s.slug === arena)?.key || arena;
@@ -929,14 +944,25 @@ $("#arena-select").onchange = async e => {
   renderArenas();
   updateMeta();
   refresh();
+  keepDetails();
 };
+// The recent submissions follow in one request, so that opening one needs none.
+async function keepDetails() {
+  const from = arena;
+  try {
+    const recent = await ask("/api/details");
+    if (from === arena) for (const d of recent.items) keep("/api/submissions/" + d.reservation_id, { ...d, arena: recent.arena });
+  } catch { /* Each submission then loads when it is opened. */ }
+}
 async function start() {
   const linkedSubmission = new URL(location.href).searchParams.get("submission");
+  for (const [path, data] of Object.entries(BOOT.answers)) keep(path, data);
   renderTabs();
   refresh();
   if (linkedSubmission) openDetail(linkedSubmission);
   await refreshMetadata();
   history.replaceState(null, "", submissionURL(new URL(location.href).searchParams.get("submission")));
+  keepDetails();
 }
 document.addEventListener("visibilitychange", () => {
   clearTimeout(timer);

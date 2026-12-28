@@ -121,7 +121,7 @@ def _retained_qualification(
                                            reservation_id, target_id))
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=1024)
 def _qualification_summary(root: Path, result_json: str, reservation_id: str, target_id: str):
     """Cache the compact verified report; new result bytes invalidate pending or replaced results."""
     result = json.loads(result_json)

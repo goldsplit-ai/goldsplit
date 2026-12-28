@@ -1,5 +1,6 @@
 """Request-scoped dashboard sources; presentation never changes reward authority."""
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -43,6 +44,7 @@ class DashboardSource:
         return {"key": self.key, "slug": self.slug or self.key,
                 "label": self.label, "model": self.model,
                 "submissions_open": self.submissions_open,
+                "raw_logs_open": self.values["RAW_LOGS_OPEN"],
                 "scale_note": (self.scale_estimates or {}).get("note"),
                 "weights_status": "included in global offer" if self.weights_included
                 else "weights off / not yet in served vector"}
@@ -120,12 +122,12 @@ def load_sources(path, network, netuid, enrich):
         raise ValueError("enrichment cache cannot be an intake database")
     result, databases, caches, private_roots = {}, set(), set(), []
     for row in raw["sources"]:
-        if set(row) - {"submissions_open", "scale_estimates", "worker_arena"} != {
+        if set(row) - {"submissions_open", "raw_logs_open", "scale_estimates", "worker_arena"} != {
                 "key", "slug", "label", "model", "paths", "cache", "evidence_roots", "cutoff_reservation", "processes",
                 "weights_included", "checkpoint"}:
             raise ValueError("dashboard source fields do not match")
-        if type(row.get("submissions_open", True)) is not bool:
-            raise ValueError("submissions_open must be a boolean")
+        if any(type(row.get(name, True)) is not bool for name in ("submissions_open", "raw_logs_open")):
+            raise ValueError("submissions_open and raw_logs_open must be booleans")
         if "worker_arena" in row and (type(row["worker_arena"]) is not str or not row["worker_arena"].strip()):
             raise ValueError("worker_arena must name one competition")
         scale = row.get("scale_estimates")
@@ -156,7 +158,7 @@ def load_sources(path, network, netuid, enrich):
                 or not any(n.startswith("/") for n in needles) for needles in row["processes"].values()):
             raise ValueError("process checks require command arguments and an absolute source path")
         values = {_PATHS[name]: p for name, p in paths.items()}
-        values.update(WORKER_ARENA=row.get("worker_arena", ""),
+        values.update(WORKER_ARENA=row.get("worker_arena", ""), RAW_LOGS_OPEN=row.get("raw_logs_open", True),
                       QUAL_EVIDENCE_EXTRA=extras, CUTOFF_RESERVATION=row["cutoff_reservation"],
                       ENRICHER=Enrichment(cache, network, netuid))
         result[key] = DashboardSource(key, row["label"], row["model"], values,
@@ -370,6 +372,20 @@ class DashboardJSON(JSONResponse):
         return super().render(content)
 
 
+@contextmanager
+def reading():
+    """Share one process table and one cache connection per source between all reads inside."""
+    token, opened = _process_tables.set({}), {}
+    current = readers.set(opened)
+    try:
+        yield
+    finally:
+        readers.reset(current)
+        for connection in opened.values():
+            connection.close()
+        _process_tables.reset(token)
+
+
 def install_sources(app, api):
     """Bind existing routes to per-request sources and expose all-plane health."""
     path = os.environ.get("GOLDSPLIT_DASH_SOURCES")
@@ -382,16 +398,8 @@ def install_sources(app, api):
 
     @app.middleware("http")
     async def request_reads(request, call_next):
-        token = _process_tables.set({})
-        opened = {}
-        current = readers.set(opened)
-        try:
+        with reading():
             return await call_next(request)
-        finally:
-            readers.reset(current)
-            for connection in opened.values():
-                connection.close()
-            _process_tables.reset(token)
 
     @app.get("/{arena}", include_in_schema=False)
     def arena_page(arena: str, request: Request):

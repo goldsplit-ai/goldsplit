@@ -17,7 +17,8 @@ incumbents or base runtimes—while keeping fuzzy structural similarity strictly
 - **8-hour post-result disclosure delay (`dashboard/disclosure.py`):** Evaluation
   outcomes remain visible immediately, while bundle download links, raw worker logs, and
   source-bearing exception messages stay withheld until **8 hours (28,800 s)** after the
-  finalized result block with no active evaluation lease.
+  finalized result block with no active evaluation lease. An arena set to
+  `raw_logs_open: false` keeps raw logs closed until its hidden test is retired.
 - **Finalized chain priority:** The intake loop reserves the full finalized reveal
   history in canonical `(block, event, subevent)` order before fetching bytes. Priority
   comes strictly from chain order—never HTTP latency, scheduling order, or wall clock.

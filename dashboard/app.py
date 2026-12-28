@@ -29,6 +29,7 @@ from dashboard.forensics import (
     submission_qualifications,
 )
 from dashboard.enrichment import Enrichment
+from dashboard.snapshot import install_snapshots, start
 from dashboard.social import install_social, submission_page
 from dashboard.sources import (
     DashboardJSON, selected, value, install_sources, process_matches, scope_reservations, current_spools, worker_heartbeats,
@@ -871,6 +872,7 @@ def _sqlite_error(_req: Any, exc: sqlite3.Error) -> JSONResponse:
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 install_social(app, globals())
 install_sources(app, globals())
+install_snapshots(app)
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)
 if ENRICH:
     ENRICHER.start()
@@ -878,6 +880,7 @@ if ENRICH:
 
 if __name__ == "__main__":
     import uvicorn
+    start(app)
     uvicorn.run(
         app,
         host=os.environ.get("GOLDSPLIT_DASH_HOST", "127.0.0.1"),
