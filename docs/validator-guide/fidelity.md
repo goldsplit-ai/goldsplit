@@ -44,7 +44,8 @@ PASS    when passing_rows / 256 >= 0.75 on every compared call (zero violations)
     `integrations/vllm_plugin.py` has no `forward_native` twin: it snapshots mutated
     inputs/state, runs stock **twice** to measure stock variance, restores state, runs
     the candidate, and grades outputs + live state rows under the `0.75` bar. Deterministic
-    ops therefore rely on the sealed `row_floor_ppm` (e.g. `150_000` on Qwen4).
+    ops therefore rely on the sealed `row_floor_ppm` (e.g. `150_000` on Qwen4). Engine
+    start-up steps are not graded: the audit begins once `compile_or_warm_up_model` returns.
 
     A fully sampled vLLM Gated DeltaNet audit tracks **validator-owned stock state**
     across speculative decode steps without coupling to any candidate scratch format.

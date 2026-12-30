@@ -130,6 +130,49 @@ def test_audit_grades_routed_output_in_a_slotted_moe_record(tmp_path, monkeypatc
     assert row["violations"] and not row["compare_errors"] and not row["baseline_refused"]
 
 
+def test_audit_grades_target_and_draft_only_after_the_engine_warmed_up(tmp_path, monkeypatch):
+    from goldsplit import audit, registry
+    from goldsplit.integrations import sglang_nodes, vllm_cache_audit, vllm_plugin
+
+    class Loader:
+        def load_model(self, vllm_config, model_config, prefix=""):
+            layers = torch.nn.ModuleList([torch.nn.Identity()])
+            return torch.nn.ModuleDict({"model": torch.nn.ModuleDict({"layers": layers})})
+
+    class Worker:
+        def compile_or_warm_up_model(self):
+            return serve()
+
+    def serve():
+        return [float(model.model.layers[0](torch.ones(256, 4))[0, 0]) for model in models]
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", SimpleNamespace(BaseModelLoader=Loader))
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", SimpleNamespace(Worker=Worker))
+    for name, value in (("ACTIVE", "1"), ("BUNDLE_PATH", "b"), ("SLOT_AUDIT", "1"), ("SEAM_RECEIPT_DIR", str(tmp_path))):
+        monkeypatch.setenv(f"GOLDSPLIT_{name}", value)
+    monkeypatch.setitem(audit._state, "rate", None)
+    monkeypatch.setitem(vllm_plugin._ENGINE, "starting", None)
+    for owner, field in ((audit, "_first_block"), (audit, "_stats"), (receipts, "_CALLS"),
+                         (sglang_nodes, "_pooled"), (sglang_nodes, "_noise")):
+        monkeypatch.setattr(owner, field, {})
+    monkeypatch.setattr(vllm_plugin, "_active_bundle_roles", lambda: None)
+    monkeypatch.setattr(vllm_plugin, "_load_bundle_for_role", lambda role: True)
+    monkeypatch.setattr(vllm_cache_audit, "wanted", lambda bundle: False)
+    reg = KernelRegistry()
+    for slot in ("model.layers.*", "model.layers.1"):  # the target's one layer, then the drafter's
+        reg.register(KernelImpl(slot, "wrong", lambda module, x: 2 * x, eligibility=Eligibility()))
+    reg.enable()
+    monkeypatch.setattr(registry, "REGISTRY", reg)
+    vllm_plugin._install_model_loader_hook()
+    target, draft = (SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=1)) for _ in range(2))
+    models = [Loader().load_model(SimpleNamespace(model_config=target), config) for config in (target, draft)]
+    assert serve() == Worker().compile_or_warm_up_model() == [2.0, 2.0]
+    assert not receipts.collect(tmp_path, "audit")
+    assert serve() == [2.0, 2.0]
+    assert {row["slot"]: row["violations"] for row in receipts.collect(tmp_path, "audit")} == {
+        "model.layers.*": 1, "model.layers.1": 1}
+
+
 def test_vllm_engine_caches_sampling_defaults_retries_flush_and_validates_top_p(tmp_path, monkeypatch) -> None:
     diff_calls = {"n": 0}
     flush_outcomes = iter([False, False, True, False, False])

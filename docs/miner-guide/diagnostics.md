@@ -116,7 +116,7 @@ Qualification runs up to 2 fresh candidate boots on the same physical lane as th
 
 | Code / symptom | Verdict & hotkey | Cause & fix |
 |---|---|---|
-| `slot_audit_failed` | `FAIL` (spent) | **Zero-tolerance:** any single 256-row window with `< 75%` passing rows fails. Row tolerance is `clamp(max(row_floor, 3 * twin_p90), row_floor, 0.40)`. vLLM has no `forward_native` twin (runs stock twice) and relies on the arena's `row_floor_ppm` (e.g. `150000` = 15% on Qwen4). Match stock formula, scaling, mask, dtype, and KV/state writes at live shapes. |
+| `slot_audit_failed` | `FAIL` (spent) | **Zero-tolerance:** any single 256-row window with `< 75%` passing rows fails. Row tolerance is `clamp(max(row_floor, 3 * twin_p90), row_floor, 0.40)`. vLLM has no `forward_native` twin (runs stock twice) and relies on the arena's `row_floor_ppm` (e.g. `150000` = 15% on Qwen4); its engine start-up steps are not graded. Match stock formula, scaling, mask, dtype, and KV/state writes at live shapes. |
 | `audit_not_covered` | `NO_DECISION` (**not** spent) | Too few audited calls/windows ran to grade the slot. Validator re-evaluates; locally, use the arena's full development requests. |
 | `completed(captured=false)` / `never invoked inside a CUDA-graph capture` | `FAIL` (spent) | Claimed node ran only eagerly on at least one rank. Remove shape filters that exclude captured batches and fix capture blockers ([CUDA graph safety](graph-safety.md)). |
 | `candidate_never_executed` | `FAIL` (spent) | Every rank loaded the slot, but no call routed to your candidate (or `tree_cache` returned `None` on every engine). Ensure node domains only constrain `dtype`, `last_dim`, `architecture` (`sm90`/`sm103`), or `graph_mode`, and `tree_cache` declares no filters. |

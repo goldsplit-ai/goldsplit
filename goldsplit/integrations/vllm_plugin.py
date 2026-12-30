@@ -36,6 +36,7 @@ logger = logging.getLogger("goldsplit.integrations.vllm_plugin")
 
 _STOCK_LOAD = "_goldsplit_vllm_stock_load_model"
 _LIVE_PROJECTION = contextvars.ContextVar("goldsplit_live_projection", default=False)
+_ENGINE = {"starting": None}  # None until ``_hold_audit_until_started``
 _ENTROPY_WRAPPED = "_goldsplit_vllm_entropy_wrapped"
 _SD_WRAPPED = "_goldsplit_vllm_sd_wrapped"
 _ENTROPY_TARGETS = frozenset({
@@ -415,6 +416,31 @@ def _track_projection():
     GPUModelRunner.sample = sample
 
 
+def _hold_audit_until_started():
+    """Grade no node call until vLLM's own start-up steps are over.
+
+    The last one runs ``max_num_seqs`` copies of a padding row, so one row's rounding
+    filled a whole window and failed three bundles on calls no client is served
+    (``model.layers.40``, 2026-12-28 and 2026-12-30). Every rank leaves
+    ``compile_or_warm_up_model`` before the first request. Ranks meet that request on
+    different steps, so switching on it would split their audit draws.
+    """
+    if _ENGINE["starting"] is not None:  # the target loaded before the drafter
+        return
+    from vllm.v1.worker.gpu_worker import Worker
+
+    original = Worker.compile_or_warm_up_model
+
+    @functools.wraps(original)
+    def compile_or_warm_up_model(self):
+        times = original(self)
+        _ENGINE["starting"] = False
+        return times
+
+    Worker.compile_or_warm_up_model = compile_or_warm_up_model
+    _ENGINE["starting"] = True
+
+
 def make_vllm_node_dispatcher(
     slot: str,
     module,
@@ -471,7 +497,7 @@ def make_vllm_node_dispatcher(
             return stock(*args, **kwargs)
         in_graph = _in_cuda_graph()
         expected = twin = None
-        if not in_graph and audit_state["rate"] != 0.0 and _audit.sampled(node_key):
+        if not in_graph and audit_state["rate"] != 0.0 and not _ENGINE["starting"] and _audit.sampled(node_key):
             changed = _rebound(sealed)
             if changed is not None:
                 failure = RuntimeError(
@@ -833,6 +859,7 @@ def _install_model_loader_hook() -> None:
             _active_bundle_roles()  # receipts a missing or malformed bundle before the manifest read below
             if vllm_cache_audit.wanted(os.environ["GOLDSPLIT_BUNDLE_PATH"].strip()):
                 vllm_cache_audit.install()
+            _hold_audit_until_started()
         if not _load_bundle_for_role("worker"):
             return model
         from goldsplit.registry import REGISTRY

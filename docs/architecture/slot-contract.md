@@ -91,6 +91,9 @@ def entry(prepared, *args, **kwargs):
     2. Because deterministic vLLM kernels yield zero twin error, row tolerance relies on
        the arena's sealed `row_floor_ppm` (for example, `150000` ppm = 15% on Qwen4),
        capped at `0.40`, with the same 256-row window and 75% passing-row bar.
+    3. Grading starts when the worker's `compile_or_warm_up_model` returns. vLLM's own
+       start-up steps feed copies of one padding row and answer no client, so they are not
+       graded; every request after that can be, including the validator's warmup requests.
 
 Discrete integer or boolean tensors (expert IDs, token indices, masks) use positional
 mismatch fraction under the same tolerance and 75% bar. Router weights remain paired with
