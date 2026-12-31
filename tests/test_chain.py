@@ -436,6 +436,23 @@ def test_stale_cursor_uses_complete_history_without_scanning_empty_blocks():
     assert visited == [99]
 
 
+def test_stale_cursor_pages_back_only_for_a_hotkey_whose_kept_reveals_are_all_newer():
+    st = _MockSubtensor(
+        hotkeys=["before", "after"],
+        block=100,
+        revealed={
+            "before": tuple((block, f"old-{block}") for block in range(1, 13)),
+            "after": tuple((block, f"new-{block}") for block in range(41, 53)),
+        },
+    )
+    pages: list[int] = []
+    original = st.query_map
+    st.query_map = lambda **query: pages.append(query["block"]) or original(**query)
+    snapshot = chain.read_finalized_reveal_history(st, netuid=1, after_block=20)
+    assert [row.block for row in snapshot.reveals] == list(range(41, 53))
+    assert pages == [100, 42]
+
+
 def test_same_hotkey_same_block_payloads_use_lexical_suborder_only():
     st = _MockSubtensor(
         hotkeys=["alice", "bob"],
