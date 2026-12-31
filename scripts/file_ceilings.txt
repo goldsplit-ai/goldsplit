@@ -1,7 +1,7 @@
 # Reviewed line ceilings for every tracked Python file at or above 900 lines.
 # A listed file may only shrink. An unlisted file that reaches the band must be
 # added here in the same diff and justified in review, or split. check_loc_ratchet.py
-goldsplit/chain/__init__.py 1254
+goldsplit/chain/__init__.py 1252
 goldsplit/chain/archive.py 1346
 goldsplit/chain/evaluation_recovery_store.py 1124
 goldsplit/chain/intake.py 2905

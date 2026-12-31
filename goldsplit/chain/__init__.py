@@ -949,7 +949,13 @@ def _raw_reveal_page(subtensor, netuid: int, block: int) -> dict[str, tuple]:
 def _storage_history(
     subtensor, netuid: int, *, finalized_block: int, after_block: int | None = None
 ) -> Counter[tuple[int, str, str]]:
-    """Recover complete finalized storage history with bounded backwards pages."""
+    """Recover every finalized reveal newer than ``after_block`` with bounded backwards pages.
+
+    Storage keeps a hotkey's latest reveals, so an older page can hold a newer-than-cursor
+    row only while all of them are newer than the cursor. Paging on regardless walked a
+    recycled netuid back to months-old blocks, which the public archive refuses, and kept
+    mainnet intake down for 14 hours after a chain halt (2026-12-30).
+    """
 
     observed: Counter[tuple[int, str, str]] = Counter()
     if after_block is not None and (
@@ -992,9 +998,8 @@ def _storage_history(
                     continue
                 blocks.append(block)
                 page_counts[(block, hotkey, data)] += 1
-            if after_block is None and len(history) >= CHAIN_REVEAL_HISTORY_CAP:
-                oldest = min(blocks)
-                saturated_oldest.append(oldest)
+            if len(blocks) >= CHAIN_REVEAL_HISTORY_CAP:
+                saturated_oldest.append(min(blocks))
         for key, count in page_counts.items():
             observed[key] = max(observed[key], count)
         if len(observed) > MAX_REVEAL_HISTORY_ROWS:
@@ -1029,15 +1034,8 @@ def read_finalized_reveal_history(
         and finalized_block - after_block <= MAX_INCREMENTAL_REVEAL_BLOCK_SCAN
     )
     storage = _storage_history(
-        subtensor,
-        netuid,
-        finalized_block=finalized_block,
-        after_block=after_block if scan_incrementally else None,
+        subtensor, netuid, finalized_block=finalized_block, after_block=after_block
     )
-    if after_block is not None and not scan_incrementally:
-        storage = Counter(
-            {key: count for key, count in storage.items() if key[0] > after_block}
-        )
     blocks = (
         tuple(range(after_block + 1, finalized_block + 1))
         if scan_incrementally

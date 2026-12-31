@@ -26,7 +26,8 @@ brief exclusive-lock collisions from peer controllers (`8 x 0.25s`) before raisi
 executes seven stages:
 
 1. **Read finalized history** past the durable cursor in canonical
-   `(block, event_index, event_subindex, hotkey, content_hash)` order.
+   `(block, event_index, event_subindex, hotkey, content_hash)` order. However far the
+   cursor is behind, the walk stops at it and never reads older reveal storage.
 2. **Reserve before transport** so slow hosting cannot reorder priority, applying
    `IntakePolicy.max_evaluated_per_hotkey` (`1`) and expiring stale queued rows.
 3. **Fetch and decrypt privately** into the owner-private `0700` fetch tree (never mounted
