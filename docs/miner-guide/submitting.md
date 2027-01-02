@@ -3,16 +3,16 @@
 Submitting a bundle commits its plaintext tree hash and an anonymous HTTPS URL to its encrypted `.sealed` archive via a hotkey-signed timelock commit-reveal. There is no TAO submission fee; intake admits one evaluated submission per registered hotkey (`max_evaluated_per_hotkey = 1`).
 
 !!! success "Opens on Monday, 4 January 2027: DeepSeek V4.1 Flash 1214 on eight B300s, Bittensor SN97"
-    - Submissions count from the opening block, which will be named here. Anything committed earlier isn't read; commit
-      it again.
+    - Submissions count from the opening block, which will be named here. Commit anything you sent earlier again.
     - `NET=finney`, `NETUID=97`, target `engine_files` ([how to write one](engine-files.md)), and
       `arena = "dsv41flash1214-b300-node-v1"` in the bundle's `[competition]` table. A bundle without that arena name is
       never graded and blocks its hotkey.
+    - Stock and every entry run in the public image `docker.io/primarchlion/goldsplit-dsv41flash:1214` (27 GB). Its digest
+      is on [the arena's page](https://github.com/goldsplit-ai/goldsplit/blob/main/examples/arena_inputs/dsv41flash/README.md).
     - The arena takes **100%** of SN97's miner weight. Until its first rewarded winner that weight is burned.
-    - An entry is paid if it earns at least **4%** more per node-hour than the best paid entry before it, or than stock
-      if there is none.
-    - Registering a hotkey burns SN97's current registration cost. Submitting costs nothing more than the transaction
-      fee. Each hotkey gets one graded submission in this arena, also if it has been graded in an earlier one.
+    - An entry is paid if it earns **4%** more per node-hour than the best paid entry, or than stock if there is none.
+    - Registering a hotkey burns SN97's current registration cost. Each hotkey gets one graded submission in this arena,
+      also if it has been graded in an earlier one.
     - The Qwen 4 35B arena closes when this one opens, and its winners are paid until then.
     - Follow your submission on the [dashboard](https://dash.goldsplit.ai/). `chain-status` does not work on SN97 yet.
 
