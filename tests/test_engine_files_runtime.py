@@ -367,3 +367,18 @@ def test_the_hook_leaves_an_entrys_modules_alone_and_loads_no_bundle(tmp_path):
            ENTRY_REPLACED_ENV: "sglang.srt.layers.logits_processor"}
     done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
     assert done.stdout.strip() == "['sglang.srt.sampling.sampling_params_pool'] False", done.stderr
+
+
+@pytest.mark.parametrize(("gpus", "cpus"), [(None, []), ("0,1", [6, 8, 9]), ("2,3", [13])])
+def test_the_1214_images_thread_pins_leave_the_reply_check_alone(monkeypatch, gpus, cpus):
+    """Only a winner gets to the check, where the worker names no GPUs. The helper crashed it (B300, 2027-01-02)."""
+    patch = (REPO / "examples/arena_inputs/dsv41flash/arena-cpus.patch").read_text()
+    added = patch.split("+++ b/python/sglang/srt/utils/arena_cpus.py\n")[1].splitlines()[1:]
+    exec("\n".join(line[1:] for line in added), helper := {})
+    monkeypatch.setenv("GOLDSPLIT_CPU_PINS", '{"schedulers":[4,6,11,13],"pool":[5,7],"engines":[[8,9]]}')
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", gpus) if gpus else monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    pinned = []
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, mask: pinned.extend(mask), raising=False)
+    for role, gpu in (("scheduler", 1), ("controller", 0), ("http", 0)):
+        helper["pin_thread"](role, gpu)
+    assert pinned == cpus

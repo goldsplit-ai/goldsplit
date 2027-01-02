@@ -33,6 +33,33 @@ Linux GPU host:
       --audit-row-floor-ppm 150000 --output "$OUT/combined"
     ```
 
+=== "DeepSeek V4.1 Flash 1214 (8×B300, SGLang)"
+
+    Uses [`examples/arena_inputs/dsv41flash`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/dsv41flash)
+    built on `lmsysorg/sglang-nightly:nightly-dev-20261229-7d214fd5` (Python 3.12, one engine
+    on all eight GPUs). It takes [engine file entries](../miner-guide/engine-files.md), which
+    `goldsplit check` doesn't cover. The command starts an entry's servers with the
+    validator's own launcher, on port 10000, or 30000 when there are several. `$MERGED` is the
+    image's `sglang` with your files laid over it. `$CHANGED` lists the modules among
+    `SEEDED_MODULES` whose files you changed, such as
+    `sglang.srt.speculative.dspark_components.dspark_verify`, with commas between them, and is
+    empty if you changed none. `$CACHE` keeps the compiled kernels between runs, and a boot
+    without them takes about 25 minutes. The arena's container
+    [has less room](../miner-guide/engine-files.md#how-the-validator-runs-it) than this one.
+
+    ```bash
+    build_dir=$(mktemp -d) && mkdir "$build_dir/src"
+    git archive HEAD | tar -x -C "$build_dir/src"
+    docker build -t goldsplit-dsv41flash -f examples/arena_inputs/dsv41flash/Dockerfile "$build_dir"
+    docker run --rm -i --gpus all --network host --ipc host --ulimit memlock=-1 \
+      -e GOLDSPLIT_SEEDED_SAMPLING=1 -e GOLDSPLIT_ENTRY_REPLACED_MODULES="$CHANGED" \
+      -e HOME=/cache/home -e SGLANG_CACHE_DIR=/cache/sglang -v "$CACHE:/cache" \
+      -v "$MODEL:/model:ro" -v "$PWD/my_entry/serve.json:/serve.json:ro" \
+      -v "$MERGED:/sgl-workspace/sglang/python/sglang:ro" goldsplit-dsv41flash \
+      /usr/bin/python3.12 -m goldsplit.eval.entry_launcher /serve.json \
+      '{"model_path": "/model", "trust_remote_code": true}'
+    ```
+
 === "Kimi K3.1 Pro (8×B300, vLLM)"
 
     Uses [`examples/arena_inputs/kimik31pro`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro)
