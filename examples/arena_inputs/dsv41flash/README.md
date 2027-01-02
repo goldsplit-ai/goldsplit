@@ -21,10 +21,12 @@ The engine image is SGLang's nightly of 29 December 2026
 `Dockerfile`). SGLang is as published except for two patches. `sglang-62551.patch` is a fix SGLang
 merged a few hours later. Without it an engine now and then dies while it loads its kernels, because
 the garbage collector's hook looks at objects another thread is still building. `arena-cpus.patch`
-puts ten threads, the eight schedulers, the DP controller and the HTTP server, on the cores that the
-validator names in `GOLDSPLIT_CPU_PINS`. The build adds Goldsplit and `orjson`, and moves the image's
-Python packages to where `/usr/bin/python3.12` finds them, because a lease starts that interpreter.
-Build it from the repository root.
+puts the schedulers, the DP controller and the HTTP server on the cores that the validator names in
+`GOLDSPLIT_CPU_PINS`. The build adds Goldsplit and `orjson`, and moves the image's Python packages to
+where `/usr/bin/python3.12` finds them, because a lease starts that interpreter. The validator's own
+build is public (27 GB), and your files have to run in it:
+`docker.io/primarchlion/goldsplit-dsv41flash@sha256:9ee3edabc5a50b90747cfc410d7d502ee2c9a692b80b92c7cde7e0f5c5116c50`.
+This makes one from the repository root.
 
 ```bash
 build_dir=$(mktemp -d) && mkdir "$build_dir/src"
