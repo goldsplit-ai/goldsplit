@@ -10,10 +10,8 @@ flowchart LR
     C --> M{"Pool mode"}
     M --> S["Standalone<br/>1M ppm · full stall"]
     M --> A["Static multi-arena<br/>frozen % and stall_bonus_ppm"]
-    M --> I["Joint Ingot<br/>goldsplit_ppm and paid_kings"]
     S --> W["Weight Offer (1M ppm)<br/>confirmed pub locks d"]
     A --> W
-    I --> W
 ```
 
 ## Active policy (`goldsplit.emissions.v1.7`) {: #legacy-v1 }
@@ -54,19 +52,11 @@ New PASS claims hold their decay factor at `1` until the first confirmed on-chai
 
 In standalone single-store mode, credits normalize to `1,000,000 ppm` by largest remainder. If a claimant leaves the metagraph, its share routes to `validator_hotkey` for that tick and returns if it re-registers. A validator rebuild keeps the original PASS payable without creating a second claim as long as source artifact, attribution, target, and target contract still match.
 
-## Joint Ingot offers
-
-Joint offers (`goldsplit.ingot-allocation.v1`) combine Ingot's `paid_kings` with Goldsplit credits into a single 1,000,000-ppm vector (`chain/ingot.py`). The weight-offer service queries Ingot read-only inside Ingot's own virtualenv (`REPEATABLE READ READ ONLY`), verifying six pinned Ingot rule files byte-for-byte plus matching `netuid` and `burn_hotkey`.
-
-- **Activation latch**: Before `activation_block`, or until at least one non-burn registered Goldsplit earner exists, Ingot receives `1,000,000 ppm` and Goldsplit receives `0`. On the first qualifying block at or after `activation_block`, `metadata.ingot_allocation` permanently latches the policy digest and `first_split_block`; from then on, Ingot splits `1,000,000 - goldsplit_ppm` and Goldsplit splits `goldsplit_ppm`.
-- **Hotkey summing**: If one hotkey holds both an Ingot king and Goldsplit credit, its ppm shares add together before publishing.
-- **Absent claimants**: Unregistered or validator-hotkey Goldsplit claimants route to `burn_hotkey` (unlike standalone single-store Goldsplit, which routes to `validator_hotkey`).
-- **Fail-closed invariants**: Ingot mode refuses `.rewards.json` checkpoint fallback on a missing or busy DB, and fails closed if the Ingot split policy changes or the block regresses after activation (`ingot.py`).
-- **Mutual exclusion**: Joint Ingot offers cannot be combined with static multi-arena allocation (`arena_allocation_path`) or burn-bootstrap flags. Designated followers require a fresh joint offer with `follow-weights --require-ingot`.
+Until the store holds its first claim, the offer service sends the whole vector to `burn_hotkey`, or refuses to offer anything when none is configured.
 
 ## Static arena percentages
 
-Multi-arena deployments without Ingot can combine multiple intake stores into one V1 vector using operator-configured integer ppm rows (`600000` = 60%):
+Multi-arena deployments can combine multiple intake stores into one V1 vector using operator-configured integer ppm rows (`600000` = 60%):
 
 - **Normalization**: Configured percentages are normalized by largest remainders (tie-breaking by source name) **only when their sum exceeds `1,000,000`** (for example `40/40/40` normalizes to `33.33%` each, while `20/30` stays `20/30` and sends the `50%` remainder to `burn_hotkey`).
 - **Frozen terms at `b`**: Each submission locks the normalized arena percentage and `stall_bonus_ppm` effective at its finalized submission block `b`. Rows omitting `stall_bonus_ppm` default to full strength (`1,000,000`) and do not inherit an earlier row's reduced value.
@@ -102,13 +92,12 @@ Assume `h = 7,200` blocks (~1 day at 12 s/block), evaluated at block `n = 8,200`
    - Full stall (`stall_bonus_ppm = 1,000,000`, multiplier `2.0`): `credit_Bob = 58,021,610,372`.
    - Quarter stall (`stall_bonus_ppm = 250,000`, multiplier `1.25`; requires static arena allocation): `credit_Bob = 36,263,506,482`.
 
-Reduced `stall_bonus_ppm` terms require `arena_allocation_path` (`economics.py`), which cannot be combined with Joint Ingot (`weight_offer_service.py`); Joint Ingot therefore always uses full stall (`1,000,000`):
+Reduced `stall_bonus_ppm` terms require `arena_allocation_path` (`economics.py`):
 
-| Mode | Stall setting | Alice | Bob | Ingot paid kings |
-|---|---|---:|---:|---:|
-| Standalone Goldsplit (`1,000,000 ppm`) | Full (`1,000,000`) | `450,952 ppm` (45.10%) | `549,048 ppm` (54.90%) | — |
-| Static arena allocation (100% single-arena pool) | Quarter (`250,000`) | `567,873 ppm` (56.79%) | `432,127 ppm` (43.21%) | — |
-| Joint Ingot (`goldsplit_ppm = 500,000`) | Full (`1,000,000`) | `225,476 ppm` (22.55%) | `274,524 ppm` (27.45%) | `500,000 ppm` (summed if same hotkey) |
+| Mode | Stall setting | Alice | Bob |
+|---|---|---:|---:|
+| Standalone Goldsplit (`1,000,000 ppm`) | Full (`1,000,000`) | `450,952 ppm` (45.10%) | `549,048 ppm` (54.90%) |
+| Static arena allocation (100% single-arena pool) | Quarter (`250,000`) | `567,873 ppm` (56.79%) | `432,127 ppm` (43.21%) |
 
 Goldsplit publishes normalized validator weight ppm; actual TAO/alpha payout depends on Bittensor consensus and subnet emission.
 
@@ -116,4 +105,4 @@ Goldsplit publishes normalized validator weight ppm; actual TAO/alpha payout dep
 
 For split-role weight publishing (`weight_offer_service` → `serve-weights` → `follow-weights`), direct `set-weights`, all-uncrowned burn bootstrap (`--burn-hotkey`, `--burn-to-subnet-owner`), and hold recovery, see [Settlement and weights](../validator-guide/settlement-and-weights.md) and the [CLI reference](cli.md).
 
-Source: [`economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py), [`chain/evaluation_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py), [`chain/qualification_settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/qualification_settlement.py), [`arena_allocation.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_allocation.py), [`chain/ingot.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py), and [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py).
+Source: [`economics.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py), [`chain/evaluation_order.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/evaluation_order.py), [`chain/qualification_settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/qualification_settlement.py), [`arena_allocation.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_allocation.py), and [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py).

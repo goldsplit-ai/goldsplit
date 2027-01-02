@@ -69,8 +69,7 @@ signing wallet and signers never open `intake.sqlite3`:
 
 ```mermaid
 flowchart LR
-    DB[("intake.sqlite3<br/>(eval host)")] --> PROJ["weight_offer_service<br/>wallet-free · HMAC PUT<br/>(.rewards.json standalone fallback)"]
-    ING[("Ingot DB<br/>(optional joint)")] -. read-only .venv .-> PROJ
+    DB[("intake.sqlite3<br/>(eval host)")] --> PROJ["weight_offer_service<br/>wallet-free · HMAC PUT<br/>(.rewards.json fallback)"]
     PROJ -- "PUT /v1/current-weights" --> GW["serve-weights<br/>HTTP gateway + S3/MinIO/Hippius/local"]
     GW -- "permit-gated GET" --> FOL["follow-weights<br/>independent --journal-db<br/>block_inclusion confirm"]
     FOL --> CHAIN["Bittensor chain"]
@@ -135,7 +134,7 @@ flowchart LR
   skips signing and writes no attempt. The next tick checks the latest offer again.
   The finalized receipt's inclusion height starts reward decay. An accepted submission
   without an inclusion height raises an error and leaves the intent unconfirmed.
-  Failed commits retry on the next tick. Without `--require-ingot`, gateway outage/staleness falls
+  Failed commits retry on the next tick. Gateway outage/staleness falls
   back to last accepted weights (`mode=retained`) for up to **12 hours** (never reset on
   restart); if the window expires—or if *any* recipient in the retained offer leaves the
   metagraph—`follower_fallback.py` drops the retained offer and switches to 100%
@@ -145,57 +144,32 @@ flowchart LR
   newly active hotkeys, and optionally posts `--dashboard-url` evaluation results.
   Reveal or webhook failures never hold or control the publisher.
 
-## Joint Ingot offers
+## One arena with the whole pool
 
-To publish Ingot quantization kings and Goldsplit optimization rewards through one joint
-signer while keeping both queues independent, add `ingot` and `burn_hotkey` alongside the
-standard v2 `weight_offer_service` fields (`network`, `fallback_endpoint`, `push_url`,
-`push_credentials`, `half_life_blocks`, `refresh_blocks`). The JSON block below is an
-excerpt showing the joint-mode fields:
+Without `arena_allocation_path` the producer pays from its own intake database alone, and
+that arena's winners share all `1,000,000` ppm. This is a complete weights config:
 
 ```json
 {
   "schema": "goldsplit-standing-weights-config-v2",
-  "attribution_hotkey": "<SOLE_SIGNER_SS58>",
-  "burn_hotkey": "<INGOT_UID_0_SS58>",
+  "network": "<WSS_URL>",
+  "fallback_endpoint": "",
+  "attribution_hotkey": "<SIGNER_SS58>",
+  "burn_hotkey": "<SUBNET_OWNER_SS58>",
   "confirmation_journal": "/abs/path/follow_weights.sqlite3",
-  "ingot": {
-    "checkout": "/abs/path/ingot",
-    "rules": "/abs/path/ingot-rules-export",
-    "activation_block": 6500000,
-    "goldsplit_ppm": 500000
-  }
+  "push_credentials": "/secret/push-credentials.json",
+  "push_url": "http://127.0.0.1:8080",
+  "half_life_blocks": 7200,
+  "refresh_blocks": 101
 }
 ```
 
-| Field | Requirement |
-|---|---|
-| `checkout` | Absolute Ingot root holding its `.venv` and private database settings |
-| `rules` | Owner-controlled export of 6 files: `chain.toml` and `src/common/{__init__,config,db,reign,states}.py` |
-| `activation_block` | First finalized block at which payable non-burn Goldsplit credit may activate the split |
-| `goldsplit_ppm` | Goldsplit's integer pool share in `1..999_999` (Ingot receives `1_000_000 - goldsplit_ppm`) |
-
-- **Strict configuration and isolation:** Set `burn_hotkey` to Ingot's UID 0 hotkey and
-  `attribution_hotkey` to the sole signer; `ingot` is **mutually exclusive with
-  `arena_allocation_path`**. On every refresh, `chain/ingot.py` checks all 6 rule files
-  byte-for-byte against `checkout` and queries Ingot's `.venv/bin/python -I -B` inside
-  `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` (`5s` timeout) using Goldsplit's
-  exact finalized UID map.
-- **Permanent activation latch:** Before `activation_block`, or with no payable non-burn
-  Goldsplit credit, Ingot receives `1,000,000` ppm. The first offer at/after
-  `activation_block` with payable non-burn credit latches the split permanently in
-  `metadata.ingot_allocation` (changing split or regressing blocks fails closed). Later
-  ticks without payable Goldsplit credit route `goldsplit_ppm` to `burn_hotkey`.
-- **Pool rounding and evidence:** Each pool rounds independently to integer ppm,
-  overlapping hotkeys sum across both competitions, and unregistered/validator Goldsplit
-  shares route to `burn_hotkey` (never `validator_hotkey`). The producer writes
-  `goldsplit.ingot-allocation.v1` in `weight-allocation-evidence/` and starts a
-  submission's decay clock only after the follower confirms a publication carrying
-  positive ppm for it.
-- **No silent fallbacks:** Joint mode **refuses `.rewards.json` checkpoint fallback**
-  (both sources must reopen live on every tick). Run the signer with
-  `follow-weights --require-ingot` — disabling 12-hour retained and burn fallbacks — and
-  keep any standalone legacy setter stopped.
+Until the first claim exists the whole vector goes to `burn_hotkey`. With that field empty
+the producer refuses to offer anything instead. Such an offer names hotkeys and carries no
+allocation evidence, so the dashboard gives a hotkey's share to its one rewarded submission.
+More arenas can join later through a
+[static allocation](chain-loop.md#static-allocation-configuration), whose first row has to
+give this arena everything it had before.
 
 ## Shared current-weights endpoint
 
@@ -260,7 +234,7 @@ stateDiagram-v2
 |---|---|
 | `intent` / `pending` | Persisted before SDK call (`submitted` checked explicitly). Non-dry runs always resume in-flight projections before adopting new offers. |
 | `held` (auto-release) | Self-releases (`attempt_absent_from_finalized_chain`) only when never confirmed, past deadline, `last_update < submit_block`, and no timelocked commit exists; all other holds wait for `--release-hold`. |
-| Absent active claimant | Standalone routes share to `validator_hotkey`; Ingot routes to `burn_hotkey`. Resumes automatically on re-registration. |
+| Absent active claimant | Its share goes to `validator_hotkey`. Resumes automatically on re-registration. |
 | Recipient UID reassigned | Submission aborts or post-submit readback holds; reopen fresh finalized metagraph before retrying. |
 | Weight rate limit hit | Retryable error naming first eligible block; journal remains unchanged. |
 | Corrupt evidence or SQLite | Fail closed; restore exact content-addressed bytes or SQLite-aware backup (never hand-edit rows). |
@@ -274,7 +248,7 @@ stateDiagram-v2
 ## Source anchors
 
 - [Standing CPU supervisor](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/standing_cpu_supervisor.py), [settlement planner](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), and [transactional store](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/intake.py)
-- [Weight offer service](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py), [reward checkpoint](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/reward_checkpoint.py), and [Joint Ingot allocator](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py)
+- [Weight offer service](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py) and [reward checkpoint](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/reward_checkpoint.py)
 - [Shared weights gateway](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_share.py), [push auth](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_push_auth.py), and [object store](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/object_store.py)
 - [Follower fallback](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/follower_fallback.py), [reveal monitor](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_reveal_monitor.py), and [weight reconciler](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py)
 - [Emissions projection](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/economics.py) and [qualification settlement](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/qualification_settlement.py)

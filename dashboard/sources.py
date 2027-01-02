@@ -323,10 +323,6 @@ def _arena_targets(producer_path, sources, block):
     try:
         producer = json.loads(Path(producer_path).read_text())
         stage = json.loads(Path(producer["weights_stage_config"]).read_text())
-        if "ingot" in stage:
-            # A private two-competition plan is not a public target. Only an
-            # actual served offer can attribute a submission to this plane.
-            return {}
         if "arena_allocation_path" not in stage:
             dispatcher = json.loads(Path(producer["screen_dispatcher_config"]).read_text())
             primary = [key for key, source in sources.items()

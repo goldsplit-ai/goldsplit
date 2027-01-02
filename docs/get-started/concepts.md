@@ -84,6 +84,6 @@ validator's sealed identities, no-egress isolation, and retained evidence:
 ## Read next
 
 - [Local quickstart](quickstart.md) — install on CPU and run `scan`, `verify`, and `pytest`
-- [How rewards work](../miner-guide/incentives.md) — credit formula, margins, and Ingot splits
+- [How rewards work](../miner-guide/incentives.md) — credit formula, margins, and weight pools
 - [Slots, targets & ABIs](../miner-guide/slots.md) — exact signatures for vLLM and SGLang slots
 - [Evaluation pipeline](../architecture/pipeline.md) — full state transitions from reveal to settlement

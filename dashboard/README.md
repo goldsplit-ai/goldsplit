@@ -227,8 +227,9 @@ intake reads `waiting`, and `GOLDSPLIT_DASH_EXCLUSIONS` removes excluded claims
 from the record.
 
 `/api/winners` reads each reservation's rounded `weight_share` from the served
-offer's `submission_weights_ppm`. An absent submission gets zero. Waiting rows and
-offers without a readable breakdown get null. `/api/miners` gives the hotkey
+offer's `submission_weights_ppm`. An absent submission gets zero. An arena that holds
+the whole pool serves no breakdown, and there a hotkey's share is shown on its one
+rewarded submission. Waiting rows and offers that stay ambiguous get null. `/api/miners` gives the hotkey
 total. Both include the projection digest, effective block and `crown_count`.
 `/api/weights` shows the vector, UID, on-chain incentive and follower journal.
 
@@ -414,8 +415,8 @@ to 100% using the existing allocator; totals below 100% stay unchanged. Future
 rows do not display early, and earnings or historical submission terms do not
 alter the displayed target. A single-source producer without an allocation
 schedule shows 100% for its configured intake database and 0% for other sources.
-Missing configuration, unreadable settings, a joint plan with Ingot or two sources
-on the producer's database show no target.
+Missing configuration, unreadable settings or two sources on the producer's
+database show no target.
 `/api/arenas` exposes the result as `target_weight_ppm`; this does not enable
 weights for an arena marked weights-off. For live process tracking, set
 `weight_producer_pidfile` to the active service manager's absolute PID-file path.

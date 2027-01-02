@@ -9,7 +9,7 @@ goldsplit/chain/remote_worker_pod_service.py 1106
 goldsplit/chain/remote_worker_request_plan.py 925
 goldsplit/chain/remote_worker_spool.py 926
 goldsplit/chain/weight_share.py 1411
-goldsplit/cli.py 2191
+goldsplit/cli.py 2185
 goldsplit/engine_tree.py 1556
 goldsplit/eval/b300_deployment.py 1243
 goldsplit/eval/device_state.py 1457

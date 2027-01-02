@@ -125,8 +125,8 @@ Production weights separate projection, HTTP distribution, and chain signing so 
 
 1. **Bootstrap before the first crown (optional):** run `python -m goldsplit.cli set-weights --burn-to-subnet-owner --watch` (or `--burn-hotkey <HOTKEY>`) in an all-uncrowned database; `--burn-to-subnet-owner` runs through the durable journal and stops at the first crown.
 2. **Mint gateway and push credentials:** provision the HTTP gateway wallet/manifest with `python -m goldsplit.cli mint-weight-gateway` and HMAC push keys with `python -m goldsplit.cli mint-push-credentials`.
-3. **Run the eval-side offer producer:** start `python -m goldsplit.chain.weight_offer_service --config <SEALED_CONFIG>` (single-store, static multi-arena, or Joint Ingot mode). It pushes signed offers to `serve-weights` and never signs chain extrinsics.
-4. **Run the gateway and separate signer:** start `python -m goldsplit.cli serve-weights` backed by your object store, then exercise `python -m goldsplit.cli follow-weights --url <OFFER_URL> --journal-db <SIGNER_DB> --netuid <NETUID> --network <WSS_ENDPOINT> --refresh-blocks <BLOCKS> --dry-run` (add `--require-ingot` for joint Ingot offers) before enabling `--watch`.
+3. **Run the eval-side offer producer:** start `python -m goldsplit.chain.weight_offer_service --config <SEALED_CONFIG>` (single-store or static multi-arena mode). It pushes signed offers to `serve-weights` and never signs chain extrinsics.
+4. **Run the gateway and separate signer:** start `python -m goldsplit.cli serve-weights` backed by your object store, then exercise `python -m goldsplit.cli follow-weights --url <OFFER_URL> --journal-db <SIGNER_DB> --netuid <NETUID> --network <WSS_ENDPOINT> --refresh-blocks <BLOCKS> --dry-run` before enabling `--watch`.
 
 See [Shared current weights endpoint](settlement-and-weights.md#shared-current-weights-endpoint) and [Emissions policy](../reference/emissions-policy.md).
 

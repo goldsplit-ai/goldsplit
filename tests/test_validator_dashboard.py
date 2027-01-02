@@ -365,12 +365,10 @@ def test_closed_arena_and_distinct_worker_health_without_an_intake(tmp_path, mon
     assert client.get("/api/bundle-encryption-key").json()["public_key"] == bytes(key.public_key).hex()
     assert client.get("/api/health").json()["workers"] == []
     stage, producer = tmp_path / "weights.json", tmp_path / "producer.json"
-    stage.write_text(json.dumps({"ingot": {"activation_block": 123, "goldsplit_ppm": 375_000}}))
+    stage.write_text("{}")
     producer.write_text(json.dumps({"weights_stage_config": str(stage)}))
     monkeypatch.setattr(api.app.state, "dashboard_weight_producer_config", str(producer))
-    preview = client.get("/api/arenas")
-    assert preview.json()["items"][0]["target_weight_ppm"] is None
-    assert all(field not in preview.content for field in (b"activation_block", b"ingot", b"goldsplit_ppm", b"375000"))
+    assert client.get("/api/arenas").json()["items"][0]["target_weight_ppm"] is None
     assert not Path(row["paths"]["db"]).exists()
     sources[default].submissions_open = True
     assert "Prepare your bundle" not in client.get("/").text
@@ -590,6 +588,9 @@ def test_the_dashboard_serves_both_arenas_from_what_production_wrote(
     assert [(row["hotkey"], row["settlement_status"], row["speedup"], row["baseline_kind"])
             for row in winners["items"]] == [("miner-pass", "crowned", 1.06, "stock")]
     assert winners["items"][0]["result"] == passed["result"] and winners["waiting_items"] == []
+    # One arena with the whole pool serves no breakdown; its offer's hotkey share is the winner's.
+    assert (winners["items"][0]["weight_share"], winners["items"][0]["reward_claim_status"]) == (1.0, "earning")
+    assert passed["settlement"]["weight_share"] == 1.0
     assert {row["hotkey"]: (row["crowned"], row["weight_share"]) for row in get("/api/miners")[1]["items"]} == {
         "miner-pass": (1, 1.0), "miner-fail": (0, None), "miner-hold": (0, None)}
     assert [(row["event_type"], row["reason"], row["reservation_id"]) for row in get("/api/events")[1]["items"]] == [

@@ -201,15 +201,14 @@ Weight-offer production runs outside the supervisor in
 `python -m goldsplit.chain.weight_offer_service --config <path>`
 (`goldsplit-standing-weights-config-v2`); see
 [Shared current weights endpoint](settlement-and-weights.md#shared-current-weights-endpoint)
-and [Joint Ingot offers](settlement-and-weights.md#joint-ingot-offers).
+and [One arena with the whole pool](settlement-and-weights.md#one-arena-with-the-whole-pool).
 
 ## Static allocation configuration
 
 To split Goldsplit emissions across multiple arena intake stores, set
 `confirmation_journal` (owner-only signer journal path) and optional
 `arena_allocation_path` in `goldsplit-standing-weights-config-v2` for
-`weight_offer_service`. Static allocation is **mutually exclusive** with `ingot`
-([Joint Ingot offers](settlement-and-weights.md#joint-ingot-offers)).
+`weight_offer_service`.
 
 ```json
 {

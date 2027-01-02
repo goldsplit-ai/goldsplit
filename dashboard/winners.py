@@ -176,13 +176,25 @@ def baseline_kind(primary: dict[str, Any]) -> dict[str, str]:
     return {"baseline_kind": "stock" if not manifest.get("entries") else "incumbent"}
 
 
-def live_offer_shares(path: object, *, submission_roots=None, submission_path=None) -> tuple[dict[str, Any] | None, dict[str, Decimal]]:
+def rewarded_hotkeys(con) -> dict[str, list[str]]:
+    """Each rewarded hotkey's reservations, for an offer that names only hotkeys."""
+    excluded, hotkeys = excluded_claims(), {}
+    for reservation_id, comparison in comparisons_now(con).items():
+        if comparison["reward_eligible"] and reservation_id not in excluded:
+            hotkey = con.execute("SELECT hotkey FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()[0]
+            hotkeys.setdefault(hotkey, []).append(reservation_id)
+    return hotkeys
+
+
+def live_offer_shares(path: object, *, submission_roots=None, submission_path=None, rewarded=None) -> tuple[dict[str, Any] | None, dict[str, Decimal]]:
     """Read served shares keyed by hotkey, or reservation when evidence roots are supplied.
 
     The offer file is what the weight-offer service serves to every follower,
     so its vector is the reward split this validator currently stands behind.
     Returns ``(None, {})`` when the file is absent or malformed; the caller
-    reports that absence instead of inventing a vector.
+    reports that absence instead of inventing a vector. One arena with the whole
+    pool serves no breakdown, so a hotkey's share is that of its one reservation in
+    ``rewarded``; with two of them the split is unknown.
     """
 
     try:
@@ -206,6 +218,9 @@ def live_offer_shares(path: object, *, submission_roots=None, submission_path=No
     if submission_roots is not None or submission_path is not None:
         from goldsplit.eval.evidence_store import EvidenceArtifactRef, reopen_evidence
 
+        if submission_path is None and "allocation_evidence" not in projection and rewarded is not None:
+            summary["submission_shares_available"] = all(len(ids) == 1 for ids in rewarded.values())
+            return summary, {ids[0]: shares[hotkey] for hotkey, ids in rewarded.items() if hotkey in shares}
         shares = {}
         summary["submission_shares_available"] = False
         for root in (None,) if submission_path is not None else submission_roots:

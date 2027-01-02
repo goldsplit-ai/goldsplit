@@ -18,11 +18,11 @@ an `engine_files` entry has no slots.
 
 | Target | Runtimes | Registered slots | Notes |
 |---|---|---|---|
-| `engine` | vLLM, SGLang | `model.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy` (vLLM), `sglang.*` (SGLang) | Active target for [Qwen4 35B on 1×H100](examples.md#qwen4-on-a-single-h100); measures kernels, cache, and scheduling together. |
+| `engine` | vLLM, SGLang | `model.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy` (vLLM), `sglang.*` (SGLang) | Target of [Qwen4 35B on 1×H100](examples.md#qwen4-on-a-single-h100); measures kernels, cache, and scheduling together. |
 | `forward_pass` | vLLM, SGLang | `model`, `model.*`, `logits_processor` | Replaces one module or disjoint submodules (including MTP/DSpark draft layers); nested calls run stock. |
 | `prefix_cache` | vLLM, SGLang | `tree_cache` | Subclass of vLLM `KVCacheManager` or SGLang `BasePrefixCache`; runs outside CUDA graphs. |
 | `engine_weights` | SGLang | All `engine` slots + `weights` | Adds `.safetensors` scale or weight tensors (such as NVFP4 input scales) alongside `engine` slots. |
-| `engine_files` | SGLang | None | Replaces SGLang's own source files and launch settings, with a folder format of its own ([Engine file entries](engine-files.md)). |
+| `engine_files` | SGLang | None | Active target for DeepSeek V4.1 Flash 1214 on 8×B300. Replaces SGLang's own source files and launch settings, with a folder format of its own ([Engine file entries](engine-files.md)). |
 
 On a stock baseline, pair scheduler slots (`queue_order`, `batch_policy`, or
 `sglang.*`) with a model node or `tree_cache` — see
@@ -37,7 +37,7 @@ flowchart LR
     GPU --> Submit["3. Submit on-chain<br/>chain-publish and chain-submit"]
     Submit --> Speed["Speed (Policy 24/25)<br/>2 stock vs up to 2 cand boots"]
     Speed --> Audit["Audit A and Pristine T<br/>numerics, KV bytes, quality"]
-    Audit --> Credit["v1.7 Credit and Weights<br/>standalone or Joint Ingot"]
+    Audit --> Credit["v1.7 Credit and Weights"]
 ```
 
 1. **CPU check:** `scan` validates `manifest.toml`, static rules, and Triton
@@ -71,7 +71,7 @@ maintainer decision ([Product model](../architecture/product-model.md#crown-and-
 
     ---
 
-    Eligibility, v1.7 credit math, and standalone vs. Joint Ingot splits.
+    Eligibility, v1.7 credit math, and how several winners share the weight.
 
     [Read rewards →](incentives.md)
 

@@ -30,9 +30,6 @@
 **Futility margin**
 : Optional sealed threshold allowing a first candidate boot that trails stock by more than the margin to stop early as `FAIL` without running the second boot. Never passes a candidate early.
 
-**Joint offer (Ingot)**
-: A `goldsplit.ingot-allocation.v1` weight offer combining Ingot's paid kings and Goldsplit credits into one 1,000,000-ppm vector under a latched `goldsplit_ppm` split; mutually exclusive with static multi-arena allocation.
-
 **NO_DECISION**
 : Outcome indicating qualification authority could not be established (for example infrastructure fault, insufficient audit coverage, or stock drift). Never spends a miner's hotkey or counts as candidate `FAIL`.
 
@@ -61,7 +58,7 @@
 : Long-running CPU daemon (`python -m goldsplit.chain.standing_cpu_supervisor`) that drives wallet-free settlement (`enable_settlement`) and remote GPU qualification dispatch (`enable_qualification`) against the intake DB.
 
 **Static allocation**
-: Operator-configured multi-arena ppm schedule freezing each arena's percentage share and `stall_bonus_ppm` at finalized submission block `b`. Mutually exclusive with Joint Ingot offers.
+: Operator-configured multi-arena ppm schedule freezing each arena's percentage share and `stall_bonus_ppm` at finalized submission block `b`.
 
 **Stock reference**
 : One fresh stock pair (2 boots) measured on the commissioned lane and retained in the evidence store for reuse across candidates sharing that exact launch identity.

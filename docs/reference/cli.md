@@ -250,15 +250,15 @@ python -m goldsplit.cli serve-weights \
 python -m goldsplit.cli follow-weights \
   --url http://weights-gateway:8080 --journal-db /var/lib/goldsplit/follower.sqlite3 \
   --network <network> --netuid <netuid> --wallet default --hotkey follower \
-  --refresh-blocks <blocks> --expected-authority <authority-ss58> [--require-ingot] --watch
+  --refresh-blocks <blocks> --expected-authority <authority-ss58> --watch
 ```
 
 - **`mint-weight-gateway`**: writes mode-0600 secrets (**hotkey mnemonic only**; coldkey is disposable and not written) plus `AUTHORITY.json`; prints `authority_ss58` without printing mnemonics. `--force` overwrites and rotates active push secrets.
 - **`mint-push-credentials`**: creates or rotates mode-0600 HMAC credentials (`--credential-id`, `--retire-active`). Resolved from `--push-credentials`, else `GOLDSPLIT_WEIGHT_PUSH_CREDENTIALS`, else `GOLDSPLIT_WEIGHT_PUSH_KEY`.
 - **`serve-weights`**: exposes permit-gated signed `GET /v1/current-weights` and optional HMAC `PUT /v1/current-weights` backed by `--object-store-provider` (`hippius|s3|minio|local|none`, `--object-store-key` default `current_weights.json`, `--object-store-root` for `local`, `--max-skew-seconds` default `60`).
-- **`follow-weights`**: keeps its own `--journal-db` (never opens the intake DB), pins `--expected-authority` (default: on-chain subnet owner), accepts repeatable `--fallback-endpoint`, and falls back to the last authenticated offer for up to 12 hours before burning to the subnet owner — unless `--require-ingot` is set, which requires a fresh joint Ingot offer and refuses cached or burn fallback.
+- **`follow-weights`**: keeps its own `--journal-db` (never opens the intake DB), pins `--expected-authority` (default: on-chain subnet owner), accepts repeatable `--fallback-endpoint`, and falls back to the last authenticated offer for up to 12 hours before burning to the subnet owner.
 
-See [Shared current-weights endpoint](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint) and [Joint Ingot offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers).
+See [Shared current-weights endpoint](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint).
 
 ## Environment checks and model provisioning
 
