@@ -313,9 +313,10 @@ def test_entropy_nan_guard_4d_gqa_state_rows_seeded_edge_cases_and_config_caps(t
     with pytest.raises(SystemExit, match="7200"):
         ro.load_operator(p2)
 
-    # The key that opens an arena to weights names the one target the prompt authority registers.
-    p0.write_text(json.dumps({**base_op, "target": "engine_weights"}), encoding="utf-8")
-    assert ro.load_operator(p0)["target"] == "engine_weights"
+    # The key that opens an arena to weights or to SGLang's own files names the one target the prompt authority registers.
+    for target in ("engine_weights", "engine_files"):
+        p0.write_text(json.dumps({**base_op, "target": target}), encoding="utf-8")
+        assert ro.load_operator(p0)["target"] == target
     p2.write_text(json.dumps({**base_op, "target": "weights"}), encoding="utf-8")
-    with pytest.raises(SystemExit, match="target is engine_weights"):
+    with pytest.raises(SystemExit, match="target is engine_files or engine_weights"):
         ro.load_operator(p2)

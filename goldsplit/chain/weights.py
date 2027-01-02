@@ -65,7 +65,7 @@ class WeightPublicationResult:
     def __post_init__(self) -> None:
         require_sha256_hex(self.projection_digest, field="projection_digest")
         if (
-            self.status not in PUBLICATION_STATUSES | {"dry_run"}
+            self.status not in PUBLICATION_STATUSES | {"dry_run", "rate_limited"}
             or (self.record is not None and type(self.record) is not WeightPublicationRecord)
             or any(
                 type(value) is not bool
@@ -79,7 +79,8 @@ class WeightPublicationResult:
             or type(self.observed_block) is not int
             or self.observed_block < 0
             or self.dry_run != (self.status == "dry_run")
-            or (self.status == "dry_run") != (self.record is None)
+            or (self.status in {"dry_run", "rate_limited"}) != (self.record is None)
+            or self.status == "rate_limited" and (self.submitted or self.chain_matches)
             or (
                 self.record is not None
                 and self.status != self.record.status
@@ -123,6 +124,16 @@ def _authority_uids_unchanged(
         and bound.uid_of(hotkey) == observed.uid_of(hotkey)
         for hotkey in hotkeys
     )
+
+
+def _rate_limit_until(subtensor, projection, live) -> int:
+    # A rate-limited SDK refusal is not an in-flight transaction. Check before
+    # intent: the 2026-09-18 follower otherwise waited 600 blocks for a nonexistent commit.
+    last_update = live.last_update[live.hotkeys.index(projection.validator_hotkey)]
+    limit = int(subtensor.get_hyperparameter(
+        "WeightsSetRateLimit", netuid=projection.netuid, block=live.block))
+    # The SDK requires blocks_since_last_update > rate_limit, including for CR.
+    return last_update + limit + 1 if last_update else 0
 
 
 def _reveal_round(result: object) -> int:
@@ -721,16 +732,10 @@ def reconcile_weight_publication(
                     signing_metagraph.block,
                 )
     observed_block = signing_metagraph.block
-    # A rate-limited SDK refusal is not an in-flight transaction. Check before
-    # intent: the 2026-09-18 follower otherwise waited 600 blocks for a nonexistent commit.
-    last_update = signing_metagraph.last_update[
-        signing_metagraph.hotkeys.index(projection.validator_hotkey)]
-    rate_limit = int(subtensor.get_hyperparameter(
-        "WeightsSetRateLimit", netuid=projection.netuid, block=observed_block))
-    # The SDK requires blocks_since_last_update > rate_limit, including for CR.
-    if last_update and observed_block <= last_update + rate_limit:
+    eligible = _rate_limit_until(subtensor, projection, signing_metagraph)
+    if observed_block < eligible:
         raise chain.ChainWeightStateRetryableError(
-            f"weight submission rate limit until block {last_update + rate_limit + 1}")
+            f"weight submission rate limit until block {eligible}")
 
     intent = _advance(
         journal,

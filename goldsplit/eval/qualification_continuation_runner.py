@@ -79,6 +79,12 @@ def run_continuation_quality_stage(
     audit_state = None if continuation is None else continuation.load_audit(audit_operation)
     if audit_state is None and "audit" in recovery:
         audit_state = recovery["audit"].continuation.load_audit(audit_operation)
+    if not value.audit_policies:
+        # An ``engine_files`` entry has no slot to audit: an empty audit that took no time stands before T.
+        at = (quality_state.teardown_before.observed_monotonic_s
+              if quality_state is not None and stage_clock("quality") == current_clock
+              else float(executor.manager.clock()))
+        audit_state = AuditContinuation("", audit_operation, (), at, at, at)
     if quality_state is not None and audit_state is None:
         raise owner.QualificationContinuationError(
             "quality continuation exists without durable audit completion"
@@ -114,7 +120,8 @@ def run_continuation_quality_stage(
             teardown_before = executor.prove_quiescent()
             # Bind quiescence to the last engine lifetime on the lane: the last
             # candidate boot, a retained stock bracket, or a completed audit.
-            last_post = max(owner._lifecycle_causal_completion(lifecycle) if speed_same_clock else 0.0,
+            last_engine = lifecycle.final_baseline.device_receipts[-1]
+            last_post = max(last_engine.completed_monotonic_s if speed_same_clock else 0.0,
                 audit_state.audit_last_completed if audit_state is not None
                 and stage_clock("audit") == current_clock else 0.0)
             if teardown_before.observed_monotonic_s < last_post:
@@ -209,7 +216,8 @@ def run_continuation_quality_stage(
         audit_witnesses = dict(audit_state.audit_witnesses)
         audit_started = audit_state.audit_started
         audit_completed = audit_state.audit_completed
-        if tuple(audit_witnesses) != tuple(row.selected_delta_digest for row in value.candidates):
+        audited = value.candidates if value.audit_policies else ()
+        if tuple(audit_witnesses) != tuple(row.selected_delta_digest for row in audited):
             raise owner.QualificationContinuationError(
                 "quality continuation audit coverage differs from the sealed cohort"
             )

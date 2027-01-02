@@ -12,6 +12,23 @@ CONTAINER_DESTROY_WAIT_S = 300.0
 CONTAINER_DESTROY_POLL_S = 2.0
 
 
+def still_held(manager: OCIProcessManager, lease: OCILease, container_id: str) -> bool:
+    """Check that a listed container is the lease's, or say that it has left.
+
+    Docker removes a finished ``--rm`` container by itself. One that left between the listing and this look at it made
+    a cleanup fail and turned an entry's FAIL into a hold (8x B300, 2026-12-30).
+    """
+    from goldsplit.eval.oci_process import OCIProcessError
+
+    try:
+        manager._verify_container_lease(lease, container_id)
+    except OCIProcessError:
+        if manager._listed_container_id(lease) is None:
+            return False
+        raise
+    return True
+
+
 def await_container_absence(manager: OCIProcessManager, lease: OCILease) -> None:
     """Wait, bounded by the manager's clock, until the daemon has destroyed the exact lease container.
 

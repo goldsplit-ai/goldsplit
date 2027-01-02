@@ -25,6 +25,9 @@ from goldsplit.eval.phase_latency import _cache_report
 from goldsplit.eval.service_capacity import LoadRead, ServiceEvidenceError, TurnRecord, _scored_span
 
 
+SALT_TOKENS = 16
+
+
 def _lcp_len(left: list[int] | tuple[int, ...], right: list[int] | tuple[int, ...]) -> int:
     limit = min(len(left), len(right))
     i = 0
@@ -45,15 +48,34 @@ def _load_session_turns(current: SliceManifest, sessions: int, start: int = 0) -
     return rows
 
 
+def _opening(turn: dict, nonce: str) -> tuple[int, ...]:
+    """A conversation's first prompt. Where the slice names ``salt_at``, tokens the session's first nonce picks go in there.
+
+    The conversations are public text, so an entry could read the sealed ones before the clock starts, if a crash
+    message had ever named them. ``salt_at`` lies behind the system prompt that all of them share. What follows the salt
+    is a prompt nobody could have read earlier, and the shared part stays as cacheable as it is in service."""
+    ids, at = tuple(turn["prompt_ids"]), turn.get("salt_at")
+    if at is None:
+        return ids
+    if type(at) is not int or not 0 < at < len(ids) or not nonce:
+        raise ServiceEvidenceError("salted opening lacks its position or its session's nonce")
+    draw = hashlib.shake_256(b"goldsplit/opening-salt/v1\0" + nonce.encode()).digest(4 * SALT_TOKENS)
+    salt = tuple(ids[at + value % (len(ids) - at)] for value in struct.unpack(f">{SALT_TOKENS}I", draw))
+    return ids[:at] + salt + ids[at:]
+
+
 def _turn_prompt(
     turns: list[dict], ordinal: int, prev_prompt: tuple[int, ...] | None,
-    prev_out: tuple[int, ...] | None, *, feedback: bool,
+    prev_out: tuple[int, ...] | None, *, feedback: bool, nonce: str = "",
 ) -> tuple[tuple[int, ...], int]:
-    """Derive exact token IDs and validator-sealed ideal cached prefix length for one turn."""
+    """Derive exact token IDs and validator-sealed ideal cached prefix length for one turn.
+
+    ``nonce`` is the one the session's first request was sent with."""
     turn = turns[ordinal]
-    if ordinal == 0:
-        ids = tuple(turn["prompt_ids"])
-        return ids, 0
+    if ordinal == 0 or (feedback and "prompt_ids" in turn and "delta_ids" not in turn and turn.get("opening")):
+        # A session may go on to a new conversation, whose opening is a timed turn that reuses only a shared prefix.
+        ids = _opening(turn, nonce)
+        return ids, _lcp_len(prev_prompt, ids) if ordinal else 0
     if feedback:
         if prev_prompt is None or prev_out is None:
             raise ServiceEvidenceError("feedback turn lacks prior turn output")
@@ -74,15 +96,17 @@ def _turn_prompt(
 
 def reconstruct_turn_inputs(
     current: SliceManifest, sessions: int, outputs_by_turn: dict[tuple[str, int], tuple[int, ...]],
-    *, feedback: bool, start: int = 0,
+    *, feedback: bool, start: int = 0, nonces: dict[str, str] | None = None,
 ) -> dict[tuple[str, int], tuple[int, ...]]:
-    """Deterministically reconstruct every turn's canonical input IDs from the sealed slice and retained outputs."""
+    """Deterministically reconstruct every turn's canonical input IDs from the sealed slice, the retained outputs and
+    the nonce each session's first request was sent with."""
     result: dict[tuple[str, int], tuple[int, ...]] = {}
     for root_id, turns in _load_session_turns(current, sessions, start):
         prev_prompt: tuple[int, ...] | None = None
         prev_out: tuple[int, ...] | None = None
         for ordinal in range(len(turns)):
-            ids, _ = _turn_prompt(turns, ordinal, prev_prompt, prev_out, feedback=feedback)
+            ids, _ = _turn_prompt(turns, ordinal, prev_prompt, prev_out, feedback=feedback,
+                                  nonce=(nonces or {}).get(root_id, ""))
             result[(root_id, ordinal)] = ids
             prev_prompt = ids
             if feedback:
@@ -154,17 +178,18 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
     # count then repeats over that period with the sealed load as its mean.
     stagger_s = (
         (1.0 if plan.pause_load else 0.7) * total_out / max(1.0, load * plan.contract.decode_floor_tps * nsess)
-        if plan.pause_order and nsess > load
+        if plan.pause_order and nsess > load and not plan.seed_turns
         else 0.0
     )
+    placement = _Placement(pd_engine.routes(dict(session.plan.engine_config.engine_kwargs)))
     rounds = _Arrival(
         nsess if plan.pause_order else load,
         session.clock,
         load if plan.pause_order else None,
         open_stagger_s=stagger_s,
         load_at=pause_load_at(traces, plan.contract.decode_floor_tps, stagger_s) if plan.pause_load else None,
+        seeded=plan.seed_turns, crowd=placement.crowd if plan.seed_turns else None,
     )
-    placement = _Placement(pd_engine.routes(dict(session.plan.engine_config.engine_kwargs)))
     records: list[TurnRecord] = []
     batch_rows: list[object] = []
     bridge_lines: list[str] = []
@@ -175,15 +200,17 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
         async def run_session_turns(sess_order: int, root_id: str, turns: list[dict]) -> None:
             prev_prompt: tuple[int, ...] | None = None
             prev_out: tuple[int, ...] | None = None
+            first_nonce = ""
             for ordinal, turn in enumerate(turns):
-                out_len = int(turn["out_len"])
+                out_len, nonce = int(turn["out_len"]), secrets.token_hex(16)
+                first_nonce = first_nonce or nonce
                 pause_next = (
                     float(turns[ordinal + 1].get("think_time") or 0.0)
                     if ordinal + 1 < len(turns)
                     else None
                 )
                 ids, ideal_cached = _turn_prompt(
-                    turns, ordinal, prev_prompt, prev_out, feedback=plan.feedback_turns,
+                    turns, ordinal, prev_prompt, prev_out, feedback=plan.feedback_turns, nonce=first_nonce,
                 )
                 req_id = secrets.token_hex(16)
                 rank = None
@@ -194,7 +221,7 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
                     rank = placement.acquire(sess_order)
                     request = BatchRequest(
                         session.session_id, session.plan.launch_digest,
-                        req_id, secrets.token_hex(16), batch_index, (), out_len, 0,
+                        req_id, nonce, batch_index, (), out_len, 0,
                         session.plan.temperature, len(ids), True, (ids,), rank,
                     )
                     if batch_index == session.plan.warmup_count and session.boundary_callback:
@@ -216,9 +243,9 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
                         on_progress=on_progress,
                     )
                 finally:
-                    rounds.done(req_id)
                     if rank is not None:
                         placement.release(rank)
+                    rounds.done(req_id)
                 prompt = row.evidence.prompts[0]
                 prev_prompt = ids
                 prev_out = tuple(prompt.output_ids)
@@ -233,10 +260,9 @@ async def run_multiturn_load_read(session, plan, current: SliceManifest, load: i
                 if share:
                     deliveries[root_id, ordinal] = times
                 batch_rows.append(row)
-                input_sha = hashlib.sha256(struct.pack(f">{len(ids)}I", *ids)).hexdigest()
                 bridge_lines.append(json.dumps({
                     "request_id": req_id, "batch_index": batch_index, "root_session_id": root_id,
-                    "outer": ordinal, "input_sha256": input_sha, "output_ids": list(prompt.output_ids),
+                    "outer": ordinal, "input_sha256": row.input_ids_sha256[0], "output_ids": list(prompt.output_ids),
                     "requested_dp_rank": rank, "request_start_ns": record.request_start_ns,
                     "first_token_ns": record.first_token_ns, "request_end_ns": record.request_end_ns,
                     "max_itl_ns": max_itl_ns, "ideal_cached_tokens": ideal_cached,

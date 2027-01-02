@@ -15,7 +15,7 @@ from __future__ import annotations
 
 def register() -> None:
     """Entry-point target invoked by sglang.load_plugins() in each process."""
-    from goldsplit import bootstrap, seam
+    from goldsplit import bootstrap
 
     bootstrap.install()
-    seam.activate()
+    bootstrap._run_activate()

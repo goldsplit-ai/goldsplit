@@ -20,7 +20,7 @@ flowchart LR
     Store --> Sup["standing_cpu_supervisor<br/>(per-worker qual + 1 settlement)"]
     Sup --> GPU["Remote GPU workers<br/>(SGLang or vLLM: TP1 x8 / multi-GPU)"]
     GPU --> Store
-    Store --> Offer["weight_offer_service<br/>(single / multi-arena / Ingot)"]
+    Store --> Offer["weight_offer_service<br/>(single / multi-arena)"]
     Offer --> Gateway["serve-weights<br/>(HMAC HTTP + object store)"]
     Gateway --> Follow["follow-weights<br/>(own --journal-db signer)"]
     Follow --> Chain
@@ -38,9 +38,9 @@ without wallet access.
 | Qualification supervisor | `python -m goldsplit.chain.standing_cpu_supervisor --config <JSON>` (`enable_settlement=false`) | Admission, FIFO lease claim, pinned-SSH durable spool dispatch, same-request restart recovery (one supervisor per GPU worker) | No chain signer; remote-only proxy fails closed locally |
 | Settlement supervisor | `python -m goldsplit.chain.standing_cpu_supervisor --config <JSON>` (`enable_qualification=false`) | Reopens audited `PASS` evidence, commits target/stack transitions in one SQLite transaction | Clocked by finalized `settlement_network`; never opens a wallet |
 | Remote GPU worker | `b300_remote_worker_adapter --serve` + CPU relay (`remote_worker_service.py`) | Policy 24 (single engine) or 25 (PD pair) replay speed, eager Audit A, candidate-free Pristine T under OCI isolation | Receives immutable publications only; no wallet or intake DB |
-| Weight-offer producer | `python -m goldsplit.chain.weight_offer_service --config <JSON>` | Projects single-store, static multi-arena, or Joint Ingot offers every `max(1, refresh_blocks // 2)` blocks; HMAC PUTs to gateway | Never signs extrinsics; atomic `.rewards.json` checkpoint in standalone mode |
+| Weight-offer producer | `python -m goldsplit.chain.weight_offer_service --config <JSON>` | Projects single-store or static multi-arena offers every `max(1, refresh_blocks // 2)` blocks; HMAC PUTs to gateway | Never signs extrinsics; atomic `.rewards.json` checkpoint |
 | Weight gateway | `goldsplit serve-weights` (+ `mint-weight-gateway`, `mint-push-credentials`) | Verifies HMAC PUTs, stores current offer in object store (`s3`/`minio`/`hippius`/`local`), serves permit-gated `/v1/current-weights` | Cheap object-backed HTTP layer; never opens `intake.sqlite3` |
-| Weight signer | `goldsplit follow-weights --journal-db <DB>` | Polls gateway, signs hotkey extrinsics, confirms on `block_inclusion`; optional `--require-ingot` enforces live joint offers | Holds validator hotkey only; never opens `intake.sqlite3` |
+| Weight signer | `goldsplit follow-weights --journal-db <DB>` | Polls gateway, signs hotkey extrinsics, confirms on `block_inclusion` | Holds validator hotkey only; never opens `intake.sqlite3` |
 | Reveal monitor | `python -m goldsplit.chain.weight_reveal_monitor` | Tracks weight reveals, activation, and dashboard state | Read-only, wallet-free |
 | Recovery mirror | `goldsplit chain-snapshot` / `chain-snapshot-verify` | Online SQLite backup, redacted audit journal, DB-referenced publications/evidence, explicit sealed inputs | Private off-pod mirror; restores into a fresh staging root, never live state |
 | Legacy direct signer | `goldsplit set-weights` | Single-host direct signing and `--burn-to-subnet-owner` / `--burn-hotkey` bootstrap before the first crown | Requires exclusive `intake.sqlite3` window; superseded by split-role weights |
@@ -89,7 +89,7 @@ reopening and reward projection.
 
 -   **Settle & publish weights**
 
-    Configure `weight_offer_service`, `serve-weights`, `follow-weights`, Joint Ingot offers, and testnet drills.
+    Configure `weight_offer_service`, `serve-weights`, `follow-weights`, and testnet drills.
 
     [Settlement and weights](settlement-and-weights.md) · [Testnet runbook](testnet.md)
 

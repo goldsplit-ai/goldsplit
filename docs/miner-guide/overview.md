@@ -13,14 +13,16 @@ python -m goldsplit.cli verify "$kit/controls/combined"
 ## What you can optimize
 
 Each bundle declares one registered `target` and one or more `slot` entries in
-`manifest.toml` for a commissioned `arena` (model, runtime, and workload).
+`manifest.toml` for a commissioned `arena` (model, runtime, and workload). Only
+an `engine_files` entry has no slots.
 
 | Target | Runtimes | Registered slots | Notes |
 |---|---|---|---|
-| `engine` | vLLM, SGLang | `model.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy` (vLLM), `sglang.*` (SGLang) | Active target for [Qwen4 35B on 1×H100](examples.md#qwen4-on-a-single-h100); measures kernels, cache, and scheduling together. |
+| `engine` | vLLM, SGLang | `model.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy` (vLLM), `sglang.*` (SGLang) | Target of [Qwen4 35B on 1×H100](examples.md#qwen4-on-a-single-h100); measures kernels, cache, and scheduling together. |
 | `forward_pass` | vLLM, SGLang | `model`, `model.*`, `logits_processor` | Replaces one module or disjoint submodules (including MTP/DSpark draft layers); nested calls run stock. |
 | `prefix_cache` | vLLM, SGLang | `tree_cache` | Subclass of vLLM `KVCacheManager` or SGLang `BasePrefixCache`; runs outside CUDA graphs. |
 | `engine_weights` | SGLang | All `engine` slots + `weights` | Adds `.safetensors` scale or weight tensors (such as NVFP4 input scales) alongside `engine` slots. |
+| `engine_files` | SGLang | None | Active target for DeepSeek V4.1 Flash 1214 on 8×B300. Replaces SGLang's own source files and launch settings, with a folder format of its own ([Engine file entries](engine-files.md)). |
 
 On a stock baseline, pair scheduler slots (`queue_order`, `batch_policy`, or
 `sglang.*`) with a model node or `tree_cache` — see
@@ -35,7 +37,7 @@ flowchart LR
     GPU --> Submit["3. Submit on-chain<br/>chain-publish and chain-submit"]
     Submit --> Speed["Speed (Policy 24/25)<br/>2 stock vs up to 2 cand boots"]
     Speed --> Audit["Audit A and Pristine T<br/>numerics, KV bytes, quality"]
-    Audit --> Credit["v1.7 Credit and Weights<br/>standalone or Joint Ingot"]
+    Audit --> Credit["v1.7 Credit and Weights"]
 ```
 
 1. **CPU check:** `scan` validates `manifest.toml`, static rules, and Triton
@@ -43,6 +45,7 @@ flowchart LR
 2. **Docker GPU check:** `goldsplit check` runs an eager audit and a fresh
    graphs-on engine in the arena image. Local checks verify plumbing only—the
    validator decides speed and quality ([Core concepts](../get-started/concepts.md)).
+   It refuses `engine_files` entries, which [skip it](engine-files.md#check-it-at-home).
 3. **Submit on-chain:** `chain-publish` encrypts (`.sealed`) and uploads your
    bundle; `chain-submit` commits its hash and URL on-chain.
 
@@ -52,7 +55,8 @@ Qualification binds one physical GPU lane at a time — either single-engine
 (Policy 24) or prefill/decode (Policy 25) — comparing two retained stock boots
 (**B**) against up to two fresh candidate boots (**C**). The slower candidate
 boot must clear a 90% one-sided speedup lower bound `> 1.0x`, pass arena service
-gates, and beat the prior rewarded PASS by at least `1.5%`.
+gates, and beat the prior rewarded PASS by the arena's margin (`1.5%` unless its
+kit names another).
 
 Eager **Audit A** then checks slot numerics and KV bytes, and candidate-free
 **Pristine T** grades output quality. One complete audited PASS qualifies for
@@ -67,7 +71,7 @@ maintainer decision ([Product model](../architecture/product-model.md#crown-and-
 
     ---
 
-    Eligibility, v1.7 credit math, and standalone vs. Joint Ingot splits.
+    Eligibility, v1.7 credit math, and how several winners share the weight.
 
     [Read rewards →](incentives.md)
 
@@ -94,6 +98,14 @@ maintainer decision ([Product model](../architecture/product-model.md#crown-and-
     Exact callable signatures, vLLM/SGLang support, and composition rules.
 
     [Browse ABIs →](slots.md)
+
+-   **Engine file entries**
+
+    ---
+
+    Replace SGLang's own files and choose your own GPU layout and flags.
+
+    [Read the format →](engine-files.md)
 
 -   **CUDA graph safety**
 

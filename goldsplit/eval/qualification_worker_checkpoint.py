@@ -288,25 +288,28 @@ def restore_origin(value, origin):
     pristine_launch, pristine_binding = _restore_binding(value.pristine_binding, origin["pristine"])
     audit = value.resident_audit_plan
     from goldsplit.eval.oci_session_protocol import SlotAuditPolicy
-    audit_policy, = (SlotAuditPolicy.from_dict(row) for row in origin["audit_policies"])
+    audit_policies = tuple(SlotAuditPolicy.from_dict(row) for row in origin["audit_policies"])
     context, calibration, threshold = (codec.decode(row) for row in origin["calibration"])
     calibration_ref = EvidenceArtifactRef.from_dict(origin["calibration_ref"])
-    published = publish_evidence(value.evidence_root, canonical_json_bytes(origin["calibration_bytes"]),
-        domain=calibration_ref.domain, media_type=calibration_ref.media_type, schema=calibration_ref.schema)
-    if published != calibration_ref:
-        raise QualificationContinuationError("worker checkpoint calibration bytes changed")
+    # The exported recovery record leaves out the calibration bytes and the private selection secret (_public_origin).
+    if "calibration_bytes" in origin:
+        published = publish_evidence(value.evidence_root, canonical_json_bytes(origin["calibration_bytes"]),
+            domain=calibration_ref.domain, media_type=calibration_ref.media_type, schema=calibration_ref.schema)
+        if published != calibration_ref:
+            raise QualificationContinuationError("worker checkpoint calibration bytes changed")
     restored = replace(value, prepared=prepared,
         model_mount=replace(value.model_mount, arena_digest=base_launch.arena_digest),
         candidates=tuple(codec.decode(row) for row in origin["candidates"]),
         commitment=codec.decode(origin["commitment"]),
-        selection_secret=bytes.fromhex(origin["selection_secret"]),
+        selection_secret=(bytes.fromhex(origin["selection_secret"])
+                          if "selection_secret" in origin else value.selection_secret),
         calibration_context=context, calibration_manifest=calibration,
         calibration_threshold_policy=threshold, calibration_artifact_ref=calibration_ref,
-        audit_policies=(audit_policy,),
+        audit_policies=audit_policies,
         resident_speed_plan=speed_plan,
-        resident_audit_plan=ResidentAuditExecutionAuthority.derive(
+        resident_audit_plan=None if audit is None else ResidentAuditExecutionAuthority.derive(
             candidate.launch, candidate.binding, candidate.session_plan,
-            audit_policy=audit_policy, max_new_tokens=audit.plan.max_new_tokens,
+            audit_policy=audit_policies[0], max_new_tokens=audit.plan.max_new_tokens,
             top_logprobs_num=audit.plan.top_logprobs_num,
             executor_namespace_digest=candidate.executor_namespace_digest,
             runtime_resource_policy_digest=candidate.runtime_resource_policy_digest,
@@ -394,7 +397,8 @@ def read_snapshot(path, digest):
 def restore_stages(value, continuation, snapshot):
     """Reopen each completed stage under its own original plan and clock."""
     stages = snapshot["stages"]
-    if stages and ("quality" in stages and "audit" not in stages
+    before_quality = "audit" if value.audit_policies else "speed"  # an ``engine_files`` entry is not audited
+    if stages and ("quality" in stages and before_quality not in stages
                    or "audit" in stages and "speed" not in stages):
         raise QualificationContinuationError("worker checkpoint lacks its completed predecessors")
     restored = {}

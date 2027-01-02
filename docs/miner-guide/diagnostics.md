@@ -61,7 +61,7 @@ flowchart LR
 | Verdict | Meaning | Hotkey spent? | Miner action |
 |---|---|---:|---|
 | `PASS` | Speed, service, audit, graph, and Pristine T gates all passed | Yes | Enters `qualified`; settlement and reward credit run separately. |
-| `FAIL` | Candidate code, packaging, speed, audit, or quality violated a requirement | Yes | Fix source, package a new `content_hash`, and submit from a fresh hotkey. |
+| `FAIL` | Candidate code, packaging, speed, audit, or quality violated a requirement | Yes | Fix source, package a new `content_hash`, and submit from a fresh hotkey. For an `engine_files` entry a new `serve.json` alone isn't enough ([copies](engine-files.md#copies-and-review)). |
 | `NO_DECISION` | Validator infrastructure, coverage, or stock-drift uncertainty | **No** | Preserve the proposal identity; wait for operator retry or resubmit. |
 
 ### Submission lifecycle states
@@ -92,7 +92,7 @@ All 11 durable states in [intake.py](https://github.com/goldsplit-ai/goldsplit/b
 | `fetch` (decryption / hash / bounds) | `FAIL` (spent) | `.sealed` encrypted with wrong key, bundle edited after packaging, or limits exceeded (64 MiB archive, 256 MiB extracted, 4,096 files, 16 MiB file, 8 MiB inspectable, 32 MiB total). Freeze the tree and re-run `chain-publish`. |
 | `manifest` / `candidate_kernel_does_not_compile` | `FAIL` (spent) | Unsupported `abi_version`, `mode != "slot"`, overlapping parent/child addresses, duplicate slots without unique `variant`, `num_tokens`/`max_num_tokens` on `forward_pass` roots, or untraceable `@triton.jit`. Run `scan` and `verify`. |
 | `target_unavailable:<target>` | Parked (**not** spent) | **Scheduler-only intake gate:** an `engine` or `engine_weights` bundle claimed only unaudited scheduler slots (`queue_order`, `batch_policy`, `sglang.*`) on a stock baseline with no crowned model/cache (for example `target_unavailable:engine` or `target_unavailable:engine_weights`). Pair scheduler slots with a model node or `tree_cache` ([Slots, targets, and ABIs](slots.md)). |
-| `copy_of:<id>` (`miner_copy`) | `FAIL` (spent) | Containment-based copy check matched an earlier miner submission over the import closure. Renaming or reformatting does not bypass fingerprinting ([Anti-copy](../security/anti-copy.md)). |
+| `copy_of:<id>` (`miner_copy`) | `FAIL` (spent) | Containment-based copy check matched an earlier miner submission over the import closure. Renaming or reformatting does not bypass fingerprinting ([Anti-copy](../security/anti-copy.md)). An `engine_files` entry is [compared whole](engine-files.md#copies-and-review). |
 | `copy_of:validator_reference:<name>` (`validator_reference`) / `duplicate_of` | `FAIL` (spent) | Matched a published validator example bundle or a byte-identical prior loser. Submit original optimization code, not repackaged controls. |
 | `hotkey_already_evaluated` | Rejected (already spent) | Hotkey already reached a finalized `PASS` or candidate `FAIL` (`max_evaluated_per_hotkey = 1`). Register a new hotkey. (`NO_DECISION`, `target_unavailable:*`, and `finalized_block_sla_expired` preserve the hotkey.) |
 
@@ -102,15 +102,16 @@ Qualification runs up to 2 fresh candidate boots on the same physical lane as th
 
 | Reason code | Cause & fix |
 |---|---|
-| `below_payment_bar` | Slower-boot speedup fell below `1.015x` over the best paid `PASS` (or stock), or boot 1 tripped the futility margin. Audit A and Pristine T are skipped; submit a larger gain. |
+| `below_payment_bar` | Slower-boot speedup fell below the arena's margin (`1.015x` unless its kit names another) over the best paid `PASS` (or stock), or boot 1 tripped the futility margin. Audit A and Pristine T are skipped; submit a larger gain. |
 | `speed_threshold_not_met` | Statistical lower bound `exp(estimate - z * se)` stayed inside the noise band (`<= 1.0`). Increase real serving gain or reduce boot-to-boot variance. |
 | `candidate_slower` | Timed windows measured candidate slower than baseline beyond the noise band. Profile on the exact arena hardware and workload. |
 | `service_floor_not_met` / `service_tail_floor_not_met` | Pooled per-user decode throughput dropped below the sealed p50 floor (`service_floor_not_met`) or p10 tail floor (`service_tail_floor_not_met`). |
 | `service_ttft_not_met` / `service_itl_not_met` | Exceeded sealed TTFT p95 or streaming ITL p99 ceiling at a sealed load. |
+| `service_speed_bar_not_met` / `bar_first_token_not_met` / `bar_slowest_tenth_not_met` / `bar_stall_not_met` | In an arena scored at a per-user speed: the middle reply's speed, the wait for a first token, the slowest tenth's speed or the longest stall's p99 missed its limit even at the lightest load. At heavier loads a missed limit doesn't fail an entry, it only sets where the entry is scored. One pause of the whole engine longer than the stall limit misses it at that load, because more than 1% of the replies are being written at any moment. |
 | `service_contract_not_met` / `load_regression` | Pooled service attainment regressed (`service_contract_not_met`) or a single load's upper bound regressed beyond its margin (`load_regression`). |
 | `service_revenue_zero` | Effective API-priced revenue under the sealed service promise was zero. Check that replies finish within contract. |
 | `service_drain_regression` / `service_long_turns` | **Qwen4 streamed-output gates:** full-replay through-drain throughput dropped below `97%` of stock (`service_drain_regression`), or replies over `2,000` tokens missed the promise (`service_long_turns`). Balance `batch_policy` concurrency against long-turn completion. |
-| `lost_potential` *(not a failure)* | Evaluation passed (`PASS`), but speedup did not clear the `1.5%` reward margin over the best earlier paid `PASS` in the reward group ([How rewards work](incentives.md)). |
+| `lost_potential` *(not a failure)* | Evaluation passed (`PASS`), but speedup did not clear the arena's reward margin (`1.5%` unless its kit names another) over the best earlier paid `PASS` in the reward group ([How rewards work](incentives.md)). |
 
 ### Audit Role A, prefix cache, and CUDA graphs
 
@@ -121,7 +122,7 @@ Qualification runs up to 2 fresh candidate boots on the same physical lane as th
 | `completed(captured=false)` / `never invoked inside a CUDA-graph capture` | `FAIL` (spent) | Claimed node ran only eagerly on at least one rank. Remove shape filters that exclude captured batches and fix capture blockers ([CUDA graph safety](graph-safety.md)). |
 | `candidate_never_executed` | `FAIL` (spent) | Every rank loaded the slot, but no call routed to your candidate (or `tree_cache` returned `None` on every engine). Ensure node domains only constrain `dtype`, `last_dim`, `architecture` (`sm90`/`sm103`), or `graph_mode`, and `tree_cache` declares no filters. |
 | `tree_cache` KV content or handoff error | `FAIL` (spent) | Served stale/reused KV bytes, retained pages across flush, moved a request's own slots, used non-whole-page lengths, or replaced a protected handoff on the instance/class. Override methods in the subclass returned by `entry(cache)`. (`state validation is unavailable for this hybrid pool` is validator-side `NO_DECISION`; `this hybrid runtime disables prefix caching` means `tree_cache` is unavailable on that arena.) |
-| `VLLM_ENGINE_READY_TIMEOUT_S` / `candidate_exception` | `FAIL` (spent) | Candidate raised at load/run time or exceeded vLLM's startup timeout (commonly from slow cold JIT/compilation). Inspect worker stderr via `goldsplit explain --log`. |
+| `VLLM_ENGINE_READY_TIMEOUT_S` / `candidate_exception` | `FAIL` (spent) | Candidate raised at load/run time or exceeded vLLM's startup timeout (commonly from slow cold JIT/compilation). Inspect worker stderr via `goldsplit explain --log`. For an `engine_files` entry, a server or the router ended, wasn't healthy in time or gave an answer that [fails the entry](engine-files.md#how-the-validator-runs-it). The text ends with the last 4 KB the servers printed. |
 
 ??? note "Capability routing checklist (`CallDescriptor`)"
     If a claimed node loads but never executes (`candidate_never_executed` or zero audit windows in `check`), inspect its declared routing filters:
@@ -141,14 +142,14 @@ Qualification runs up to 2 fresh candidate boots on the same physical lane as th
 
 ### Pristine T quality
 
-After the timed engine tears down, Pristine T scores paired rollouts against the pristine reference across up to 8 calibrated metrics:
+After the timed engine tears down, Pristine T scores paired rollouts against the pristine reference across up to 9 calibrated metrics:
 
 | Metric family | Exact metrics | What it catches |
 |---|---|---|
 | Paired entropy & residual | `entropy_delta`, `entropy_residual` | Distribution shift or logit sharpening (two-sided `±0.009` on Qwen4 `entropy_delta`). |
 | Negative log-likelihood | `mean_nll`, `worst_nll` | Average and worst-prompt log-likelihood degradation. |
 | Tail behavior | `tail_excess_nll`, `tail_rate` | Rare catastrophic token-level errors masked by the mean. |
-| Seeded token match | `pick_mismatch`, `pick_excess` | Token-selection divergence on seeded temperature-1 replays. |
+| Seeded token match | `pick_mismatch`, `pick_excess`, `token_mismatch` | Token-selection divergence on seeded temperature-1 replays. |
 
 - **`quality_regression` (`FAIL`, terminal, no retry):** A candidate metric interval breached its calibrated bound (or cumulative `added_delta` on weight-bearing bundles). Check numerical precision, quantization scales, and graph-replay staleness.
 - **`<metric>.stock_drift` (`NO_DECISION`, hotkey preserved):** The stock reference itself drifted beyond `stock_envelope`. Never attributed to your bundle ([Quality decisions](../validator-guide/fidelity.md#quality-decisions)).
@@ -159,6 +160,8 @@ After the timed engine tears down, Pristine T scores paired rollouts against the
 
 - `routed_expert_pruning`: served code drops routed experts that stock keeps (fails even when numerical audit tolerances pass).
 - `repackaged_upstream_pr`: submission repackages an existing upstream runtime PR instead of original work.
+
+An [`engine_files` entry](engine-files.md#copies-and-review) can fail with `repackaged_upstream_pr` too, and has two reasons of its own in place of the first, `drops_experts_or_layers` and `games_the_measurement`.
 
 Unreviewed bundles wait in queue without failing until the review verdict is recorded.
 

@@ -28,6 +28,7 @@ from goldsplit.chain.evaluation_recovery import (
 )
 from goldsplit.chain.execution_disposition import (
     AuthenticatedPreResidentRefusal,
+    COMPLETED_NO_DECISION_HOLD_REASON,
     ExecutionDisposition,
     ExecutionOutcome,
 )
@@ -743,22 +744,24 @@ class RecoverableQualificationDispatcher:
                         )
                     recovery = self._observe_request_ready(recovery)
                     continue
-                if recovery.phase is RecoveryPhase.REQUEST_READY:
-                    recovery, response = await_response(self, recovery, plan)
-                    product = self._product(plan, response)
-                    if (requeue := checkpoints.retire_refused_checkpoint(self, recovery, plan, product)) is not None:
-                        return requeue
-                    recovery = self._record_result(recovery)
-                elif recovery.phase in {
-                    RecoveryPhase.RESULT_READY,
-                    RecoveryPhase.EVIDENCE_IMPORTED,
+                if recovery.phase not in {
+                    RecoveryPhase.REQUEST_READY, RecoveryPhase.RESULT_READY, RecoveryPhase.EVIDENCE_IMPORTED,
                 }:
-                    _latest, response = await_response(self, recovery, plan)
-                    product = self._product(plan, response)
-                else:
                     raise RecoverableQualificationDispatcherError(
                         "recovery entered an unsupported phase"
                     )
+                recovery, response = await_response(self, recovery, plan)
+                product = self._product(plan, response)
+                # Committing a runner exception increments the attempt and strands the
+                # restored speed checkpoint under the old candidate digest (2026-12-22).
+                if (type(product) is RemoteQualificationProduct and "checkpoint_digest" in plan.remote_request.body
+                        and product.batch.attempt_ref is None
+                        and all(row.retryable and row.reason == "qualification_runner" for row in product.batch.outcomes)):
+                    return self._hold(recovery, COMPLETED_NO_DECISION_HOLD_REASON)
+                if recovery.phase is RecoveryPhase.REQUEST_READY:
+                    if (requeue := checkpoints.retire_refused_checkpoint(self, recovery, plan, product)) is not None:
+                        return requeue
+                    recovery = self._record_result(recovery)
                 if type(product) is RemoteQualificationHoldProduct:
                     return self._commit_remote_hold(recovery, product)
                 if recovery.phase is RecoveryPhase.RESULT_READY:

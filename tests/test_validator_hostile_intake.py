@@ -126,6 +126,7 @@ def test_hostile_reveals_archives_and_manifests_fail_at_intake(tmp_path, monkeyp
         ("empty-directory", [("unused/", tarfile.DIRTYPE, "")],
          "fetch:archive contains identity-excluded empty directories"),
         ("file-parent", [("manifest.toml/x.py", tarfile.REGTYPE, b"x")], "fetch:archive path conflicts with earlier file"),
+        ("file-folder", [("kernels", tarfile.REGTYPE, b"x")], "fetch:archive file conflicts with an earlier child"),
         ("pax-header", [("notes.txt", tarfile.REGTYPE, b"x", {"comment": "A" * (MAX_EXTENSION_HEADER_BYTES + 1)})],
          "fetch:archive extension header exceeds its per-header budget"),
         ("inspectable-file", [("kernels/big.py", tarfile.REGTYPE, b"x" * (MAX_INSPECTABLE_FILE_BYTES + 1))],
@@ -278,7 +279,7 @@ def test_hostile_reveals_archives_and_manifests_fail_at_intake(tmp_path, monkeyp
     reveals["weights-reordered"] = (e2e.reveal("weights-reordered", *reordered, origin, block=e2e.REVEAL_BLOCK + 1),)
 
     state = e2e.chain(root, reveals, tuple(reveals))
-    assert _drain(root, state, origin, monkeypatch) == 10  # seventy-three fetched, one cohort of eight per pass
+    assert _drain(root, state, origin, monkeypatch) == 10  # seventy-four fetched, one cohort of eight per pass
     rows = _rows(root)
     refused["reformatted"] = f"copy_of:{rows['miner-ok'].reservation_id}"
     refused["weights-reordered"] = f"copy_of:{rows['weights-ok'].reservation_id}"
@@ -372,7 +373,7 @@ def test_claim_parks_a_closed_target_and_replays_a_duplicate_fail(tmp_path, monk
     materialized, ready_path, ready = e2e.commission(root, e2e.PROFILES["h100-tp1"])
     sealed = e2e.seal_authority(root, materialized, ready_path, ready)
     # The prompt registers forward_pass only.
-    assert sealed.manifest["closed_targets"] == ["engine", "engine_weights", "prefix_cache"]
+    assert sealed.manifest["closed_targets"] == ["engine", "engine_files", "engine_weights", "prefix_cache"]
     heartbeat = e2e.private(root / "spool" / "state") / "heartbeat.json"
     with _dispatcher_heartbeat(sealed.registration, heartbeat, lambda: None):
         supervisor = supervisors(root)

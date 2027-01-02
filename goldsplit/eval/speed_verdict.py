@@ -19,7 +19,9 @@ class SpeedStageDecision(str, Enum):
 
 
 SPEED_FAIL_REASONS = frozenset({"candidate_slower", "speed_threshold_not_met", "service_contract_not_met",
-                                "service_floor_not_met", "below_payment_bar"})
+                                "service_floor_not_met", "service_speed_bar_not_met", "service_ttft_not_met",
+                                "service_tail_floor_not_met", "below_payment_bar", "bar_first_token_not_met",
+                                "bar_slowest_tenth_not_met", "bar_stall_not_met"})
 
 
 def fail_reason(verdict: SpeedupVerdict) -> str:
@@ -29,11 +31,14 @@ def fail_reason(verdict: SpeedupVerdict) -> str:
     below the mirrored bound ``1 - u``. Anything else inside the band proved only
     that the bar was not cleared -- an ordinary competitive miss, not a regression.
     Clearing the bar and still failing names the service gate that failed: the
-    policy-20 decode floor, the payment bar sealed in the request, otherwise attainment.
+    policy-20 decode floor, a speed-bar limit missed at the lightest load, the payment bar sealed in the request,
+    otherwise attainment.
     """
 
-    if verdict.detail.startswith(("service_floor_not_met", "below_payment_bar")):
-        return verdict.detail.split(":", 1)[0]
+    named = verdict.detail.split(":", 1)[0]
+    if named in ("service_floor_not_met", "service_speed_bar_not_met", "below_payment_bar", "bar_first_token_not_met",
+                 "bar_slowest_tenth_not_met", "bar_stall_not_met"):
+        return named
     if verdict.speedup >= verdict.required:
         return "service_contract_not_met"
     if verdict.speedup < 2.0 - verdict.required:

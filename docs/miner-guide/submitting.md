@@ -2,6 +2,20 @@
 
 Submitting a bundle commits its plaintext tree hash and an anonymous HTTPS URL to its encrypted `.sealed` archive via a hotkey-signed timelock commit-reveal. There is no TAO submission fee; intake admits one evaluated submission per registered hotkey (`max_evaluated_per_hotkey = 1`).
 
+!!! success "Opens on Monday, 4 January 2027: DeepSeek V4.1 Flash 1214 on eight B300s, Bittensor SN97"
+    - Submissions count from the opening block, which will be named here. Anything committed earlier isn't read; commit
+      it again.
+    - `NET=finney`, `NETUID=97`, target `engine_files` ([how to write one](engine-files.md)), and
+      `arena = "dsv41flash1214-b300-node-v1"` in the bundle's `[competition]` table. A bundle without that arena name is
+      never graded and blocks its hotkey.
+    - The arena takes **100%** of SN97's miner weight. Until its first rewarded winner that weight is burned.
+    - An entry is paid if it earns at least **4%** more per node-hour than the best paid entry before it, or than stock
+      if there is none.
+    - Registering a hotkey burns SN97's current registration cost. Submitting costs nothing more than the transaction
+      fee. Each hotkey gets one graded submission in this arena, also if it has been graded in an earlier one.
+    - The Qwen 4 35B arena closes when this one opens, and its winners are paid until then.
+    - Follow your submission on the [dashboard](https://dash.goldsplit.ai/). `chain-status` does not work on SN97 yet.
+
 ```bash
 # Fast path (after registering your hotkey and passing local scan/verify/check):
 python -m goldsplit.cli chain-publish my_bundle --out dist/my_bundle.sealed
@@ -68,7 +82,7 @@ python -m goldsplit.cli scan "$BUNDLE"
 python -m goldsplit.cli verify "$BUNDLE"
 ```
 
-`scan` and `verify` are local checks only; run `goldsplit check` in the arena container ([Your first kernel](your-first-kernel.md)) for live numerical and CUDA-graph verification. See [Troubleshooting and failures](diagnostics.md) if any check reports violations.
+`scan` and `verify` are local checks only; run `goldsplit check` in the arena container ([Your first kernel](your-first-kernel.md)) for live numerical and CUDA-graph verification. An `engine_files` entry skips `check`, which refuses that target ([Check it at home](engine-files.md#check-it-at-home)). See [Troubleshooting and failures](diagnostics.md) if any check reports violations.
 
 ### 4. Encrypt and host the `.sealed` archive
 
@@ -165,6 +179,7 @@ python -m goldsplit.cli chain-status \
 |---|---|
 | Evaluated submissions per hotkey | `max_evaluated_per_hotkey = 1` (spent only on finalized `PASS` or candidate-fault `FAIL`; `NO_DECISION` and `target_unavailable:*` preserve the hotkey) |
 | Queue capacity | `max_pending = 256` (overflow enters `deferred` and activates FIFO as capacity opens) |
+| Entries per target and arena | 64 in 360 blocks, about 72 minutes. A later one closes as `target_epoch_admission_limit` and keeps its hotkey, so commit it again |
 | Queue SLA expiry | `expiry_blocks = 500,000` finalized blocks (~69 days at 12 s/block) |
 | On-chain payload | 1,024 bytes max, canonical JSON `{"v":1,"h":...,"u":...}`, canonical HTTPS URL |
 | Archive size | 64 MiB max (`goldsplit-sealed-v1\0` recipient-encrypted gzip tar) |

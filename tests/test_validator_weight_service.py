@@ -202,6 +202,10 @@ def test_the_gateway_serves_only_authenticated_offers_to_permitted_validators(tm
     _forge(gateway, "miner-queued")
     assert follow(block=110) == ("retained", "committed", True) and _commits(state)[-1] == ["validator", 110, [2]]
     assert "stored weight offer authentication failed" in follow.output
+    amend(state, rate_limit=10)  # The block 110 commit updates the simulated row at 113.
+    assert follow(block=123) == ("retained", "rate_limited", False)
+    assert _commits(state)[-1] == ["validator", 110, [2]]
+    assert follow(block=124) == ("retained", "committed", True)
 
 
 def test_the_follower_rides_out_a_lost_gateway_then_burns_to_the_subnet_owner(tmp_path, monkeypatch, gateways):

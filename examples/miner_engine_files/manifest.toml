@@ -1,0 +1,6 @@
+bundle_id = "engine-files-control"
+abi_version = "goldsplit-op-abi-v0"
+
+[competition]
+target = "engine_files"
+mode = "slot"

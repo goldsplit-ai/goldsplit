@@ -24,6 +24,7 @@ from goldsplit.eval.oci_outer_session import (
     OuterSessionWorkerError,
     SessionTransport,
     _now,
+    _worker_error,
     diagnostic_provider,
     perform_init_handshake,
     require_session_timeouts,
@@ -309,9 +310,7 @@ class AttachedReferenceTransport(AttachedSessionTransport):
             except SessionProtocolError as exc:
                 raise OuterSessionProtocolError(str(exc)) from None
             if detail is not None:
-                raise self._diagnostic_error(
-                    OuterSessionWorkerError, ": ".join(detail)
-                )
+                raise _worker_error(detail, diagnostic_provider=self._diagnostic_provider())
             raise OuterSessionProtocolError("worker emitted an early control frame")
         if magic != request.evidence_magic:
             raise OuterSessionProtocolError("worker emitted wrong reference-evidence magic")

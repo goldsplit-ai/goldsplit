@@ -11,6 +11,7 @@ import hashlib
 import math
 import struct
 
+from goldsplit.eval.engine_worker import CandidateEngineFailure
 from goldsplit.eval.oci_session_protocol import SessionProtocolError
 from goldsplit.eval.reference_protocol import (
     ReferenceEvidence,
@@ -107,6 +108,8 @@ def reference_evidence(engine: object, request: object) -> ReferenceEvidence:
         for r_idx, role in enumerate(prompt.roles):
             ids_list = _canonical_prompt_ids(role.input_ids) if role.input_ids else base_ids
             ids_tup = tuple(ids_list) if role.input_ids else base_tup
+            if r_idx == 1 and max(*ids_tup, *role.output_ids) >= vocab_size:  # as anyone's fault it held the entry, to be sent again
+                raise CandidateEngineFailure(f"a reply holds token {max(*ids_tup, *role.output_ids)}, and the model has {vocab_size}")
             key = (ids_tup, role.output_ids, role.seed)
             unique.setdefault(key, [ids_list, ids_tup, role, []])[3].append((p_idx, r_idx))
     ordered = sorted(unique.values(), key=lambda e: (e[1][:64], len(e[1])))

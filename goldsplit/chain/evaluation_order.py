@@ -64,7 +64,7 @@ def reward_comparisons(db) -> dict[str, dict]:
 def payment_bar(db, stack, reservation_id: str) -> str:
     """The speedup at which settlement would pay a PASS of this reservation on ``stack``; "" for any PASS.
 
-    That is 1.5 percent over the best rewarded PASS that arrived before it in the stack's reward
+    That is the arena's ``reward_margin`` over the best rewarded PASS that arrived before it in the stack's reward
     group (or its re-time on this commission, when recorded and higher or on a new scale), or over
     stock; a grandfathered runtime pays every PASS. The dispatcher seals it into a new request and a speed
     PASS below it ends as a FAIL, skipping the quality controls, audit and T (Shiv, 2026-10-30).
@@ -78,7 +78,7 @@ def payment_bar(db, stack, reservation_id: str) -> str:
     continuations = reward_group_continuations(db)
     previous, _ = _previous_best(best, continuations, _reward_group_remeasurements(db, continuations),
                                  f"{stack.arena_digest}:{stack.digest}")
-    return str(previous * (1 + V17_REWARD_MARGIN))
+    return str(previous * (1 + reward_margin(db, stack.arena_digest)))
 
 
 def _reward_walk(db, before: tuple | None = None) -> tuple[dict[str, dict], dict[str, tuple]]:
@@ -92,7 +92,9 @@ def _reward_walk(db, before: tuple | None = None) -> tuple[dict[str, dict], dict
     continuations = reward_group_continuations(db)
     remeasured = _reward_group_remeasurements(db, continuations)
     rows = db.execute(
-        "SELECT sc.* FROM settlement_candidates sc JOIN reservations r USING(reservation_id) "
+        "SELECT sc.*, recovery.value AS recovered FROM settlement_candidates sc "
+        "JOIN reservations r USING(reservation_id) "
+        "LEFT JOIN metadata recovery ON recovery.key='reward_recovered_attempt:' || sc.reservation_id "
         "WHERE r.status='qualified' AND r.decision='PASS' AND " + reward_visibility_sql(db) +
         ("" if before is None else " AND (r.block,r.event_index,r.event_subindex,r.hotkey,r.content_hash)<(?,?,?,?,?)")
         + " ORDER BY r.block,r.event_index,r.event_subindex,r.hotkey,r.content_hash", before or ()
@@ -118,7 +120,8 @@ def _reward_walk(db, before: tuple | None = None) -> tuple[dict[str, dict], dict
             continue
         seen.add(identity)
         qualifications = (primary,)
-        score = Decimal(primary["speedup"])
+        score = (Decimal(primary["speedup"]) if row["recovered"] is None
+                 else _first_pass_speedup(db, primary, json.loads(row["recovered"])))
         previous, previous_id = _previous_best(best, continuations, remeasured, pair)
         relative = score / previous
         margin = Decimal(0)
@@ -137,6 +140,39 @@ def _reward_walk(db, before: tuple | None = None) -> tuple[dict[str, dict], dict
         if eligible and score > previous:
             best[group] = (score, row["reservation_id"])
     return comparisons, best
+
+
+def _first_pass_speedup(db, primary, recovered):
+    """Price a retained PASS at its fully regraded first attempt after a validator reopen failure."""
+    import json
+    from goldsplit.chain.intake import IntakeError
+    from goldsplit.eval.evidence_store import EvidenceArtifactRef, reopen_evidence
+    from goldsplit.eval.qualification_runner import ATTEMPT_DOMAIN, ATTEMPT_SCHEMA_V3, CandidateQualificationReport
+    from goldsplit.settlement import SettlementQualification
+    from goldsplit.stack_identity import canonical_digest
+
+    first = db.execute(
+        "SELECT authority_digest FROM qualification_dispositions WHERE reservation_id=? AND attempt_index=0 "
+        "AND decision='NO_DECISION' AND reason='qualification_runner' AND attempt_ref_json=''",
+        (primary["reservation_digest"],),
+    ).fetchone()
+    q = SettlementQualification.from_dict(recovered["qualification"])
+    ref = EvidenceArtifactRef.from_dict(recovered["attempt_ref"])
+    if (first is None or first[0] != q.qualification_authority_digest
+            or q.reservation_digest != primary["reservation_digest"] or q.hotkey != primary["hotkey"]
+            or q.target_id != primary["target_id"] or q.selected_delta_digest != primary["selected_delta_digest"]
+            or q.incumbent_manifest.runtime_digest != primary["incumbent_manifest"]["runtime_digest"]
+            or ref.domain != ATTEMPT_DOMAIN or ref.schema != ATTEMPT_SCHEMA_V3
+            or ref.sha256 != q.qualification_attempt_digest):
+        raise IntakeError("recovered first qualification differs from its reservation or authority")
+    attempt = json.loads(reopen_evidence(recovered["evidence_root"], ref))
+    report, = attempt["reports"]
+    if (attempt["authority_digest"] != q.qualification_plan_digest
+            or canonical_digest(CandidateQualificationReport._domain, report) != q.qualification_report_digest
+            or report["selected_delta_digest"] != q.selected_delta_digest or report["speedup"] != q.speedup
+            or report["decision"] != "PASS"):  # a report whose speed, audit or quality did not pass cannot say this
+        raise IntakeError("recovered first report differs from its audited PASS")
+    return Decimal(q.speedup)
 
 
 def reward_grandfathered_runtimes(db) -> list[str]:
@@ -236,11 +272,25 @@ def _previous_best(best, continuations, remeasured, key):
 V17_REWARD_MARGIN = Decimal("0.015")
 
 
+def reward_margin(db, arena_digest: str) -> Decimal:
+    """The gain over the previous best that pays in one arena: the operator's row for it, else the ruled 1.5%.
+
+    Where the score is revenue at a sealed speed it moves by more than the engine's speed does, and so do two boots of
+    one engine. 1.5% there would pay a copy of the best entry one time in six or oftener."""
+    import json
+
+    row = db.execute("SELECT value FROM metadata WHERE key='reward_margins'").fetchone()
+    margin = Decimal(({} if row is None else json.loads(row[0])).get(arena_digest, V17_REWARD_MARGIN))
+    if not 0 < margin < 1:
+        raise ValueError("reward margin must lie between 0 and 1")
+    return margin
+
+
 def _reward_min_margin(db, qualifications):
     """Use the ruled V17 margin once the qualifications' retained attempts reopen. Every policy since v17 is
     statistical and seals ``min_margin`` 0, which is no margin (read as one, v18's 0 broke weights 2026-10-15)."""
     _reward_reports(db, qualifications)
-    return V17_REWARD_MARGIN
+    return reward_margin(db, qualifications[0]["arena_digest"])
 
 
 def _reward_reports(db, qualifications):

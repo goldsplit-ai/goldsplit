@@ -804,9 +804,8 @@ def test_queue_baseline_boundary_requires_commission_before_any_claim(
         )
 
 
-def test_completed_no_decision_hold_stays_parked_while_members_are_active(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("supply_epoch", [False, True])
+def test_completed_no_decision_hold_requires_a_replacement_epoch(tmp_path: Path, supply_epoch: bool) -> None:
     fixtures = _fixtures()
     authority = fixtures._authority(tmp_path, recoverable=True)
     transport = _Transport(authority, fixtures, fail_resume=True)
@@ -816,30 +815,10 @@ def test_completed_no_decision_hold_stays_parked_while_members_are_active(
         recovery = store.pending_qualification_recovery()
         assert recovery is not None
         held = _hold(store, recovery, authority, "post_publication_no_decision")
-        with pytest.raises(Exception, match="forbidden"):
-            _release(store, held, authority, "retained_epoch_retired")
-        assert store.pending_qualification_recovery() is not None
-
-
-def test_completed_no_decision_hold_stays_parked_for_the_live_epoch(
-    tmp_path: Path,
-) -> None:
-    fixtures = _fixtures()
-    authority = fixtures._authority(tmp_path, recoverable=True)
-    transport = _Transport(authority, fixtures, fail_resume=True)
-    with pytest.raises(RecoverableQualificationDispatcherError, match="not ready"):
-        _dispatcher(authority, transport).dispatch_once()
-    with _store(authority) as store:
-        recovery = store.pending_qualification_recovery()
-        assert recovery is not None
-        held = _hold(store, recovery, authority, "post_publication_no_decision")
-        live_epoch = store.reopen_recovery_request_plan(held).worker_epoch
-        with pytest.raises(Exception, match="forbidden"):
-            _release(
-                store, held, authority, "retained_epoch_retired",
-                live_worker_epoch=live_epoch,
-            )
-        assert store.pending_qualification_recovery() is not None
+        live_epoch = store.reopen_recovery_request_plan(held).worker_epoch if supply_epoch else ""
+        with pytest.raises(IntakeError, match="forbidden"):
+            _release(store, held, authority, "retained_epoch_retired", live_worker_epoch=live_epoch)
+        assert store.pending_qualification_recovery() == held
 
 
 def test_completed_no_decision_hold_migrates_when_its_epoch_is_retired(
@@ -909,24 +888,43 @@ def test_epoch_orphaned_completed_hold_preserves_saved_work(
         assert store._db.execute("SELECT count(*) FROM evaluation_leases WHERE state='released'").fetchone()[0] == 0
 
 
-def test_completed_hold_for_the_live_epoch_parks_at_the_dispatcher(
-    tmp_path: Path,
+@pytest.mark.parametrize("profile", ["collective-alpha", "block-beta"])
+def test_checkpoint_reopen_error_preserves_attempt_across_restart(
+    tmp_path: Path, profile: str, monkeypatch,
 ) -> None:
-    fixtures = _fixtures()
-    authority = fixtures._authority(tmp_path, recoverable=True)
-    transport = _Transport(authority, fixtures, fail_resume=True)
-    dispatcher = _dispatcher(authority, transport)
-    with pytest.raises(RecoverableQualificationDispatcherError, match="not ready"):
-        dispatcher.dispatch_once()
-    assert transport.plan is not None
-    with _store(authority) as store:
-        recovery = store.pending_qualification_recovery()
-        assert recovery is not None
-        _hold(store, recovery, authority, "post_publication_no_decision")
+    from hashlib import sha256
+    from goldsplit.eval.qualification_intake import _no_decision_batch
 
-    transport.registration = {"worker_epoch": transport.plan.worker_epoch}
-    outcome = dispatcher.dispatch_once()
+    fixtures = _fixtures()
+    authority = _authority_for(fixtures, tmp_path, profile)
+    transport = authority.transport()
+    root = transport.spool_root / "checkpoints"
+    key = dispatcher_module.checkpoints._work_key(authority.request.body)
+    digest = sha256(b"retained").hexdigest()
+    spool.atomic_bytes(root / (digest + ".json.gz"), b"retained")
+    spool.atomic_json(root / "index" / (key + ".json"), {"worker_epoch": "a" * 32, "sha256": digest})
+    monkeypatch.setattr(authority.fixtures, "_failed_batch", lambda manifest, ref: _no_decision_batch(
+        manifest, ValueError("qualification evidence cannot reopen: 'calibration_bytes'"), reason="qualification_runner"))
+    publish = transport.publish_planned_qualification
+
+    def complete(plan):
+        observed = publish(plan)
+        assert plan.remote_request.body["checkpoint_digest"] == digest
+        fixtures._write_completed_result(authority, plan)
+        return observed
+
+    monkeypatch.setattr(transport, "publish_planned_qualification", complete)
+    outcome = _dispatcher(authority, transport).dispatch_once()
     assert type(outcome) is RecoverableQualificationHold
     assert outcome.reason == "post_publication_no_decision"
+    restarted = _Transport(authority, fixtures)
+    assert _dispatcher(authority, restarted).dispatch_once() == outcome
+    assert restarted.plans == restarted.publications == restarted.resumes == 0
     with _store(authority) as store:
-        assert store.pending_qualification_recovery() is not None
+        retained = store.pending_qualification_recovery()
+        assert retained.request_id == outcome.request_id
+        assert store.reopen_recovery_request_plan(retained).remote_request.body["checkpoint_digest"] == digest
+        assert spool.file_sha256(root / (digest + ".json.gz")) == digest
+        member, = retained.lease.members
+        assert store.qualification_attempts(member.reservation_id) == 0
+        assert store.get(member.reservation_id).status == "published"

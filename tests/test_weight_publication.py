@@ -10,6 +10,7 @@ import types
 import pytest
 
 from goldsplit import chain as chain_module
+from goldsplit.chain.weight_commit import commit_weight_publication
 from goldsplit.chain.weights import (
     StaleWeightProjectionError,
     WeightProjection,
@@ -173,6 +174,31 @@ def _projection(
 
 def _wallet(hotkey="validator"):
     return types.SimpleNamespace(hotkey=types.SimpleNamespace(ss58_address=hotkey))
+
+
+def test_follower_waits_out_the_rate_limit_then_records_inclusion():
+    chain, journal = Chain(block=200), Journal()
+    chain.last_update[0] = chain.rate_limit = 100
+    offer = _projection(block=200)
+    result = commit_weight_publication(chain, _wallet(), offer, journal, refresh_blocks=20)
+    assert result.status == "rate_limited" and result.record is None
+    assert not journal.history and not chain.submit_calls
+
+    chain.get_current_block = lambda: 201  # finalized head still at 200
+    receipt = types.SimpleNamespace(block_number=None, block_hash=chain.get_block_hash(204))
+    chain.substrate = types.SimpleNamespace(get_block_number=lambda h: int(h[2:], 16))
+    chain.set_weights = lambda **kw: types.SimpleNamespace(success=True, extrinsic_receipt=receipt)
+    result = commit_weight_publication(chain, _wallet(), offer, journal, refresh_blocks=20)
+    assert result.submitted and result.status == "confirmed"
+    assert journal.row.submit_block == 200 and journal.row.confirmed_block == 204
+    assert [r.status for r in journal.history] == ["intent", "confirmed"]
+
+
+def test_follower_cannot_start_decay_without_inclusion_evidence():
+    journal = Journal()
+    with pytest.raises(WeightPublicationError, match="lacks an inclusion block"):
+        commit_weight_publication(Chain(), _wallet(), _projection(), journal, refresh_blocks=20)
+    assert [r.status for r in journal.history] == ["intent"]
 
 
 def test_stale_preexisting_vector_without_a_journal_is_refreshed_once():

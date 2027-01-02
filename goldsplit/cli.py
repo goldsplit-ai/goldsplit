@@ -350,9 +350,6 @@ def _cmd_set_weights_once(args: argparse.Namespace) -> int:
                 ),
             )
             if args.burn_hotkey:
-                from goldsplit.chain.arena_weight_projection import require_no_joint_offer
-
-                require_no_joint_offer(store)
                 projection = store.build_burn_weight_projection(
                     policy=policy, context=context, netuid=args.netuid, burn_hotkey=args.burn_hotkey,
                 )
@@ -784,7 +781,6 @@ def _cmd_follow_weights_once(
             store=store, subtensor=subtensor, wallet=wallet, url=args.url,
             expected_authority=expected_authority, max_skew_seconds=skew,
             refresh_blocks=args.refresh_blocks, dry_run=args.dry_run,
-            require_ingot=args.require_ingot,
         )
     print(
         f"follow-weights mode={mode} projection={result.projection_digest} "
@@ -793,7 +789,7 @@ def _cmd_follow_weights_once(
     )
     if result.refresh_due:
         return 3
-    return 0 if result.status in {"dry_run", "confirmed", "released"} else 2
+    return 0 if result.status in {"dry_run", "confirmed", "released", "rate_limited"} else 2
 
 
 def cmd_follow_weights(args: argparse.Namespace) -> int:
@@ -1482,11 +1478,13 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    from goldsplit import entry_weights
+    from goldsplit import engine_files, entry_weights
     from goldsplit.sandbox import scan_compilability_path, scan_tree
 
     m = load_manifest(args.bundle)
     print(f"bundle: {m.bundle_id}  abi: {m.abi_version}  ops: {len(m.ops)}")
+    if not m.ops:
+        return engine_files.scan(Path(args.bundle))
     rc = 0
     for op in m.ops:
         src = resolve_source(args.bundle, op)
@@ -1510,10 +1508,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         else:
             status = "BROKEN KERNEL"
         print(f"  [{status}] {op.slot} <- {op.source}")
-        for v in result.violations:
-            print(f"      {v}")
-            rc = 2
-        for v in build.violations:
+        for v in (*result.violations, *build.violations):
             print(f"      {v}")
             rc = 2
     # Recursive guard: catch a vendored/extra .py the per-op (entry-only) scan misses, and
@@ -1834,8 +1829,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--url", required=True,
                     help="base URL of the authority serve-weights endpoint (no path suffix)")
-    sp.add_argument("--require-ingot", action="store_true",
-                    help="require a fresh joint Ingot offer, refusing cached or full-burn substitution")
     sp.add_argument(
         "--journal-db",
         default="chain_intake/follow_weights.sqlite3",

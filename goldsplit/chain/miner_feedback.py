@@ -48,10 +48,34 @@ _GUIDANCE: dict[str, tuple[str, str]] = {
     ),
     "below_payment_bar": (
         "The bundle's speedup was below the "
-        "payment bar: 1.5% over the best paid PASS on its baseline, or over stock "
+        "payment bar: the arena's margin (1.5% unless its page says otherwise) "
+        "over the best paid PASS on its baseline, or over stock "
         "when there is none. Qualification stopped at the speed stage.",
         "Only a speedup that clears the bar can be paid, so the audit and quality "
         "stages did not run. A larger gain clears it.",
+    ),
+    "service_speed_bar_not_met": (
+        "At the arena's lightest load the median user's speed, output tokens over the "
+        "whole request, was already under the sealed bar.",
+        "The score is revenue at the heaviest load that keeps every limit. Shorten the "
+        "request from the host's release to the last token before adding users.",
+    ),
+    "bar_first_token_not_met": (
+        "At the arena's lightest load, the average wait for a first token was over the sealed "
+        "limit. Each request counts by how long it was open.",
+        "Every request sent while the load was held counts, finished or not. Read waiting "
+        "prompts sooner; one that is left without an answer weighs most.",
+    ),
+    "bar_slowest_tenth_not_met": (
+        "At the arena's lightest load, the slowest tenth of the replies was under the sealed "
+        "share of the arena's speed.",
+        "Look for requests that the scheduler passes over.",
+    ),
+    "bar_stall_not_met": (
+        "At the arena's lightest load, more than 1% of the replies stood still for longer than "
+        "the sealed limit after their first token.",
+        "One long prompt read in a single pass stops every reply on its GPU. Stream tokens as "
+        "they are made, because all of a reply that arrives in one piece counts as waiting.",
     ),
     "candidate_kernel_does_not_compile": (
         "A @triton.jit kernel in the bundle cannot be traced, so it never "
@@ -96,8 +120,8 @@ _GUIDANCE: dict[str, tuple[str, str]] = {
     "copy_of": (
         "The bundle was detected as a copy of an earlier submission or of a "
         "validator reference example.",
-        "Detection is containment-based over the import closure, so renaming and "
-        "reformatting do not defeat it.",
+        "Changing only comments or whitespace does not make a copy new. A kernel bundle is also a "
+        "copy when it holds all of an earlier one's code, wherever it puts it.",
     ),
     "duplicate_of": (
         "Byte-identical content was already submitted.",
@@ -150,6 +174,14 @@ _GUIDANCE.update(
         "repackaged_upstream_pr": (
             "The review found the bundle repackages an existing upstream SGLang change.",
             "Submit your own work; upstream changes are not paid.",
+        ),
+        "drops_experts_or_layers": (
+            "The review found that the entry serves fewer of the model's experts or layers than stock does.",
+            "Run every expert and layer that stock runs; the answers passing the quality check does not excuse it.",
+        ),
+        "games_the_measurement": (
+            "The review found code that is faster only where the validator measures.",
+            "Remove whatever recognizes the validator, its workload or its timing, and submit again.",
         ),
         "candidate_exception": (
             "The bundle crashed the engine.",

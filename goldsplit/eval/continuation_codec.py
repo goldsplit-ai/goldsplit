@@ -25,6 +25,7 @@ identity encoder rejects them), so float fields encode as the canonical
 from __future__ import annotations
 
 import dataclasses
+import gc
 import math
 import types
 import typing
@@ -155,7 +156,15 @@ class ContinuationCodec:
         key = _type_key(type(value))
         if key not in self._dataclasses or type(value) not in self.roots:
             raise ContinuationCodecError(f"{key} is not a registered codec root")
-        return {"type": key, "value": self._encode_dataclass(value)}
+        # A graded boot holds millions of small rows. The collector walked them all again every few thousand new lists,
+        # and the GPUs stood idle for three minutes an entry where 17 s do (1214 on 8x B300, 2026-12-29).
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            return {"type": key, "value": self._encode_dataclass(value)}
+        finally:
+            if collecting:
+                gc.enable()
 
     def _encode_dataclass(self, value: object) -> dict[str, object]:
         key = _type_key(type(value))

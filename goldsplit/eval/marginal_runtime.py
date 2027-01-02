@@ -307,7 +307,6 @@ def _require_baseline_session(
         or plan.engine_config.digest != launch.engine_config_digest
         or plan.engine_config.tp_size != launch.hardware.tp_size
         or plan.expected_preflight != expected
-        or plan.expected_discovery_overlay_identity_digest is not None
     ):
         raise MarginalRuntimeError("baseline session plan differs from its launch")
 

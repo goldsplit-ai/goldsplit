@@ -55,6 +55,7 @@ from goldsplit.chain.remote_worker_registration import (
 )
 from goldsplit.chain.remote_worker_spool import (
     MAX_JOB_SECONDS,
+    MAX_WIRE_PAYLOAD_BYTES,
     SAFE_ID,
     append_event,
     artifact_for_role,
@@ -662,7 +663,7 @@ class DurableSpoolAuthenticatedWorkerTransport:
                     )
                 response_path = artifact_for_role(result, result_root, "adapter_result")
                 return AuthenticatedRemoteEvaluationResponse.from_dict(
-                    load_json(response_path, maximum=64 << 20)
+                    load_json(response_path, maximum=MAX_WIRE_PAYLOAD_BYTES)
                 )
             self._require_dispatcher_liveness()
             time.sleep(self.poll_seconds)

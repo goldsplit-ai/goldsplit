@@ -498,12 +498,12 @@ def _resident_lifecycle(lifecycle: object):
 def lifecycle_prompt_digests(lifecycle: object) -> tuple[str, ...]:
     """Canonical prompt-occurrence pool fixed before any quality selection."""
 
-    from goldsplit.eval.qualification_trajectories import prompt_pool
+    from goldsplit.eval.qualification_trajectories import graded_prompts
 
     plan = lifecycle.prepared.baseline_session_plan
     if plan.replay is None:
         raise QualificationError("quality prompts come from a sealed session replay")
-    return tuple(sorted(prompt_pool(plan.replay)))
+    return graded_prompts(plan.replay)
 
 
 def cohort_trajectory_digest(lifecycle: object) -> str:

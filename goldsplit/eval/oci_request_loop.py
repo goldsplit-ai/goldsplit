@@ -160,7 +160,8 @@ async def serve_requests(
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            raise RequestFailure(request, exc) from exc
+            blame = getattr(handle, "blame", None)  # set where the servers that answer are not this process
+            raise RequestFailure(request, exc if blame is None else blame(exc)) from exc
 
     expected_index = 0
     seen_ids: set[str] = set()

@@ -16,7 +16,7 @@ flowchart TD
     Q -->|"FAIL"| F
     Q -->|"NO_DECISION"| N["NO_DECISION / retry or hold"]
     Q -->|"complete audited PASS"| S["6. Transactional settlement<br/>(baseline stays open)"]
-    S -->|"selected winner"| W["7. Decoupled weight offer<br/>and Ingot split"]
+    S -->|"selected winner"| W["7. Decoupled weight offer"]
     S -->|"not selected / stale"| H["Held (no stack change)"]
     W -. "external authorities" .-> I["8. Integration, release, serving"]
 ```
@@ -54,7 +54,7 @@ model, topology, workload cells, queue bounds, and policy digests.
 
 - **Input:** Published `manifest.toml` declaring one registered target in the
   [target catalog](../reference/target-catalog.md) (`forward_pass`, `prefix_cache`,
-  `engine`, `engine_weights`).
+  `engine`, `engine_weights`, `engine_files`).
 - **Gate:** Addresses outside declared roots, overlapping nodes, or unadmitted features
   fail closed.
 - **Output:** Target-bound reservation queued for the arena
@@ -72,7 +72,8 @@ runs before any GPU lease is granted:
   slot on a stock baseline—park as `target_unavailable` without spending the hotkey;
 - when `pruning_review_root` is configured, the operator's source review verdict must
   exist before claim (`routed_expert_pruning` or `repackaged_upstream_pr` fails
-  pre-lease).
+  pre-lease, and for an `engine_files` entry `drops_experts_or_layers`,
+  `games_the_measurement` or `repackaged_upstream_pr`).
 
 Crowns keep the commissioned baseline open to later commitments. Infrastructure errors
 release the lease without consuming a qualification attempt; three consecutive
@@ -124,20 +125,18 @@ replay.
   commissioned baseline open
   ([Settlement and weights](../validator-guide/settlement-and-weights.md)).
 
-## 7. Decoupled weight offer and Ingot split
+## 7. Decoupled weight offer
 
 Weight calculation and chain signing run as separate processes that never share wallets or
 databases.
 
 - **Payability gate:** A qualified `PASS` becomes payable only when it beats the best
   prior rewarded `PASS` (or stock) by the configured reward margin.
-- **Offer push:** Eval-side `weight_offer_service` projects active claims—standalone,
-  static multi-arena allocation, or Joint Ingot—and pushes HMAC-signed offers to
-  `serve-weights`.
+- **Offer push:** Eval-side `weight_offer_service` projects active claims, standalone or
+  by static multi-arena allocation, and pushes HMAC-signed offers to `serve-weights`.
 - **Chain commit:** Wallet-holding `follow-weights` signers submit extrinsics using their
   own journal DB and confirm on block inclusion
-  ([Joint Ingot offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers),
-  [Emissions policy](../reference/emissions-policy.md)).
+  ([Emissions policy](../reference/emissions-policy.md)).
 
 ## 8. External integration and release
 
@@ -160,4 +159,4 @@ publication chronology.
 - [`chain/fetch.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/fetch.py), [`chain/bundle_privacy.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/bundle_privacy.py), [`bundle_hash.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/bundle_hash.py) — hardened `.sealed` fetch, hashing, and publication
 - [`arena_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/arena_service.py), [`target_catalog.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py), [`chain/arena_state.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/arena_state.py), [`chain/pruning_review.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/pruning_review.py) — resolution, queue admission, duplicate replay, and pruning review
 - [`eval/qualification.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification.py), [`eval/qualification_runner.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/qualification_runner.py), [`eval/resident_audit_authority.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/eval/resident_audit_authority.py), [`audit_gate.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/audit_gate.py) — Policy 24/25 speed, Audit A, and Pristine T
-- [`settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), [`chain/weight_offer_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py), [`chain/ingot.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/ingot.py), [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py) — transactional settlement, weight offers, Joint Ingot, and journaled publication
+- [`settlement.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/settlement.py), [`chain/weight_offer_service.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weight_offer_service.py), [`chain/weights.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/chain/weights.py) — transactional settlement, weight offers, and journaled publication

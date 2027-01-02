@@ -17,6 +17,7 @@ they run at once.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import secrets
@@ -160,33 +161,41 @@ def wait_ready(process: subprocess.Popen, kwargs: dict[str, Any], deadline_s: fl
             with urllib.request.urlopen(url + "/health", timeout=5) as response:
                 if response.status == 200:
                     return url
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
         time.sleep(2)
     raise TimeoutError(f"server at {url} did not become healthy before the boot deadline")
 
 
-def _loopback_client():
+# A server that takes a request and then sends nothing for this long has hung. The longest honest wait is the round in
+# which every conversation of the heaviest load is read before the first timed turn, about two and a half minutes.
+SILENT_S = 900.0
+
+
+def _loopback_client(silent_s: float | None = None):
     import aiohttp
 
     # SGLang's server drops a connection idle 5 s; aiohttp pooled it 15 s and sent the POST into the close
     # ("Server disconnected", first PD twin 2026-10-27). Its default 100-connection cap also queued prefills.
     return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0, force_close=True),
-                                 timeout=aiohttp.ClientTimeout(total=None))
+                                 timeout=aiohttp.ClientTimeout(total=None, sock_read=silent_s))
 
 
 class _GatewayEngine:
-    """Run timed token requests through one service endpoint, leaving replica placement to its router."""
+    """Run timed token requests through one service endpoint, leaving replica placement to its router.
 
-    def __init__(self, url: str, workers: list[str]):
-        self.url, self.workers = url, workers
+    An endpoint that is one server of several attention ``ranks`` has no router, so each request names its rank.
+    """
+
+    def __init__(self, url: str, workers: list[str], ranks: int = 1):
+        self.url, self.workers, self.ranks = url, workers, ranks
         self.tokenizer_manager = self
         self.loop = asyncio.new_event_loop()
         self._http = None
 
     def _client(self):
         if self._http is None:
-            self._http = _loopback_client()
+            self._http = _loopback_client(SILENT_S)
         return self._http
 
     async def flush_cache(self):
@@ -194,7 +203,6 @@ class _GatewayEngine:
         async def flush(url):
             async with self._client().post(url + "/flush_cache?timeout=120") as response:
                 response.raise_for_status()
-                await response.read()
 
         await asyncio.gather(*(flush(url) for url in self.workers))
         return SimpleNamespace(success=True)
@@ -202,7 +210,10 @@ class _GatewayEngine:
     async def async_generate(self, *, routed_dp_rank=None, stream=False, **kwargs):
         """One HTTP request per prompt, so every placement decision belongs to the router."""
         import orjson
+        from goldsplit.eval.oci_session_protocol import MAX_BATCH_RESPONSE_BYTES
 
+        if routed_dp_rank is not None and self.ranks > 1:
+            kwargs["routed_dp_rank"] = routed_dp_rank % self.ranks
         key = "input_ids" if "input_ids" in kwargs else "prompt"
         prompts = kwargs.pop(key)
         key = "text" if key == "prompt" else key
@@ -215,7 +226,12 @@ class _GatewayEngine:
         async def one(request):
             async with request as response:
                 response.raise_for_status()
-                return await response.json(loads=orjson.loads)
+                body = bytearray()
+                async for chunk in response.content.iter_any():
+                    body.extend(chunk)
+                    if len(body) > MAX_BATCH_RESPONSE_BYTES:
+                        raise ValueError("answer exceeds the batch response limit")
+                return orjson.loads(body)
 
         return await asyncio.gather(*(one(request) for request in requests))
 

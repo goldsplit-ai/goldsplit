@@ -335,11 +335,11 @@ def sealed_qualification_commission(value: object) -> dict[str, object]:
     replay = session["replay"]
     if type(replay) is not dict or set(replay) - {
         "max_work_seconds", "warm_windows", "pause_order", "quality_every_load",
-        "flush_each_load", "load_sessions", "feedback_turns", "pause_load",
+        "flush_each_load", "load_sessions", "feedback_turns", "pause_load", "seed_turns",
     } != {
         "manifest_path", "slice_digest", "load", "windows",
     } or any(replay.get(flag, True) is not True for flag in (
-        "pause_order", "quality_every_load", "flush_each_load", "feedback_turns", "pause_load",
+        "pause_order", "quality_every_load", "flush_each_load", "feedback_turns", "pause_load", "seed_turns",
     )):
         raise B300RegisteredQualificationError("sealed replay fields differ")
     _digest(replay["slice_digest"], "replay slice")

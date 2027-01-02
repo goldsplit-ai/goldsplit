@@ -89,42 +89,19 @@ Before committing a bundle, review [How rewards work](incentives.md) and
 | [`examples/miner_node_identity`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_node_identity) | `forward_pass` · `model.layers.*.mlp` | Stock pass-through node control; passes `verify` and GPU audit. |
 | [`examples/miner_node_wrong`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_node_wrong) | `forward_pass` · `model.layers.*.mlp` | Scales routed MLP outputs by `1.5x`; passes `verify`, fails GPU audit. |
 | [`examples/miner_prefill_scheduler`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_prefill_scheduler) | `engine` · `queue_order` | Prioritizes cheap returning prefills while aging long prompts (`AGED = 65536`); see [scheduler-slot pairing rules](slots.md#arena-availability). |
+| [`examples/miner_engine_files`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/miner_engine_files) | `engine_files` · no slots | Adds one file that nothing in SGLang imports, so it serves what stock serves; see [Engine file entries](engine-files.md). |
 | [`examples/arena_inputs/qwen435b/controls`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b/controls) | `engine` · `combined`, `identity`, `wrong` | Five-slot Qwen4 template (`model.layers.*`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy`) plus MoE controls. |
 
-Top-level examples omit `competition.arena`; set the published arena ID in
-`manifest.toml` before submitting.
+Top-level examples omit `competition.arena`. Set the published arena ID in your own bundle's
+`manifest.toml`. An example sent as it is fails as `copy_of:validator_reference:<name>` and
+spends the hotkey.
 
 ## Other arena kits
 
+Each kit's build and check commands are on [GPU setup](../dev/gpu-setup.md#arena-kit-workflow).
+
 | Arena kit | Runtime & topology | Open targets & notes |
 |---|---|---|
+| [`examples/arena_inputs/dsv41flash`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/dsv41flash) | SGLang `nightly-dev-20261229-7d214fd5` · 8×B300 (one engine, DP8/EP8 + DSpark) | `engine_files`, [the whole engine](engine-files.md); seeded sampling. DeepGEMM kernels compile while serving, so keep one kernel cache between boots. |
 | [`examples/arena_inputs/inkling2mini`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini) | SGLang `0.0.0.dev1+inkling2` · 2×H200 (TP2/EP2 + DSpark) | `forward_pass` (`model.*`), `prefix_cache`, `engine`; seeded sampling (`pick_mismatch`/`pick_excess`), 1× host KV tier. See [Inkling 2 Mini results](../results/inkling-2-mini-h200.md). |
 | [`examples/arena_inputs/kimik31pro`](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro) | vLLM `kimi-k31-cbadf19` · 8×B300 (TP8/EP8 + DSpark) | `GOLDSPLIT_ENGINE_BACKEND=vllm`, `specialized_decode` full decode graphs, 1.2 TB host KV tier, seeded sampling, CuTeDSL seed cache (`GOLDSPLIT_CUTE_SEED`). |
-
-=== "Inkling 2 Mini (2×H200, SGLang)"
-
-    ```bash
-    build_dir=$(mktemp -d) && mkdir "$build_dir/src"
-    git archive HEAD | tar -x -C "$build_dir/src"
-    docker build -t goldsplit-inkling2mini -f examples/arena_inputs/inkling2mini/Dockerfile "$build_dir"
-    docker run --rm --gpus '"device=0,1"' --ipc=host --shm-size 32g \
-      -v "$MODEL:/model:ro" -v "$PWD/examples/arena_inputs/inkling2mini:/arena:ro" \
-      -v "$BUNDLES:/bundles:ro" -v "$OUT:/work" goldsplit-inkling2mini \
-      /usr/bin/python3.12 -m goldsplit.cli check /bundles/my_bundle --model /model \
-      --engine-config /arena/engine-config.json --requests /arena/development-requests.json \
-      --output /work/my_bundle --timeout-seconds 5400
-    ```
-
-=== "Kimi K3.1 Pro (8×B300, vLLM)"
-
-    ```bash
-    build_dir=$(mktemp -d) && mkdir "$build_dir/src"
-    git archive HEAD | tar -x -C "$build_dir/src"
-    docker build -t goldsplit-kimik31pro -f examples/arena_inputs/kimik31pro/Dockerfile "$build_dir"
-    docker run --rm --gpus all --ipc=host --shm-size 64g \
-      -v "$MODEL:/goldsplit/input/model:ro" -v "$PWD/examples/arena_inputs/kimik31pro:/arena:ro" \
-      -v "$BUNDLES:/bundles:ro" -v "$OUT:/work" goldsplit-kimik31pro \
-      python3 -m goldsplit.cli check /bundles/my_bundle --model /goldsplit/input/model \
-      --engine-config /arena/engine-config.json --requests /arena/development-requests.json \
-      --output /work/my_bundle --timeout-seconds 5400
-    ```

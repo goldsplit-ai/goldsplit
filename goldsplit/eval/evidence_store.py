@@ -21,7 +21,7 @@ from pathlib import Path
 from goldsplit.stack_identity import canonical_json_bytes, require_sha256_hex
 
 
-DEFAULT_MAX_EVIDENCE_BYTES = 64 << 20
+DEFAULT_MAX_EVIDENCE_BYTES = 256 << 20
 HARD_MAX_EVIDENCE_BYTES = 1 << 30
 _DOMAIN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
 _SCHEMA = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")

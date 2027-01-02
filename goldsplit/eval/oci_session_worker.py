@@ -17,12 +17,15 @@ import secrets
 import stat
 import struct
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
-from goldsplit.eval import pd_engine
+from goldsplit.eval import entry_launcher, pd_engine
 from goldsplit.eval.engine_worker import (
+    CandidateEngineFailure,
+    _environment,
     _path_mount_is_read_only as _path_is_read_only,
 )
 from goldsplit.eval.oci_session_protocol import (
@@ -306,7 +309,17 @@ def _validate_private_cache() -> None:
         )
 
 
+def _entry_address() -> dict | None:
+    """The launcher's address line, when an ``engine_files`` lifetime's servers run in a container beside this one."""
+
+    raw = os.environ.get(entry_launcher.ADDRESS_ENV)
+    return None if raw is None else json.loads(raw)
+
+
 def _run_nvidia_smi(*args: str) -> str:
+    address = _entry_address()
+    if address is not None:  # no GPU here; the launcher asked where the GPUs are, before any of the entry's code ran
+        return address["nvidia_smi"][" ".join(args)]
     try:
         result = subprocess.run(
             (NVIDIA_SMI, *args),
@@ -414,26 +427,16 @@ def _artifact_root() -> Path:
     return requested
 
 
-def _validate_live_preflight(
-    config: EngineSessionConfig, *, launch_digest: str
-) -> tuple[RuntimePreflightFacts, object]:
-    """Reopen every executable input and collect facts before candidate entry."""
+def _reopen_inputs() -> object:
+    """Reopen the tree, native artifacts, model and cache of an engine that this container runs itself."""
 
     from goldsplit.engine_tree import reopen_materialized_engine_tree
-    from goldsplit.eval.engine_worker import (
-        _egress_is_blocked,
-        _loopback_is_up,
-        _network_namespace_is_loopback_only,
-        _process_sandbox_is_hardened,
-    )
     from goldsplit.eval.native_artifact import reopen_native_artifact
 
-    if os.environ.get("GOLDSPLIT_LAUNCH_DIGEST", "").strip() != launch_digest:
-        raise SessionWorkerError("live launch digest differs from the init binding")
-    if _required_digest_env("GOLDSPLIT_ENGINE_CONFIG_DIGEST") != config.digest:
-        raise SessionWorkerError("live engine configuration differs from the init binding")
     expected_tree = _required_digest_env("GOLDSPLIT_ENGINE_TREE_DIGEST")
     expected_stack = _required_digest_env("GOLDSPLIT_STACK_DIGEST")
+    if _entry_address() is not None:  # those inputs are in the servers' container and none of them are in this one
+        return SimpleNamespace(tree_digest=expected_tree, stack_digest=expected_stack, runtime_manifest=None)
     tree = reopen_materialized_engine_tree(
         CONTAINER_TREE_PATH, expected_tree_digest=expected_tree
     )
@@ -455,6 +458,26 @@ def _validate_live_preflight(
     if any(not _read_only_directory(path) for path in inputs):
         raise SessionWorkerError("model, engine tree, and native artifacts must be read-only")
     _validate_private_cache()
+    return tree
+
+
+def _validate_live_preflight(
+    config: EngineSessionConfig, *, launch_digest: str
+) -> tuple[RuntimePreflightFacts, object]:
+    """Reopen every executable input and collect facts before candidate entry."""
+
+    from goldsplit.eval.engine_worker import (
+        _egress_is_blocked,
+        _loopback_is_up,
+        _network_namespace_is_loopback_only,
+        _process_sandbox_is_hardened,
+    )
+
+    if os.environ.get("GOLDSPLIT_LAUNCH_DIGEST", "").strip() != launch_digest:
+        raise SessionWorkerError("live launch digest differs from the init binding")
+    if _required_digest_env("GOLDSPLIT_ENGINE_CONFIG_DIGEST") != config.digest:
+        raise SessionWorkerError("live engine configuration differs from the init binding")
+    tree = _reopen_inputs()
     if not (
         _loopback_is_up()
         and _network_namespace_is_loopback_only()
@@ -598,6 +621,37 @@ def _engine_session(
         )
 
 
+@contextlib.contextmanager
+def _entry_session(config: EngineSessionConfig) -> Iterator[object]:
+    """Wait for an ``engine_files`` lifetime's servers and send them the session's requests over loopback.
+
+    Those servers are the only thing that can fail here, by a refused connection or by an answer that breaks the
+    protocol, so what fails carries the type the controller charges to a candidate.
+    """
+
+    import aiohttp
+
+    address = _entry_address()
+    engine = pd_engine._GatewayEngine(address["url"], address["servers"], address["ranks"])
+
+    def blame(exc: BaseException) -> CandidateEngineFailure:  # in ASCII: the controller refuses a report with a NUL in it
+        return CandidateEngineFailure(f"{type(exc).__name__}: {str(exc)!a}")
+
+    try:
+        deadline = time.monotonic() + address["health_s"]
+        for url, path in entry_launcher.waits(address):
+            while not entry_launcher.answers(url, path):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"server at {url} did not become healthy before the boot deadline")
+                time.sleep(entry_launcher.POLL_S)
+        with _environment(**config.engine_env):
+            yield SimpleNamespace(engine=engine, require_completion=lambda: None, blame=blame)
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        raise blame(exc) from exc
+    finally:
+        engine.shutdown()
+
+
 def _serve_reference(
     engine: object,
     control_fd: int,
@@ -688,7 +742,9 @@ def run_session(*, input_fd: int = 0, output_fd: int | None = None) -> int:
         if session_protocol == "reference":
             os.environ["GOLDSPLIT_TEACHER_ENTROPY"] = "1"
         engine_context = (
-            _engine_session(config, tree)
+            _entry_session(config)
+            if _entry_address() is not None
+            else _engine_session(config, tree)
             if audit_policy is None
             else _engine_session(config, tree, audit_policy=audit_policy)
         )

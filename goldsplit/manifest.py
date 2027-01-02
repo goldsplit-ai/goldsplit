@@ -63,6 +63,8 @@ SUPPORTED_ABI_VERSIONS = frozenset({ABI_VERSION})
 _ID_RE = re.compile(r"^[0-9A-Za-z._\-]+$")
 DEFAULT_VARIANT = "default"
 WEIGHTS_SUFFIX = ".safetensors"
+# The one target whose manifest declares no rows: the paths of an entry's files say what it replaces.
+ENGINE_FILES_TARGET = "engine_files"
 
 
 class ManifestError(ValueError):
@@ -200,8 +202,12 @@ def load_manifest(bundle_root: str | Path) -> Manifest:
         f"{sorted(SUPPORTED_ABI_VERSIONS)!r}",
     )
 
-    ops_raw = data.get("ops")
-    _require(isinstance(ops_raw, list) and ops_raw, "manifest must contain a non-empty [[ops]] list")
+    ops_raw, competition_raw = data.get("ops"), data.get("competition")
+    if isinstance(competition_raw, dict) and competition_raw.get("target") == ENGINE_FILES_TARGET:
+        _require(ops_raw is None, f"a manifest for target {ENGINE_FILES_TARGET!r} takes no [[ops]]")
+        ops_raw = []
+    else:
+        _require(isinstance(ops_raw, list) and ops_raw, "manifest must contain a non-empty [[ops]] list")
 
     ops: list[OpEntry] = []
     seen_variants: dict[str, dict[str, bool]] = {}
@@ -303,7 +309,6 @@ def load_manifest(bundle_root: str | Path) -> Manifest:
             )
         )
 
-    competition_raw = data.get("competition")
     competition: CompetitionEntry | None = None
     if competition_raw is not None:
         _require(

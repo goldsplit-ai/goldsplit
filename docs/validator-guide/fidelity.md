@@ -31,7 +31,8 @@ speed non-`PASS` (never Pristine T) so wrong-output controls can be verified end
 - **Pre-GPU pruning gate:** When `pruning_review_root` is configured, `pruning_review.py`
   reads optional operator-written verdict JSON files (`goldsplit-pruning-review-v1`)
   before first GPU claim—holding unreviewed claims and failing negative verdicts as
-  `routed_expert_pruning` or `repackaged_upstream_pr`
+  `routed_expert_pruning` or `repackaged_upstream_pr`, and those of an `engine_files` entry as
+  `drops_experts_or_layers`, `games_the_measurement` or `repackaged_upstream_pr`
   ([Pipeline](../architecture/pipeline.md#4-qualification-queue-and-admission)).
 
 ```text
@@ -114,7 +115,7 @@ boot alongside `executions[0]` (stock rollout) and `executions[1]` (independent 
 control) of the **1 stored stock pair**.
 
 Timed replay enforces `top_logprobs_num == 0`; top-k log-probability metrics are
-retired. `reference_quality.py` grades strictly over **8 per-token teacher metrics**:
+retired. `reference_quality.py` grades strictly over **9 per-token teacher metrics**:
 
 | Metric | Definition | What it catches |
 |---|---|---|
@@ -126,6 +127,7 @@ retired. `reference_quality.py` grades strictly over **8 per-token teacher metri
 | `entropy_delta` | Token-weighted paired change in `entropy_residual` vs stock per turn (e.g., Qwen4 `±0.009` two-sided) | Sharpening or degradation relative to stock even inside absolute bounds |
 | `pick_mismatch` | Share of tokens disagreeing with T's seeded pick (`GOLDSPLIT_SEEDED_SAMPLING=1`, wire `ORQ5`) | Non-seeded or substituted sampling; stock's own rate is bounded outright |
 | `pick_excess` | Per-turn misses beyond `0.5 * sum(1 - p_t(y_t))` (half a fresh draw's expected misses) | Isolated unseeded or pre-computed turns hidden inside a low mean |
+| `token_mismatch` | `pick_mismatch` counted over all graded tokens instead of reply by reply | Drafts kept late in long replies, which barely move a mean over replies |
 
 Grading binds a frozen `CalibrationManifest` (reference, arena, runtime, model,
 hardware, workload, `familywise_z`, per-metric bounds) and applies four rules:

@@ -80,8 +80,6 @@ Exercise weight projections with `--dry-run` before enabling live signing (`stat
       --refresh-blocks <BLOCKS> --dry-run
     ```
 
-    Add `--require-ingot` when verifying a [Joint Ingot offer](settlement-and-weights.md#joint-ingot-offers) (refuses fallback/burn).
-
 === "All-uncrowned bootstrap"
 
     Before the first crown exists, test subnet-owner burn (or `--burn-hotkey <REGISTERED_HOTKEY>`) during an exclusive SQLite window while `chain-validate` is paused:

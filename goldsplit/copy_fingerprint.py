@@ -36,6 +36,8 @@ Layers, and what covers what:
     ``goldsplit/rebuild.py`` before compilation, which is a stronger check than an advisory
     skeleton fingerprint would be); revisit if the CUDA-source tier grows before a real
     C-family parser is worth building.
+  * ``engine_files`` entries are compared whole, by path. One that changes or adds code
+    to a winner's files is the next entry in the line, so nothing here keeps a per-file set.
 """
 
 from __future__ import annotations
@@ -47,7 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from goldsplit import entry_weights
-from goldsplit.manifest import load_manifest, resolve_cuda_sources, resolve_source
+from goldsplit.manifest import ENGINE_FILES_TARGET, load_manifest, resolve_cuda_sources, resolve_source
+from goldsplit.stack_identity import canonical_digest, sha256_hex
 
 
 def _strip_docstrings(tree: ast.AST) -> None:
@@ -279,6 +282,47 @@ def _aggregate_variant_fingerprints(parts: list[str], *, domain: str) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+# Text whose comments are ``//`` and ``/* */``. In any other file ``//`` may be half of a URL.
+_C_SUFFIXES = frozenset(
+    {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hip", ".hpp", ".inl", ".js", ".metal", ".mjs", ".mu", ".muh", ".rs"}
+)
+
+
+# Normalizing 8 MiB of dense Python takes seconds and 7 GB, and intake holds its lock meanwhile (see
+# ``_entry_closure_norm``). SGLang's largest source file is 0.4 MiB.
+_ENTRY_PARSED_BYTES = 4 << 20
+
+
+def _entry_fingerprint(root: Path) -> str:
+    """Reformat-invariant identity of a whole ``engine_files`` entry: each file by path, or its settings if it has none.
+
+    Another miner's files served with other settings are still that miner's files, and settings alone earn nothing
+    (owner ruling, 2026-11-12). Python that does not parse is compared as written, because no file of an entry has to be
+    Python at all, and so is what comes after the first ``_ENTRY_PARSED_BYTES`` of it.
+    """
+
+    from goldsplit.engine_files import MAX_GPUS, read_entry, serve_document
+
+    entry = read_entry(root, gpus=MAX_GPUS)
+    rows, left = [], _ENTRY_PARSED_BYTES
+    for path, _sha256, size in entry.files:
+        text = (root / path).read_text(encoding="utf-8")
+        suffix = Path(path).suffix
+        if suffix == ".py":
+            left -= size
+            try:
+                text = normalized_source(text) if left >= 0 else text
+            except (MemoryError, RecursionError, SyntaxError, ValueError):
+                pass
+        else:
+            text = normalized_cuda_source(text) if suffix in _C_SUFFIXES else " ".join(text.split())
+        rows.append([path, sha256_hex(text.encode("utf-8"))])
+    return canonical_digest("goldsplit.engine-files.normalized-entry", {
+        "files": rows,
+        "serve": None if rows or entry.serve is None else serve_document(entry.serve, entry.router).decode("utf-8"),
+    })
+
+
 def bundle_slot_fingerprints(bundle_root: str | Path) -> dict[str, str]:
     """Per-slot reformat-invariant fingerprint over each op's transitive import closure.
 
@@ -293,6 +337,8 @@ def bundle_slot_fingerprints(bundle_root: str | Path) -> dict[str, str]:
     """
     root = Path(bundle_root)
     manifest = load_manifest(root)
+    if not manifest.ops:
+        return {ENGINE_FILES_TARGET: _entry_fingerprint(root)}
     components: dict[str, list[str]] = {}
     closures: dict[Path, str] = {}
     try:
@@ -608,8 +654,6 @@ class SubmittedDeltaFingerprint:
 
     @property
     def digest(self) -> str:
-        from goldsplit.stack_identity import canonical_digest
-
         return canonical_digest("goldsplit.copy.submitted-delta", self.to_dict())
 
     def to_dict(self) -> dict[str, object]:
@@ -686,7 +730,7 @@ def fingerprint_submitted_delta(
     files_by_slot = bundle_slot_file_fingerprints(root)
     structural_by_slot = bundle_slot_structural_fingerprints(root)
     # inspect_contribution resolved these through the catalog's one member rule.
-    members = tuple(sorted({op.slot for op in inspected.manifest.ops}))
+    members = tuple(sorted({op.slot for op in inspected.manifest.ops})) or (inspected.target_id,)
     normalized_rows = [
         f"{member}\x00{normalized_by_slot[member]}"
         for member in members

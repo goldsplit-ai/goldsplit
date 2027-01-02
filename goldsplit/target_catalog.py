@@ -21,7 +21,7 @@ from functools import lru_cache
 from typing import Iterable, Mapping
 
 from goldsplit._strict import NODE_ADDRESS, require_node_members
-from goldsplit.manifest import CompetitionEntry, DEFAULT_VARIANT, Manifest
+from goldsplit.manifest import CompetitionEntry, DEFAULT_VARIANT, ENGINE_FILES_TARGET, Manifest
 from goldsplit.seams import BATCH_POLICY, ENGINE_OBJECTS, QUEUE_ORDER, WEIGHTS
 from goldsplit.stack_identity import canonical_digest
 
@@ -472,11 +472,15 @@ class TargetCatalog:
         return value
 
     def admitted_members(self, spec: TargetSpec, declared: Iterable[str]) -> tuple[str, ...]:
-        """The manifest's own node addresses under ``spec``'s roots, or a resolution error."""
+        """The manifest's own node addresses under ``spec``'s roots, or a resolution error.
 
-        return require_node_members(
-            tuple(declared), roots=spec.node_roots, error=TargetResolutionError
-        )
+        A target without roots replaces no named module, so its one member is itself.
+        """
+
+        declared = tuple(declared)
+        if not spec.node_roots and set(declared) <= set(spec.members):
+            return spec.members
+        return require_node_members(declared, roots=spec.node_roots, error=TargetResolutionError)
 
     def admits(self, spec: TargetSpec, members: Iterable[str]) -> bool:
         """Whether a finalized reservation's members are this target's canonical form."""
@@ -613,6 +617,8 @@ ENGINE_ROOTS = tuple(sorted(("logits_processor", "model", QUEUE_ORDER, BATCH_POL
 # The same bundle with the model's own weights beside it, for an arena whose entries may also change how the model is
 # stored. A target of its own, so an arena that registers only ``engine`` keeps its identity and refuses weights.
 ENGINE_WEIGHTS_TARGET = "engine_weights"
+# ``ENGINE_FILES_TARGET`` replaces the engine's own source files and its launch settings. No address bounds it, so it
+# has no roots, and it is judged by what it serves (``goldsplit.engine_files``).
 
 
 def _node_contract(slot_id: str, **fields: object) -> TargetContractRef:
@@ -658,15 +664,27 @@ def default_target_catalog() -> TargetCatalog:
             correctness=CorrectnessContractRef(mode="matched_ratio", min_ratio="0.75"),
             tolerances=(ToleranceContractRef("bfloat16", "0", "0.02"),),
         ) for target in (ENGINE_TARGET, ENGINE_WEIGHTS_TARGET)},
+        # Nothing inside the engine is compared; the teacher reads the served tokens.
+        ENGINE_FILES_TARGET: _node_contract(
+            ENGINE_FILES_TARGET, prepare=None,
+            input_abi_id="engine-files.source-tree.input.v1",
+            output_abi_id="engine-files.served-tokens.output.v1",
+            reference_id="engine-files.stock-tree.reference.v1",
+            verification_profile_id="engine-files.teacher.verify.v1",
+            binding_family_id="sglang.engine-files.v1",
+            correctness=CorrectnessContractRef(mode="matched_ratio", min_ratio="1"),
+            tolerances=(),
+        ),
     }
     return TargetCatalog(
         TargetSpec(
             target_id=target, kind=TargetKind.SLOT, members=(target,),
-            allowed_features=_STANDARD_COMPONENT_FEATURES,
+            allowed_features=_STANDARD_COMPONENT_FEATURES if roots else frozenset({FEATURE_ENTRY}),
             contract_ref=contracts[target], node_roots=roots,
         )
         for target, roots in ((FORWARD_PASS_TARGET, FORWARD_PASS_ROOTS),
                               (PREFIX_CACHE_TARGET, ("tree_cache",)),
                               (ENGINE_TARGET, ENGINE_ROOTS),
-                              (ENGINE_WEIGHTS_TARGET, tuple(sorted((*ENGINE_ROOTS, WEIGHTS)))))
+                              (ENGINE_WEIGHTS_TARGET, tuple(sorted((*ENGINE_ROOTS, WEIGHTS)))),
+                              (ENGINE_FILES_TARGET, ()))
     )

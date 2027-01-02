@@ -110,7 +110,7 @@ for line in rows.splitlines():
 pins = {}
 for node, group in sorted(groups.items()):
     local = [sorted(cpus) for _, cpus in sorted(cores[node].items())]
-    assert len(local) >= 2 * len(group) + 24, 'too few local cores for the pin table and the client sets'
+    assert len(local) >= 2 * len(group), 'too few local cores for the pin table'  # the client's are timed below
     # Measured on the host (single-thread sweep): each GPU's scheduler vCPU and its helper core, both from the
     # fast positions. The helper is sealed, not first + 1: hosts that number SMT siblings adjacently would land it
     # on the scheduler's own core.

@@ -33,6 +33,8 @@ _NO_INDEX = tl.constexpr(2147483647)
 _UNIT = tl.constexpr(2.3283064370807974e-10)
 _FLOOR = tl.constexpr(2.0**-32)
 _CEILING = tl.constexpr(1.7976931348623157e308)
+# Float32 keys are good to about 1e-5 at the size of a logit. Two keys further apart than this keep their order in float64.
+_SURE = tl.constexpr(1e-3)
 _STAGED: dict[str, torch.Tensor] = {}
 
 
@@ -82,38 +84,87 @@ def _select_block(
 
 
 @triton.jit
-def _pick_block(L, T, SEED, POS, TOPK, PV, PI, LS, VOCAB, STRIDE, PARTS, BLOCK: tl.constexpr):
+def _pick_block(L, T, SEED, POS, TOPK, BEST, NEXT, AT, LS, VOCAB, STRIDE, PARTS, BLOCK: tl.constexpr):
+    """One stretch of one row in float32: its best key, where that is, and the key that comes second."""
     row, part = tl.program_id(0), tl.program_id(1)
     i = part * BLOCK + tl.arange(0, BLOCK)
     valid = i < VOCAB
     req = row // STRIDE
-    key = tl.load(L + row * LS + i, valid, 0).to(tl.float64)
+    key = tl.load(L + row * LS + i, valid, 0).to(tl.float32)
     if tl.load(TOPK + req) > 1:
         seed = tl.load(SEED + req).to(tl.uint64)
         pos = (tl.load(POS + req) + row % STRIDE).to(tl.uint32)
-        h = _hash(seed, pos, i.to(tl.uint32))
-        # multinomial_with_seed's float64 Gumbel and its clamps at both ends of the uniform.
-        spent = tl.minimum(tl.maximum(-tl.log(h.to(tl.float64) / 4294967295.0), _FLOOR), _CEILING)
-        key = key / tl.load(T + req).to(tl.float64) - tl.log(spent)
+        h = _hash(seed, pos, i.to(tl.uint32)).to(tl.int64)
+        # A float32 uniform is exact near zero and rounds to one at the top, so the upper half goes by its gap to one.
+        low = -tl.log(tl.maximum(h, 1).to(tl.float32) * _UNIT)
+        high = -libdevice.log1p(-tl.minimum((4294967295 - h).to(tl.float32) * _UNIT, 0.75))
+        spent = tl.maximum(tl.where(h < 2147483648, low, high), _FLOOR)
+        key = key / tl.load(T + req).to(tl.float32) - tl.log(spent)
     key = tl.where(valid, key, -float("inf"))
-    best = tl.max(key, 0)
-    tl.store(PV + row * PARTS + part, best)
-    tl.store(PI + row * PARTS + part, tl.min(tl.where(valid & (key == best), i, _NO_INDEX), 0))
+    best, at = tl.max(key, 0, return_indices=True)
+    at = part * BLOCK + at
+    cell = row * PARTS + part
+    tl.store(BEST + cell, best)
+    tl.store(NEXT + cell, tl.max(tl.where(i == at, -float("inf"), key), 0))
+    tl.store(AT + cell, at)
+
+
+@triton.jit
+def _settle_row(
+    L, T, SEED, POS, TOPK, BEST, NEXT, AT, OUT, LS, VOCAB, STRIDE, PARTS, BLOCK: tl.constexpr, WIDTH: tl.constexpr,
+):
+    """A row's pick: its best key if nothing else is near, else stock's float64 formula over the stretches in reach."""
+    row = tl.program_id(0)
+    part = tl.arange(0, WIDTH)
+    cell = BEST + row * PARTS
+    best = tl.load(cell + part, part < PARTS, -float("inf"))
+    most, first = tl.max(best, 0, return_indices=True)
+    others = tl.where(part == first, tl.load(NEXT + row * PARTS + part, part < PARTS, -float("inf")), best)
+    if most - tl.max(others, 0) > _SURE:
+        tl.store(OUT + row, tl.load(AT + row * PARTS + first).to(tl.int64))
+    else:
+        req = row // STRIDE
+        seed = tl.load(SEED + req).to(tl.uint64)
+        pos = (tl.load(POS + req) + row % STRIDE).to(tl.uint32)
+        sampled = tl.load(TOPK + req) > 1
+        heat = tl.load(T + req).to(tl.float64)
+        found, pick = most.to(tl.float64) * 0 - float("inf"), first * 0 + _NO_INDEX
+        for index in range(0, PARTS):
+            if tl.load(cell + index) >= most - _SURE:
+                i = index * BLOCK + tl.arange(0, BLOCK)
+                valid = i < VOCAB
+                key = tl.load(L + row * LS + i, valid, 0).to(tl.float64)
+                if sampled:
+                    h = _hash(seed, pos, i.to(tl.uint32))
+                    # multinomial_with_seed's float64 Gumbel and its clamps at both ends of the uniform.
+                    spent = tl.minimum(tl.maximum(-tl.log(h.to(tl.float64) / 4294967295.0), _FLOOR), _CEILING)
+                    key = key / heat - tl.log(spent)
+                key = tl.where(valid, key, -float("inf"))
+                top = tl.max(key, 0)
+                if top > found:
+                    found = top
+                    pick = tl.min(tl.where(valid & (key == top), i, _NO_INDEX), 0)
+        tl.store(OUT + row, pick.to(tl.int64))
 
 
 def picks(logits, seeds, positions, temperatures, top_ks, stride: int) -> torch.Tensor:
     """The seeded pick of each row of ``logits``: request ``row // stride`` at position ``positions + row % stride``.
 
-    A request whose ``top_ks`` is 1 is greedy and takes the plain argmax. Ties go to the lowest token."""
+    A request whose ``top_ks`` is 1 is greedy and takes the plain argmax. Ties go to the lowest token.
+
+    Stock draws its noise in float64, where a B300 is thirty times slower than a B200. Doing that for the whole
+    vocabulary took a tenth of a decode step on eight B300 (2026-12-29), so float32 finds the row's best two keys and
+    float64 decides only when they are closer than ``_SURE``."""
     rows, vocab = seeds.shape[0] * stride, logits.shape[-1]
     parts = triton.cdiv(vocab, _BLOCK)
-    values = torch.empty((rows, parts), dtype=torch.float64, device=logits.device)
-    index = torch.empty((rows, parts), dtype=torch.int32, device=logits.device)
-    _pick_block[(rows, parts)](
-        logits, temperatures, seeds, positions, top_ks, values, index, logits.stride(0), vocab, stride, parts,
-        _BLOCK, num_warps=4,
-    )
-    return index.gather(1, values.argmax(dim=1, keepdim=True)).view(-1).to(torch.int64)
+    best, second = (torch.empty((rows, parts), dtype=torch.float32, device=logits.device) for _ in range(2))
+    at = torch.empty((rows, parts), dtype=torch.int32, device=logits.device)
+    out = torch.empty(rows, dtype=torch.int64, device=logits.device)
+    given = (logits, temperatures, seeds, positions, top_ks, best, second, at)
+    shape = (logits.stride(0), vocab, stride, parts, _BLOCK)
+    _pick_block[(rows, parts)](*given, *shape, num_warps=4)
+    _settle_row[(rows,)](*given, out, *shape, triton.next_power_of_2(parts), num_warps=4)
+    return out
 
 
 def _staged(device) -> torch.Tensor:

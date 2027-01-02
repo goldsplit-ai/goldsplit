@@ -6,6 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from goldsplit.chain.baseline_segments import commission_boundary
 from goldsplit.engine_tree import EngineTreeError, inspect_contribution
 from goldsplit.eval.b300_registered_qualification import B300RegisteredQualificationError, _audit_members
 from goldsplit.eval.b300_registered_qualification_inputs import B300RegisteredQualificationPolicy
@@ -15,8 +16,8 @@ from goldsplit.integrations import sglang_engine, sglang_order
 from goldsplit.manifest import load_manifest
 from goldsplit.registry import KernelImpl, KernelRegistry, eligibility_from_metadata
 from goldsplit.seams import ENGINE_OBJECTS
-from goldsplit.target_catalog import TargetResolutionError, default_target_catalog
-from tests.test_chain_intake import _fingerprint, _h, _publish, _reserve_one, _store
+from goldsplit.target_catalog import TargetCatalog, TargetResolutionError, default_target_catalog
+from tests.test_chain_intake import _fingerprint, _h, _publish, _reserve_one, _staging_manifest, _store
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 ADDER = "sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder"
@@ -197,6 +198,22 @@ def test_an_engine_change_alone_parks_until_the_arena_crowns_a_model_or_cache(tm
                  digest="d" * 64, root="/published/d")
         assert store.prepare_qualification_queue(service_digest=_h("service")) == ()
         assert store.get(later.reservation_id).status == "published"
+
+
+def test_a_target_added_after_the_lane_was_commissioned_parks_instead_of_reaching_it(tmp_path):
+    known = ("engine", "engine_weights", "forward_pass", "prefix_cache")
+    catalog = TargetCatalog(map(default_target_catalog().require, known))
+    assert catalog.digest.startswith("2ddec76b")  # what Qwen4's lanes are sealed under
+    with _store(tmp_path) as store:
+        files, model = (_reserve_one(store, index=index, hotkey=f"miner-{index}") for index in range(2))
+        for row, target, member, marker in ((files, "engine_files", "engine_files", "a"),
+                                            (model, "engine", "model.layers.*.mlp", "b")):
+            _publish(store, row.reservation_id, _fingerprint(target, member, marker),
+                     digest=marker * 64, root=f"/published/{marker}")
+        assert commission_boundary(store, _staging_manifest("lane", catalog), tree_digest=_h("tree")) is None
+        assert store.prepare_qualification_queue(service_digest=_h("service"), closed_targets=known[1:]) == (
+            (files.reservation_id, "target_unavailable:engine_files"),)
+        assert store.get(model.reservation_id).status == "published"
 
 
 @pytest.mark.parametrize("module, cls, method", [

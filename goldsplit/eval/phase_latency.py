@@ -7,6 +7,7 @@ include serving, scheduling and transport overhead; neither is a GPU timer.
 
 from __future__ import annotations
 
+import base64
 import math
 import os
 from collections.abc import Awaitable, Callable
@@ -92,6 +93,7 @@ async def generate_outputs(
         raise SessionProtocolError("phase measurement lacks its output transport")
     first: dict[int, int] = {}
     last_step: dict[int, int] = {}
+    shown: dict[int, list[tuple[int, int]]] = {}  # each step's token count and token, which the final reply must keep
     final: dict[int, dict] = {}
     async for row in await generate(**kwargs, stream=True):
         if type(row) is not dict:
@@ -138,6 +140,10 @@ async def generate_outputs(
                 raise SessionProtocolError(
                     "stream completed before its exact token budget"
                 )
+            # The controller holds the whole queue over a stream that contradicts itself, so it has to end here, where
+            # an entry's servers answer for it.
+            if any(ids[count - 1] != token for count, token in shown.get(index, ())):
+                raise SessionProtocolError("stream changed a token it had already sent")
             final[index] = row
             await emit(token_boundary(request, index, "last", ids[-1], _cache_report(meta)))
         elif 1 < reported < request.max_new_tokens and reported > last_step[index]:
@@ -147,6 +153,7 @@ async def generate_outputs(
             if type(step_token) is not int:
                 raise SessionProtocolError("stream step lacks token ID")
             last_step[index] = reported
+            shown.setdefault(index, []).append((reported, step_token))
             await emit(token_boundary(request, index, "step", step_token, completion_tokens=reported))
     if len(final) != request.prompt_count:
         raise SessionProtocolError("stream ended without every prompt's final output")
@@ -339,9 +346,13 @@ def parse_batch_request(message: object, *, fields: frozenset[str]) -> BatchRequ
     prompts = row["prompts"]
     if not isinstance(prompts, list):
         raise SessionProtocolError("batch request prompts must be an array")
+    try:
+        packed = [base64.b64decode(ids, validate=True) for ids in row.get("input_ids", ())]
+    except (TypeError, ValueError):
+        raise SessionProtocolError("request input token IDs are malformed") from None
     return BatchRequest(**{
         key: value for key, value in row.items() if key not in {"schema", "type"}
-    })
+    } | ({"input_ids": packed} if packed else {}))
 
 
 

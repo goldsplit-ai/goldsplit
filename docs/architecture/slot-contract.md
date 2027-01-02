@@ -2,7 +2,8 @@
 
 The slot contract is Goldsplit's validator-owned boundary between untrusted miner code and
 pinned **SGLang** and **vLLM V1** engines. Every bundle declares one registered target and
-replaces only its named slots under the invariants and ABIs below.
+replaces only its named slots under the invariants and ABIs below. This page does not cover
+the [`engine_files`](../miner-guide/engine-files.md) target, whose entries have no slots.
 
 | Slot / Pattern | Target(s) | SGLang | vLLM | Exact ABI | Audited? | Graph-captured? |
 |---|---|---:|---:|---|---|---|

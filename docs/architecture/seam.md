@@ -76,7 +76,10 @@ processes, splitting candidate loading by process role (`_load_bundle_for_role`)
   `scheduler_gate`); on both runtimes it arms `cute_seed` when `GOLDSPLIT_CUTE_SEED` is
   set. SGLang also ships an optional
   [`sglang_plugin.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/integrations/sglang_plugin.py)
-  shim.
+  shim. The servers of an
+  [`engine_files` lifetime](../validator-guide/engine-files.md#who-sets-what) never call
+  `seam.activate()`, and seeded sampling goes only into the modules that the entry didn't
+  replace.
 - **Closed activation and sealed namespaces:** Launchers emit the complete fixed seam
   environment while pristine T runs with no candidate activation.
   [`engine_tree.py`](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/engine_tree.py)

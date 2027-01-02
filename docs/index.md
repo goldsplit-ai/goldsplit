@@ -8,13 +8,13 @@ hide:
 
 # Optimize inference with Goldsplit
 
-Goldsplit measures how much your PyTorch, Triton, CuTeDSL, or CUDA code
-accelerates **vLLM** and **SGLang** across model modules, prefix caching, and
-scheduling while preserving output quality. For Qwen4 on one H100, start with
-the vLLM kit and track intake on the [arena dashboard](https://dash.goldsplit.ai/).
+Goldsplit measures how much your code speeds up **SGLang** or **vLLM** without making
+the replies worse. The next arena opens on Monday, 4 January 2027. It serves DeepSeek
+V4.1 Flash 1214 on eight B300s, and you may change the whole engine. Results are on the
+[arena dashboard](https://dash.goldsplit.ai/).
 
 <div class="goldsplit-actions" markdown>
-[Start with Qwen4](miner-guide/examples.md#qwen4-on-a-single-h100){ .md-button .md-button--primary }
+[Enter the 1214 arena](miner-guide/engine-files.md){ .md-button .md-button--primary }
 [How rewards work](miner-guide/incentives.md){ .md-button }
 [Operate a validator](validator-guide/overview.md){ .md-button }
 [Architecture](architecture/product-model.md){ .md-button }
@@ -62,7 +62,7 @@ Economic identity is scoped to one registered target so proposals compose withou
 
 | Goal | Start here |
 |---|---|
-| Optimize Qwen4 35B on 1×H100 (vLLM) | [Qwen4 & example kits](miner-guide/examples.md#qwen4-on-a-single-h100) |
+| Change the whole engine for DeepSeek V4.1 Flash 1214 on 8×B300 | [Engine file entries](miner-guide/engine-files.md) |
 | Write a PyTorch, Triton, CuTeDSL, or CUDA bundle | [Miner guide](miner-guide/overview.md) |
 | Run the 5-minute CPU setup and local checks | [Local quickstart](get-started/quickstart.md) |
 | Learn slots, targets, encryption, and qualification | [Core concepts](get-started/concepts.md) |

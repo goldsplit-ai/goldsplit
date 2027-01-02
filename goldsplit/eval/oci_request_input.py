@@ -7,7 +7,9 @@ identity; input and routing options are absent from legacy text-request bytes.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -51,6 +53,9 @@ class BatchRequest:
     measure_phase_latency: bool = False
     input_ids: tuple[tuple[int, ...], ...] = ()
     routed_dp_rank: int | None = None
+    # Not a field. The prompts as big-endian 32-bit words: what the input hash is taken over and what crosses the pipe,
+    # because 74,000 IDs written out as JSON cost each side about 10 ms a turn (2026-12-29).
+    packed_ids = ()
 
     def __post_init__(self) -> None:
         from goldsplit.eval.oci_session_protocol import (
@@ -90,14 +95,19 @@ class BatchRequest:
             raise SessionProtocolError("batch prompts count is invalid")
         if not isinstance(self.input_ids, (list, tuple)) or bool(clean) == bool(self.input_ids):
             raise SessionProtocolError("request requires exactly one of text prompts or token IDs")
-        if self.input_ids:
-            if not 1 <= len(self.input_ids) <= MAX_PROMPTS_PER_BATCH or any(
-                not isinstance(row, (list, tuple)) or not 1 <= len(row) <= MAX_PROMPT_TOKENS
-                or set(map(type, row)) != {int} or min(row) < 0 or max(row) > 2_147_483_647
-                for row in self.input_ids
-            ):
-                raise SessionProtocolError("request input token IDs are malformed")
-        object.__setattr__(self, "input_ids", tuple(tuple(row) for row in self.input_ids))
+        try:
+            packed = tuple(row if type(row) is bytes else struct.pack(f">{len(row)}I", *row) for row in self.input_ids)
+        except (TypeError, struct.error):
+            raise SessionProtocolError("request input token IDs are malformed") from None
+        # A word's first byte is under 128 exactly when the ID is under 2**31.
+        if len(packed) > MAX_PROMPTS_PER_BATCH or any(
+            not row or len(row) % 4 or len(row) > 4 * MAX_PROMPT_TOKENS or not row[::4].isascii() for row in packed
+        ):
+            raise SessionProtocolError("request input token IDs are malformed")
+        object.__setattr__(self, "packed_ids", packed)
+        object.__setattr__(self, "input_ids", tuple(
+            struct.unpack(f">{len(data) // 4}I", data) if row is data else tuple(row)
+            for row, data in zip(self.input_ids, packed)))
         if self.routed_dp_rank is not None:
             _bounded_int(self.routed_dp_rank, field_name="routed_dp_rank", minimum=0, maximum=2_147_483_647)
         object.__setattr__(self, "max_new_tokens", _bounded_int(
@@ -131,7 +141,7 @@ class BatchRequest:
         """Retain old text-request bytes and omit unused input/routing options."""
         from goldsplit.eval.oci_session_protocol import SESSION_SCHEMA
         return {
-            **({"input_ids": [list(row) for row in self.input_ids]} if self.input_ids else {}),
+            **({"input_ids": [base64.b64encode(row).decode() for row in self.packed_ids]} if self.input_ids else {}),
             **({"routed_dp_rank": self.routed_dp_rank} if self.routed_dp_rank is not None else {}),
             **({"measure_phase_latency": True} if self.measure_phase_latency else {}),
             "schema": SESSION_SCHEMA, "type": "batch_request",

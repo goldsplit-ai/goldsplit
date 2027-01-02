@@ -65,12 +65,13 @@ def worker_spools(root):
 
 
 def current_spools(root):
-    """Leave out workers silent for an hour: a retired rental's folders stay on disk with its last requests."""
-    spools = worker_spools(root)
-    if not value("WORKER_ARENA", ""):
+    """Leave out other arenas' workers, and any silent for an hour: a retired rental's folders stay with its last requests."""
+    spools, arena = worker_spools(root), value("WORKER_ARENA", "")
+    if not arena:
         return spools
     beats = {path: path / "state/heartbeat.json" for path in spools}
-    return tuple(path for path in spools if beats[path].is_file() and time.time() - beats[path].stat().st_mtime < 3600)
+    return tuple(path for path in spools if beats[path].is_file() and time.time() - beats[path].stat().st_mtime < 3600
+                 and json.loads((path / "state/current-registration.json").read_text())["worker_readiness"]["arena_id"] == arena)
 
 
 def worker_heartbeats(heartbeat_path, registration, now):
@@ -120,7 +121,7 @@ def load_sources(path, network, netuid, enrich):
     intake_paths = {Path(row["paths"]["db"]).resolve() for row in raw["sources"]}
     if any(Path(row["cache"]).resolve() in intake_paths for row in raw["sources"]):
         raise ValueError("enrichment cache cannot be an intake database")
-    result, databases, caches, private_roots = {}, set(), set(), []
+    result, caches, planes = {}, set(), []
     for row in raw["sources"]:
         if set(row) - {"submissions_open", "raw_logs_open", "scale_estimates", "worker_arena"} != {
                 "key", "slug", "label", "model", "paths", "cache", "evidence_roots", "cutoff_reservation", "processes",
@@ -149,24 +150,26 @@ def load_sources(path, network, netuid, enrich):
         extras, cache = tuple(Path(p) for p in row["evidence_roots"]), Path(row["cache"])
         if any(not p.is_absolute() for p in (*paths.values(), *extras, cache)):
             raise ValueError("dashboard source paths must be absolute")
-        db, private = paths["db"].resolve(), (paths["mission"] / "private").resolve()
-        if db in databases or cache.resolve() in caches or any(
-                private == other or private in other.parents or other in private.parents for other in private_roots):
-            raise ValueError("dashboard sources require distinct databases, caches and private roots")
+        db, private, arena = paths["db"].resolve(), (paths["mission"] / "private").resolve(), row.get("worker_arena", "")
+        # One intake keeps all its arenas in one database and one private root, where only the name tells them apart.
+        if cache.resolve() in caches or any(
+                (not arena or not named or arena == named) if db == taken else
+                (private == root or private in root.parents or root in private.parents) for taken, root, named in planes):
+            raise ValueError("dashboard sources require distinct caches, and distinct databases and private roots "
+                             "unless each source of a shared database names its own worker_arena")
         if set(row["processes"]) != {"intake", "supervisor", "relay"} or any(
                 not needles or not all(isinstance(n, str) and n for n in needles)
                 or not any(n.startswith("/") for n in needles) for needles in row["processes"].values()):
             raise ValueError("process checks require command arguments and an absolute source path")
         values = {_PATHS[name]: p for name, p in paths.items()}
-        values.update(WORKER_ARENA=row.get("worker_arena", ""), RAW_LOGS_OPEN=row.get("raw_logs_open", True),
+        values.update(WORKER_ARENA=arena, RAW_LOGS_OPEN=row.get("raw_logs_open", True),
                       QUAL_EVIDENCE_EXTRA=extras, CUTOFF_RESERVATION=row["cutoff_reservation"],
                       ENRICHER=Enrichment(cache, network, netuid))
         result[key] = DashboardSource(key, row["label"], row["model"], values,
                                       row["processes"], row["weights_included"], row["checkpoint"], slug,
                                       row.get("submissions_open", True), scale)
-        databases.add(db)
         caches.add(cache.resolve())
-        private_roots.append(private)
+        planes.append((db, private, arena))
     if raw["default"] not in result:
         raise ValueError("dashboard default source is absent")
     for source in result.values():
@@ -234,11 +237,10 @@ def scope_reservations(connection):
         connection.close()
         raise sqlite3.OperationalError("Arena registration unavailable") from exc
     connection.create_function("dashboard_arena", 0, lambda: arena, deterministic=True)
-    # Scope all submission and disclosure queries to the selected arena namespace.
-    connection.execute(
-        "CREATE TEMP VIEW reservations AS "
-        "SELECT * FROM main.reservations WHERE competition_arena=dashboard_arena()"
-    )
+    # One intake keeps every arena's rows. A query reads one of these tables, joins one or follows an id from one.
+    for table in ("reservations", "evaluation_leases"):
+        connection.execute(f"CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} "
+                           "WHERE competition_arena=dashboard_arena()")
     return connection
 
 
@@ -321,10 +323,6 @@ def _arena_targets(producer_path, sources, block):
     try:
         producer = json.loads(Path(producer_path).read_text())
         stage = json.loads(Path(producer["weights_stage_config"]).read_text())
-        if "ingot" in stage:
-            # A private two-competition plan is not a public target. Only an
-            # actual served offer can attribute a submission to this plane.
-            return {}
         if "arena_allocation_path" not in stage:
             dispatcher = json.loads(Path(producer["screen_dispatcher_config"]).read_text())
             primary = [key for key, source in sources.items()

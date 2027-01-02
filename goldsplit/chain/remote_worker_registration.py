@@ -399,7 +399,7 @@ def make_registration(
                 max_response_bytes,
                 "maximum response bytes",
                 minimum=1,
-                maximum=64 << 20,
+                maximum=512 << 20,
             ),
         )
     except RuntimeError as exc:

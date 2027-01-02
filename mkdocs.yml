@@ -115,6 +115,7 @@ nav:
           - Qwen4 & example kits: miner-guide/examples.md
       - Optimize:
           - Slots, targets & ABIs: miner-guide/slots.md
+          - Engine file entries: miner-guide/engine-files.md
           - CUDA graph safety: miner-guide/graph-safety.md
           - Finding a win: miner-guide/finding-a-win.md
       - Submit & Debug:
@@ -132,6 +133,7 @@ nav:
           - Qualification protocol: validator-guide/qualification.md
           - Speed & service scoring: validator-guide/scoring.md
           - Audit & pristine quality: validator-guide/fidelity.md
+          - Engine file lifetimes: validator-guide/engine-files.md
       - Chain & Weights:
           - Finalized intake loop: validator-guide/chain-loop.md
           - Settlement & weights: validator-guide/settlement-and-weights.md
@@ -157,6 +159,7 @@ nav:
       - Empirical Results:
           - DeepSeek-V4.1-Flash PD arena: results/deepseek-v41-flash-pd.md
           - Inkling 2 Mini on H200: results/inkling-2-mini-h200.md
+          - DeepSeek V4.1 Flash 1214 on B300: results/deepseek-v41-flash-1214-b300.md
       - Development:
           - GPU setup: dev/gpu-setup.md
           - Local environment: dev/environment.md

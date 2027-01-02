@@ -46,13 +46,15 @@ python -m goldsplit.cli scan path/to/bundle
 
 Parses `manifest.toml` as data, recursively scans `.py` sources and tree allowlist rules (rejecting symlinks, binaries, `.patch`/`.diff`), validates declared `weights` `.safetensors` files (`entry_weights.check`), and runs an advisory Triton `@triton.jit` check (exits `2` on known host-only helpers inside a kernel). Local check only; see [Bundle & manifest schema](manifest-schema.md).
 
+For an [`engine_files` entry](../miner-guide/engine-files.md) it checks the folder and `serve.json` as intake does, without scanning any Python, and prints the entry's digest and servers. It exits `2` on the first thing an entry may not hold.
+
 ### `verify`
 
 ```bash
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-Runs `scan`, then spawns a fresh child process to import declared modules and check `entry` / optional `prepare` signatures. Runs no model or forward math; use `check` for numerics and CUDA graphs.
+Runs `scan`, then spawns a fresh child process to import declared modules and check `entry` / optional `prepare` signatures. Runs no model or forward math; use `check` for numerics and CUDA graphs. An `engine_files` entry declares no module to import, and for one of those `verify` is `scan`.
 
 ### `check`
 
@@ -62,7 +64,7 @@ python -m goldsplit.cli check /bundles/my_bundle \
   --requests /arena/development-requests.json --output /work/check-001
 ```
 
-Runs inside the published arena image for either SGLang or vLLM (`engine_env.GOLDSPLIT_ENGINE_BACKEND=vllm`). Executes an eager audit pass first (early-stopping on gross mismatch) and then a fresh graphs-on pass verifying captured execution on every claimed node and rank. Exit codes: `0` pass, `2` fail/error, `3` incomplete (`NO_DECISION`).
+Runs inside the published arena image for either SGLang or vLLM (`engine_env.GOLDSPLIT_ENGINE_BACKEND=vllm`). Executes an eager audit pass first (early-stopping on gross mismatch) and then a fresh graphs-on pass verifying captured execution on every claimed node and rank. Exit codes: `0` pass, `2` fail/error, `3` incomplete (`NO_DECISION`). It compares declared slots with stock and refuses an `engine_files` entry, which has none.
 
 | Option | Default | Notes |
 |---|---|---|
@@ -248,15 +250,15 @@ python -m goldsplit.cli serve-weights \
 python -m goldsplit.cli follow-weights \
   --url http://weights-gateway:8080 --journal-db /var/lib/goldsplit/follower.sqlite3 \
   --network <network> --netuid <netuid> --wallet default --hotkey follower \
-  --refresh-blocks <blocks> --expected-authority <authority-ss58> [--require-ingot] --watch
+  --refresh-blocks <blocks> --expected-authority <authority-ss58> --watch
 ```
 
 - **`mint-weight-gateway`**: writes mode-0600 secrets (**hotkey mnemonic only**; coldkey is disposable and not written) plus `AUTHORITY.json`; prints `authority_ss58` without printing mnemonics. `--force` overwrites and rotates active push secrets.
 - **`mint-push-credentials`**: creates or rotates mode-0600 HMAC credentials (`--credential-id`, `--retire-active`). Resolved from `--push-credentials`, else `GOLDSPLIT_WEIGHT_PUSH_CREDENTIALS`, else `GOLDSPLIT_WEIGHT_PUSH_KEY`.
 - **`serve-weights`**: exposes permit-gated signed `GET /v1/current-weights` and optional HMAC `PUT /v1/current-weights` backed by `--object-store-provider` (`hippius|s3|minio|local|none`, `--object-store-key` default `current_weights.json`, `--object-store-root` for `local`, `--max-skew-seconds` default `60`).
-- **`follow-weights`**: keeps its own `--journal-db` (never opens the intake DB), pins `--expected-authority` (default: on-chain subnet owner), accepts repeatable `--fallback-endpoint`, and falls back to the last authenticated offer for up to 12 hours before burning to the subnet owner — unless `--require-ingot` is set, which requires a fresh joint Ingot offer and refuses cached or burn fallback.
+- **`follow-weights`**: keeps its own `--journal-db` (never opens the intake DB), pins `--expected-authority` (default: on-chain subnet owner), accepts repeatable `--fallback-endpoint`, and falls back to the last authenticated offer for up to 12 hours before burning to the subnet owner.
 
-See [Shared current-weights endpoint](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint) and [Joint Ingot offers](../validator-guide/settlement-and-weights.md#joint-ingot-offers).
+See [Shared current-weights endpoint](../validator-guide/settlement-and-weights.md#shared-current-weights-endpoint).
 
 ## Environment checks and model provisioning
 

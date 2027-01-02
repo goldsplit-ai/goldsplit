@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 from goldsplit.eval import pd_engine
 from goldsplit.eval.device_state import (
@@ -82,6 +82,9 @@ from goldsplit.eval.runtime_preflight import (
 )
 from goldsplit.stack_identity import canonical_digest
 from goldsplit._strict import require_digest
+
+if TYPE_CHECKING:
+    from goldsplit.eval.entry_container import EntryServers
 
 
 CONTAINER_TREE = "/goldsplit/engine-tree"
@@ -692,36 +695,13 @@ def expected_runtime_preflight(
     )
 
 
-def build_runtime_argv(
-    *,
-    lease: OCILease,
-    resolved: ResolvedEngineLaunch,
-    preflight: RuntimePreflightReceipt,
-    model_root: Path,
-    publication: NativeArtifactPublication,
-    cache_root: Path,
-    seccomp_path: Path,
-    runtime: OCIRuntimeResourcePolicy,
-    session_protocol: str = "ordinary",
-    native_router: bool = False,
-    vllm_audit: bool = False,
-) -> tuple[str, ...]:
-    """Construct the exact runtime argv from trusted, already-reopened inputs."""
+def session_environment(
+    launch: EngineLaunchSpec, preflight: RuntimePreflightReceipt, session_protocol: str = "ordinary"
+) -> dict[str, str]:
+    """What every session container is told: where an engine keeps its caches, and the sealed launch it belongs to."""
     if session_protocol not in {"ordinary", "reference"}:
         raise OCIBackendError("runtime session protocol is not registered")
-    launch = resolved.spec
-    if preflight.local_image_id is None or _IMAGE_ID.fullmatch(preflight.local_image_id) is None:
-        raise OCIBackendError("runtime preflight local image ID is malformed")
-    artifact_destination = (
-        f"{CONTAINER_ARTIFACT_BASE}/{publication.build_spec_digest[:2]}/"
-        f"{publication.build_spec_digest}"
-    )
-    policy_mounts, policy_digests = worker_policy_files(
-        resolved.materialized_tree, model_root, CONTAINER_ENGINE_WORKER_POLICY, OCIBackendError,
-        native_router=native_router, vllm_audit=vllm_audit)
-    site_bootstrap = Path(__file__).with_name("oci_site")
-    environment = {
-        **policy_digests,
+    return {
         "GOLDSPLIT_DISPOSABLE_WRITABLE_ROOT": "1",
         "CUDA_CACHE_PATH": f"{CONTAINER_CACHE}/cuda",
         "FLASHINFER_WORKSPACE_BASE": f"{CONTAINER_CACHE}/flashinfer",
@@ -737,15 +717,9 @@ def build_runtime_argv(
         "GOLDSPLIT_MODEL_CONTENT_DIGEST": launch.model_content_digest,
         "GOLDSPLIT_MODEL_MANIFEST_DIGEST": launch.model_manifest_digest,
         "GOLDSPLIT_MODEL_REVISION_DIGEST": launch.model_revision_digest,
-        "GOLDSPLIT_NATIVE_ARTIFACT_PUBLICATION_DIGEST": publication.publication_digest,
-        "GOLDSPLIT_NATIVE_ARTIFACT_ROOT": artifact_destination,
-        "GOLDSPLIT_NATIVE_BUILD_SPEC_DIGEST": resolved.native_build_spec.digest,
-        "GOLDSPLIT_PREBUILT_ARTIFACTS": "1",
-        "GOLDSPLIT_REBUILD_PHASE": "load",
         "GOLDSPLIT_RUNTIME_DIGEST": launch.runtime_digest,
         "GOLDSPLIT_SESSION_PROTOCOL": session_protocol,
         "GOLDSPLIT_STACK_DIGEST": launch.stack_digest,
-        "GOLDSPLIT_TARGET_GPU_ARCH": resolved.native_build_spec.target_architecture,
         "GOLDSPLIT_WORKER_DISTRIBUTION_DIGEST": launch.worker_distribution_digest,
         "GOLDSPLIT_EXPECTED_SGLANG_VERSION": preflight.sglang_version,
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -759,17 +733,20 @@ def build_runtime_argv(
         "TRITON_HOME": f"{CONTAINER_CACHE}/triton-home",
         "XDG_CACHE_HOME": f"{CONTAINER_CACHE}/xdg",
     }
-    if runtime.cpu_pins is not None:
-        environment["GOLDSPLIT_CPU_PINS"] = lane_cpu_pin_plan(runtime.cpu_pins, resolved.physical_hardware.physical_gpu_ids,
-                                                            runtime.cpu_roles)
-    gpu_csv = ",".join(resolved.physical_hardware.physical_gpu_ids)
+
+
+def fence_flags(
+    lease: OCILease, preflight: RuntimePreflightReceipt, runtime: OCIRuntimeResourcePolicy, seccomp_path: Path,
+    *, network: str = "none", gpu_ids: tuple[str, ...] = (),
+) -> list[str]:
+    """The flags every session container starts with. Only its network and its GPUs are the caller's to choose."""
     # Docker parses --gpus with a CSV decoder. A multi-device request must be one
     # quoted CSV field even though argv is passed directly without a shell;
     # otherwise Docker interprets the tail as a second Count request.
-    gpu_request = f"device={gpu_csv}"
-    if len(resolved.physical_hardware.physical_gpu_ids) > 1:
+    gpu_request = f"device={','.join(gpu_ids)}"
+    if len(gpu_ids) > 1:
         gpu_request = f'"{gpu_request}"'
-    argv = [
+    return [
         *lease.run_prefix(preflight.docker_binary),
         "--rm",
         "--init",
@@ -777,7 +754,7 @@ def build_runtime_argv(
         "--pull=never",
         f"--platform={preflight.oci_platform}",
         "--runtime=runc",
-        "--network=none",
+        f"--network={network}",
         # The container overlay is disposable and may be written by libraries
         # whose cache locations are not under our control.  Validator-owned
         # model, tree, artifact, and intake binds remain explicitly read-only.
@@ -803,11 +780,54 @@ def build_runtime_argv(
         f"--tmpfs=/tmp:rw,nosuid,nodev,exec,size={runtime.tmpfs_bytes},"
         f"uid={runtime.uid},gid={runtime.gid},mode=0700",
         f"--shm-size={runtime.shm_bytes}",
-        f"--gpus={gpu_request}",
+        *((f"--gpus={gpu_request}",) if gpu_ids else ()),
         "--stop-timeout=1",
         "--no-healthcheck",
         "--log-driver=none",
         "--workdir=/tmp",
+    ]
+
+
+def build_runtime_argv(
+    *,
+    lease: OCILease,
+    resolved: ResolvedEngineLaunch,
+    preflight: RuntimePreflightReceipt,
+    model_root: Path,
+    publication: NativeArtifactPublication,
+    cache_root: Path,
+    seccomp_path: Path,
+    runtime: OCIRuntimeResourcePolicy,
+    session_protocol: str = "ordinary",
+    native_router: bool = False,
+    vllm_audit: bool = False,
+) -> tuple[str, ...]:
+    """Construct the exact runtime argv from trusted, already-reopened inputs."""
+    if preflight.local_image_id is None or _IMAGE_ID.fullmatch(preflight.local_image_id) is None:
+        raise OCIBackendError("runtime preflight local image ID is malformed")
+    artifact_destination = (
+        f"{CONTAINER_ARTIFACT_BASE}/{publication.build_spec_digest[:2]}/"
+        f"{publication.build_spec_digest}"
+    )
+    policy_mounts, policy_digests = worker_policy_files(
+        resolved.materialized_tree, model_root, CONTAINER_ENGINE_WORKER_POLICY, OCIBackendError,
+        native_router=native_router, vllm_audit=vllm_audit)
+    site_bootstrap = Path(__file__).with_name("oci_site")
+    environment = {
+        **policy_digests,
+        **session_environment(resolved.spec, preflight, session_protocol),
+        "GOLDSPLIT_NATIVE_ARTIFACT_PUBLICATION_DIGEST": publication.publication_digest,
+        "GOLDSPLIT_NATIVE_ARTIFACT_ROOT": artifact_destination,
+        "GOLDSPLIT_NATIVE_BUILD_SPEC_DIGEST": resolved.native_build_spec.digest,
+        "GOLDSPLIT_PREBUILT_ARTIFACTS": "1",
+        "GOLDSPLIT_REBUILD_PHASE": "load",
+        "GOLDSPLIT_TARGET_GPU_ARCH": resolved.native_build_spec.target_architecture,
+    }
+    gpu_ids = resolved.physical_hardware.physical_gpu_ids
+    if runtime.cpu_pins is not None:
+        environment["GOLDSPLIT_CPU_PINS"] = lane_cpu_pin_plan(runtime.cpu_pins, gpu_ids, runtime.cpu_roles)
+    argv = [
+        *fence_flags(lease, preflight, runtime, seccomp_path, gpu_ids=gpu_ids),
         *policy_mounts,
         # The disposable container overlay is writable, but the descendant
         # bootstrap remains validator-owned policy.  Bind the complete,
@@ -841,8 +861,9 @@ class EngineExecutionEvidence:
     runtime_preflight_receipt_sha256: str
     arena_model_receipt_digest: str
     resource_policy_digest: str
-    prebuild: OCIPrebuildResult
-    native_publication_digest: str
+    # An ``engine_files`` lifetime builds nothing ahead, so both are null. Its argv digest covers both containers.
+    prebuild: OCIPrebuildResult | None
+    native_publication_digest: str | None
     runtime_argv_sha256: str
     recovered_lease_ids: tuple[str, ...]
     device_receipts: tuple[
@@ -869,27 +890,17 @@ class PristineReferenceExecutionEvidence:
     session: ReferenceSessionEvidence
 
 
-class OuterSessionRunner(Protocol):
-    def __call__(self, plan: SessionExecutionPlan, **kwargs: object) -> SessionExecutionEvidence: ...
-
-
 class OpenedSessionDriver(Protocol):
     """Trusted host callback that drives one already-started resident engine."""
 
     def __call__(self, session: OpenedOuterSession) -> SessionExecutionEvidence: ...
 
 
-class ReferenceSessionRunner(Protocol):
-    def __call__(
-        self, plan: ReferenceSessionPlan, **kwargs: object
-    ) -> ReferenceSessionEvidence: ...
-
-
 @dataclass(frozen=True)
 class _RawRuntimeExecution:
     launch_id: str
-    prebuild: OCIPrebuildResult
-    publication_digest: str
+    prebuild: OCIPrebuildResult | None
+    publication_digest: str | None
     argv_digest: str
     pre_receipt: DeviceStateReceipt
     post_receipt: DeviceStateReceipt
@@ -909,9 +920,11 @@ class _FinalWarmupConditioner:
         deadline: float,
         clock: Callable[[], float],
         engine_gpu_ids: tuple[int, ...] | None = None,
+        idle_gpus: bool = False,
     ) -> None:
         self.guard = guard
         self.engine_gpu_ids = engine_gpu_ids
+        self.idle_gpus = idle_gpus
         self.launch_id = launch_id
         self.final_warmup_index = final_warmup_index
         self.first_timed_index = first_timed_index
@@ -935,6 +948,7 @@ class _FinalWarmupConditioner:
                 wait_for_release=self.release.wait,
                 cancel=self.cancelled.is_set,
                 engine_gpu_ids=self.engine_gpu_ids,
+                idle_gpus=self.idle_gpus,
             )
         except BaseException as exc:
             self.error = exc
@@ -1005,8 +1019,6 @@ class OCIEngineExecutor:
         manager: OCIProcessManager | None = None,
         device_runner: DeviceCommandRunner = device_subprocess_runner,
         device_sleep: Callable[[float], None] = time.sleep,
-        session_runner: OuterSessionRunner = run_outer_session,
-        reference_session_runner: ReferenceSessionRunner = run_reference_session,
     ) -> None:
         if type(config) is not OCIBackendConfig:
             raise OCIBackendError("executor config has the wrong type")
@@ -1030,8 +1042,6 @@ class OCIEngineExecutor:
             clock=self.manager.clock,
             sleep=device_sleep,
         )
-        self.session_runner = session_runner
-        self.reference_session_runner = reference_session_runner
         # One executor owns one manager, so its transaction lock serializes every lifecycle; only a pair
         # lane's pristine T may run beside the owner's eager audit (execute_reference ``beside``).
         self._lock = self.manager.transaction_lock
@@ -1222,29 +1232,36 @@ class OCIEngineExecutor:
         run: Callable[[AttachedSessionTransport, float, str, tuple], object],
         vllm_audit: bool = False,
         gpu_ids: tuple[int, ...] | None = None,
+        servers: EntryServers | None = None,
     ) -> _RawRuntimeExecution:
-        """Own the common prebuild/lease/mount/teardown shell for ordinary and T; drains cover ``gpu_ids``."""
+        """Own the common prebuild/lease/mount/teardown shell for ordinary and T; drains cover ``gpu_ids``.
 
-        prebuild = run_oci_prebuild(
-            launch,
-            binding,
-            self.config.prebuild,
-            manager=self.manager,
-            limits=self.config.native_limits,
-            deadline=absolute,
-        )
-        publication = reopen_publication(
-            prebuild.publication.root,
-            expected_build_spec_digest=resolved.native_build_spec.digest,
-            expected_publication_digest=prebuild.publication.publication_digest,
-            limits=self.config.native_limits,
-        )
+        An ``engine_files`` lifetime passes ``servers``: it has nothing to prebuild, and it runs its engine in a
+        container of its own and the worker in a second one.
+        """
+
+        prebuild = publication = None
+        if servers is None:
+            prebuild = run_oci_prebuild(
+                launch,
+                binding,
+                self.config.prebuild,
+                manager=self.manager,
+                limits=self.config.native_limits,
+                deadline=absolute,
+            )
+            publication = reopen_publication(
+                prebuild.publication.root,
+                expected_build_spec_digest=resolved.native_build_spec.digest,
+                expected_publication_digest=prebuild.publication.publication_digest,
+                limits=self.config.native_limits,
+            )
         if session_protocol == "reference" and not _reference_publication_is_control_only(publication):
             raise OCIBackendError("stock-launched session exposes candidate native artifacts")
         _validate_mount_roots(
             model_root,
             resolved.materialized_tree_root,
-            publication.root,
+            publication.root if servers is None else servers.base,
             self.config.prebuild.recovery_root,
         )
         launch_id = _new_runtime_id()
@@ -1252,7 +1269,7 @@ class OCIEngineExecutor:
         post_receipt: DeviceStateReceipt | None = None
         value: object | None = None
         argv_digest = ""
-        lease: OCILease | None = None
+        closers: list[Callable[[], object]] = []  # run last to first, so a worker is gone before the network it joined
         transport: AttachedSessionTransport | None = None
         primary: BaseException | None = None
         cleanup_failures: list[BaseException] = []
@@ -1261,8 +1278,9 @@ class OCIEngineExecutor:
                 lease_id=launch_id,
                 container_name="goldsplit-" + launch_id,
                 mount_relpaths=("runtime-cache",),
-                stage_relpaths=("seccomp.json",),
+                stage_relpaths=("seccomp.json", *(() if servers is None else servers.STAGED)),
             )
+            closers.append(lambda: self.manager.release(lease))
             cache_root = lease.mount_paths[0]
             seccomp_copy = lease.stage_paths[0]
             stage_seccomp_profile(
@@ -1289,12 +1307,13 @@ class OCIEngineExecutor:
                 )
             resolved = resolve_engine_launch(launch, binding)
             model_root = mount.reopen()
-            publication = reopen_publication(
-                publication.root,
-                expected_build_spec_digest=resolved.native_build_spec.digest,
-                expected_publication_digest=publication.publication_digest,
-                limits=self.config.native_limits,
-            )
+            if publication is not None:
+                publication = reopen_publication(
+                    publication.root,
+                    expected_build_spec_digest=resolved.native_build_spec.digest,
+                    expected_publication_digest=publication.publication_digest,
+                    limits=self.config.native_limits,
+                )
             if session_protocol == "reference" and (
                 resolved.materialized_tree.runtime_manifest is not None
                 or not _reference_publication_is_control_only(publication)
@@ -1303,17 +1322,6 @@ class OCIEngineExecutor:
                     "stock-launched session inputs acquired contribution state"
                 )
             reopen_launch_tree(launch, resolved.materialized_tree_root)
-            argv = build_runtime_argv(
-                lease=lease, resolved=resolved,
-                preflight=preflight,
-                model_root=model_root,
-                publication=publication,
-                cache_root=cache_root,
-                seccomp_path=seccomp_copy,
-                runtime=self.config.runtime,
-                session_protocol=session_protocol, native_router=native_router, vllm_audit=vllm_audit,
-            )
-            argv_digest = hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode("utf-8")).hexdigest()
             reserve = float(self.device_policy.drain_timeout_s)
             remaining = _remaining(
                 absolute, clock=self.manager.clock, stage="runtime session"
@@ -1323,26 +1331,36 @@ class OCIEngineExecutor:
                     "executor lacks time for a session and mandatory post-drain"
                 )
             session_deadline = absolute - reserve
-            transport_type = (
-                AttachedReferenceTransport
-                if session_protocol == "reference"
-                else AttachedSessionTransport
-            )
-            transport = transport_type(
-                self.manager, lease, argv, clock=self.manager.clock
-            )
+            if servers is not None:
+                transport, argv = servers.open(lease, closers, resolved, model_root, deadline=session_deadline)
+            else:
+                argv = build_runtime_argv(
+                    lease=lease, resolved=resolved,
+                    preflight=preflight,
+                    model_root=model_root,
+                    publication=publication,
+                    cache_root=cache_root,
+                    seccomp_path=seccomp_copy,
+                    runtime=self.config.runtime,
+                    session_protocol=session_protocol, native_router=native_router, vllm_audit=vllm_audit,
+                )
+                transport_type = (
+                    AttachedReferenceTransport
+                    if session_protocol == "reference"
+                    else AttachedSessionTransport
+                )
+                transport = transport_type(
+                    self.manager, lease, argv, clock=self.manager.clock
+                )
+                closers.append(transport.abort)
+            argv_digest = hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode("utf-8")).hexdigest()
             value = run(transport, session_deadline, launch_id)
         except BaseException as exc:
-            primary = exc
+            primary = exc if servers is None else servers.charge(exc)
         finally:
-            if transport is not None:
+            for close in reversed(closers):
                 try:
-                    transport.abort()
-                except BaseException as exc:
-                    cleanup_failures.append(exc)
-            if lease is not None:
-                try:
-                    self.manager.release(lease)
+                    close()
                 except BaseException as exc:
                     cleanup_failures.append(exc)
             try:
@@ -1376,7 +1394,7 @@ class OCIEngineExecutor:
         return _RawRuntimeExecution(
             launch_id,
             prebuild,
-            publication.publication_digest,
+            None if publication is None else publication.publication_digest,
             argv_digest,
             pre_receipt,
             post_receipt,
@@ -1392,7 +1410,6 @@ class OCIEngineExecutor:
         *,
         deadline: float,
         opened_driver: OpenedSessionDriver | None,
-        check_cancelled: Callable[[], None] | None = None,
     ) -> EngineExecutionEvidence:
         if not self._lock.acquire(blocking=False):
             raise OCIBackendError("one executor instance cannot run concurrent sessions")
@@ -1407,6 +1424,11 @@ class OCIEngineExecutor:
             colocated = plan.audit_policy is not None and pd_engine.is_pair(plan.engine_config.engine_kwargs)
             engine_gpu_ids = self.device_guard.policy.physical_gpu_ids[pd_engine.untimed_gpus(
                 plan.engine_config.tp_size, plan.engine_config.engine_kwargs)[0]] if colocated else None
+            servers = None
+            if plan.engine_files:
+                from goldsplit.eval.entry_container import EntryServers
+
+                servers = EntryServers(self.manager, self.config, preflight, plan.engine_config)
 
             def run(
                 transport: AttachedSessionTransport,
@@ -1421,6 +1443,7 @@ class OCIEngineExecutor:
                     deadline=session_deadline,
                     clock=self.manager.clock,
                     engine_gpu_ids=engine_gpu_ids,
+                    idle_gpus=plan.engine_files,
                 )
                 try:
                     kwargs = {
@@ -1432,11 +1455,8 @@ class OCIEngineExecutor:
                         "boundary_callback": conditioner.boundary,
                     }
                     if opened_driver is None:
-                        session = self.session_runner(plan, **kwargs)
+                        session = run_outer_session(plan, **kwargs)
                     else:
-                        if check_cancelled is not None:
-                            check_cancelled()
-                        transport.check_cancelled = check_cancelled
                         controller = OpenedOuterSession(plan, **kwargs)
                         try:  # Startup and driver failure stay inside the ordinary teardown path.
                             controller.start()
@@ -1462,6 +1482,7 @@ class OCIEngineExecutor:
                 native_router=bool(plan.engine_config.engine_kwargs.get("pd_prefill", {}).get("routing_policy")),
                 run=run,
                 gpu_ids=engine_gpu_ids,
+                servers=servers,
             )
             if (
                 type(raw.value) is not tuple
@@ -1521,7 +1542,6 @@ class OCIEngineExecutor:
         *,
         deadline: float,
         driver: OpenedSessionDriver,
-        check_cancelled: Callable[[], None] | None = None,
     ) -> EngineExecutionEvidence:
         """Drive a resident engine incrementally while retaining normal teardown."""
 
@@ -1534,7 +1554,6 @@ class OCIEngineExecutor:
             plan,
             deadline=deadline,
             opened_driver=driver,
-            check_cancelled=check_cancelled,
         )
 
     def execute_reference(
@@ -1573,7 +1592,7 @@ class OCIEngineExecutor:
             ) -> ReferenceSessionEvidence:
                 if type(transport) is not AttachedReferenceTransport:
                     raise OCIBackendError("reference runtime received the wrong transport")
-                return self.reference_session_runner(
+                return run_reference_session(
                     plan,
                     transport=transport,
                     deadline=session_deadline,

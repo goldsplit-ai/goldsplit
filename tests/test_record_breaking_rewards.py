@@ -27,7 +27,7 @@ def test_unpaid_crown_keeps_pass_authority_without_blocking_rewards(tmp_path, mo
         "history": [{"from_block": block, "weights_ppm": {"only": 1_000_000}}
                     for block in (0, 12)],
     })
-    stage = SimpleNamespace(attribution_hotkey="validator", burn_hotkey="validator", ingot=None,
+    stage = SimpleNamespace(attribution_hotkey="validator", burn_hotkey="validator",
                             arena_allocation_path=tmp_path / "allocation.json" if static else None,
                             confirmation_journal=None)
     monkeypatch.setattr(allocation, "load_allocation", lambda path: schedule)
@@ -97,6 +97,50 @@ def test_only_threshold_records_earn_in_submission_order(tmp_path, target):
         assert list(store._db.execute("SELECT * FROM settlement_qualifications")) == retained
     with _store(tmp_path) as store:
         assert {c.hotkey for c in store.passed_reward_claims()} == expected
+
+
+@pytest.mark.parametrize("target", ["forward_pass", "prefix_cache"])
+def test_first_reopened_pass_prices_the_record_without_rewriting_settlement(tmp_path, target):
+    from decimal import Decimal
+    from goldsplit.chain.evaluation_order import payment_bar, reward_comparisons
+    from goldsplit.eval.evidence_store import publish_evidence
+    from goldsplit.eval.qualification_runner import ATTEMPT_DOMAIN, ATTEMPT_SCHEMA_V3, CandidateQualificationReport
+    from goldsplit.stack_identity import canonical_digest
+
+    with _store(tmp_path) as store:
+        first = _qualified_settlement_candidate(store, target=target, speedups=("1.12", "1.12"))
+        next_pass = _qualified_settlement_candidate(store, target=target, marker="next", index=1,
+                                                     speedups=("1.1165", "1.1165"))
+        db = store._db
+        rid = first.reservation_digest
+        assert [c.hotkey for c in store.passed_reward_claims()] == [first.hotkey]
+        assert not reward_comparisons(db)[next_pass.reservation_digest]["reward_eligible"]
+        report = dict(speedup="1.1", selected_delta_digest=first.selected_delta_digest, decision="PASS",
+                      speed_decision="PASS", audit_decision="PASS", quality_decision="PASS")
+        root = store.path.parent / "evidence"
+        ref = publish_evidence(root, json.dumps(dict(reports=[report],
+            authority_digest=first.primary.qualification_plan_digest)).encode(), domain=ATTEMPT_DOMAIN,
+            schema=ATTEMPT_SCHEMA_V3, media_type="application/json")
+        original = replace(first.primary, speedup=report["speedup"], qualification_attempt_digest=ref.sha256,
+                           qualification_report_digest=canonical_digest(CandidateQualificationReport._domain, report))
+        recovery = dict(qualification=original.to_dict(), attempt_ref=ref.to_dict(), evidence_root=str(root))
+        db.execute("INSERT INTO metadata(key,value) VALUES(?,?)", ("reward_recovered_attempt:" + rid, json.dumps(recovery)))
+        with pytest.raises(IntakeError, match="authority"):
+            reward_comparisons(db)
+        db.execute("UPDATE qualification_dispositions SET attempt_index=1 WHERE reservation_id=?", (rid,))
+        db.execute("INSERT INTO qualification_dispositions(reservation_id,attempt_index,authority_digest,"
+                   "authority_manifest_json,evidence_digest,attempt_ref_json,report_digest,failure_digest,decision,reason) "
+                   "VALUES(?,0,?,'{}',?,'','',?,'NO_DECISION','qualification_runner')",
+                   (rid, original.qualification_authority_digest, "a" * 64, "a" * 64))
+        credit = reward_comparisons(db)
+        assert credit[rid]["score_speedup"] == Decimal("1.10")
+        assert credit[next_pass.reservation_digest]["reward_eligible"]
+        assert payment_bar(db, next_pass.incumbent_manifest, next_pass.reservation_digest) == "1.1165"
+        assert store.reopen_settlement_evidence(first).primary_attempt_ref.sha256 == first.primary.qualification_attempt_digest
+        recovery["qualification"]["speedup"] = "1.09"
+        db.execute("UPDATE metadata SET value=? WHERE key=?", (json.dumps(recovery), "reward_recovered_attempt:" + rid))
+        with pytest.raises(IntakeError, match="audited PASS"):
+            reward_comparisons(db)
 
 
 @pytest.mark.parametrize("score,earns", [("1.065749999999", False), ("1.06575", True)])

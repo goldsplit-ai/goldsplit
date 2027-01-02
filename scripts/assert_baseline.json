@@ -15,7 +15,6 @@
 "tests/test_eval_parity_policy24.py": 84,
 "tests/test_evaluation_recovery_store.py": 52,
 "tests/test_fixed_incumbent_rewards.py": 18,
-"tests/test_ingot_weights.py": 22,
 "tests/test_miner_feedback.py": 3,
 "tests/test_oci_live_container.py": 13,
 "tests/test_pd_gateway.py": 11,

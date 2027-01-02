@@ -53,7 +53,7 @@ from goldsplit.eval.marginal_runtime import (
     prepare_marginal_runtime,
 )
 from goldsplit import entry_weights, seams
-from goldsplit.manifest import load_manifest
+from goldsplit.manifest import ENGINE_FILES_TARGET, load_manifest
 from goldsplit.eval import pd_engine
 from goldsplit.eval.oci_session_protocol import SlotAuditPolicy
 from goldsplit.eval.qualification import (
@@ -468,35 +468,22 @@ class B300RegisteredQualificationFactory:
             ),
             inputs.resident_speed_policy,
         )
-        audit_seed = hashlib.sha256(
-            AUDIT_SEED_DOMAIN
-            + secret
-            + bytes.fromhex(candidate.reservation.selected_delta_digest)
-        ).hexdigest()[:32]
-        config = prepared_candidate.session_plan.engine_config
-        audit_policy = SlotAuditPolicy(
-            audit_seed,
-            inputs.policy.audit_sample_rate_ppm,
-            inputs.policy.audit_minimum_calls,
-            _audit_members(candidate.reservation.target_members, candidate_binding.tree),
-            pd_engine.untimed_ranks(config.tp_size, config.engine_kwargs),
-            inputs.policy.audit_row_floor_ppm,
-        )
-        audit_authority = ResidentAuditExecutionAuthority.derive(
-            prepared_candidate.launch,
-            prepared_candidate.binding.launch_binding,
-            prepared_candidate.session_plan,
-            audit_policy=audit_policy,
-            max_new_tokens=inputs.policy.audit_max_new_tokens,
-            top_logprobs_num=inputs.policy.audit_toplogprobs_num,
-            executor_namespace_digest=inputs.candidate_executor_namespace_digest,
-            runtime_resource_policy_digest=(
-                inputs.candidate_runtime_resource_policy_digest
-            ),
-            device_configuration_digest=(
-                inputs.candidate_device_configuration_digest
-            ),
-        )
+        audit_policies, audit_authority = (), None
+        if contribution.target_id != ENGINE_FILES_TARGET:  # an entry is the whole engine and names no slot to audit
+            seed = hashlib.sha256(
+                AUDIT_SEED_DOMAIN + secret + bytes.fromhex(candidate.reservation.selected_delta_digest))
+            config = prepared_candidate.session_plan.engine_config
+            audit_policies = (SlotAuditPolicy(
+                seed.hexdigest()[:32], inputs.policy.audit_sample_rate_ppm, inputs.policy.audit_minimum_calls,
+                _audit_members(candidate.reservation.target_members, candidate_binding.tree),
+                pd_engine.untimed_ranks(config.tp_size, config.engine_kwargs), inputs.policy.audit_row_floor_ppm),)
+            audit_authority = ResidentAuditExecutionAuthority.derive(
+                prepared_candidate.launch, prepared_candidate.binding.launch_binding, prepared_candidate.session_plan,
+                audit_policy=audit_policies[0], max_new_tokens=inputs.policy.audit_max_new_tokens,
+                top_logprobs_num=inputs.policy.audit_toplogprobs_num,
+                executor_namespace_digest=inputs.candidate_executor_namespace_digest,
+                runtime_resource_policy_digest=inputs.candidate_runtime_resource_policy_digest,
+                device_configuration_digest=inputs.candidate_device_configuration_digest)
         commitment = SelectionCommitment.seal(
             source_plan_digest=prepared.source.digest,
             reference_manifest=inputs.reference_manifest,
@@ -532,7 +519,7 @@ class B300RegisteredQualificationFactory:
             expected_device_policy_digest=(
                 inputs.incumbent_launch.hardware.device_policy_digest
             ),
-            audit_policies=(audit_policy,),
+            audit_policies=audit_policies,
             resident_speed_plan=resident_plan,
             resident_audit_plan=audit_authority,
             speed_stage_disposition=(

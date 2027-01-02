@@ -33,7 +33,8 @@ ENGINE_KWARG_KINDS: Mapping[str, str] = {
         dsa_prefill_backend dsa_decode_backend dsa_paged_mqa_logits_backend
         dcp_comm_backend mamba_radix_cache_strategy speculative_draft_kv_cache_dtype
         hicache_storage_backend hicache_storage_prefetch_policy
-        load_format mamba_ssm_cache_dtype scheduler_cls moe_backend
+        load_format mamba_ssm_cache_dtype scheduler_cls moe_backend schedule_policy
+        tokenizer_backend speculative_dspark_lm_head_dtype
     """.split(), "token"),
     **dict.fromkeys("""
         disable_radix_cache enable_flashinfer_allreduce_fusion
@@ -42,7 +43,7 @@ ENGINE_KWARG_KINDS: Mapping[str, str] = {
         disaggregation_decode_enable_radix_cache enable_linear_replayssm_spec
         enable_expert_parallel enable_ep_weight_filter use_replayssm enable_prefix_caching enforce_eager
         language_model_only enable_flashinfer_autotune enable_w4a4_mxfp4_megamoe
-        enable_encoder_swa_bounded_replay enable_eplb enable_fp32_lm_head
+        enable_encoder_swa_bounded_replay enable_eplb enable_fp32_lm_head disable_multimodal
     """.split(), "bool"),
     # Inkling 2's sliding-window pool at 5% of the full-attention pool (its default 10%) holds ~20% more full-attention
     # tokens, and an explicit host-tier ratio turns off SGLang's host-memory auto-sizing (H200 lanes, 2026-11-23).
@@ -58,7 +59,7 @@ ENGINE_KWARG_KINDS: Mapping[str, str] = {
     # Speed policy 20's prefill/decode pair: each role's kwargs and environment over the shared ones
     # (goldsplit.eval.pd_engine). GPU placement and the bootstrap port are derived, never sealed.
     **dict.fromkeys(("pd_prefill", "pd_decode"), "role"),
-    **dict.fromkeys(("cuda_graph_bs", "cuda_graph_bs_decode"), "int_list"),
+    **dict.fromkeys(("cuda_graph_bs", "cuda_graph_bs_decode", "cuda_graph_bs_prefill"), "int_list"),
     # Resident sessions recapture CUDA graphs on a LIVE scheduler loop; the
     # default 300s watchdog kills the rank mid-capture (measured 2026-07-20).
     "watchdog_timeout": "positive_int",
@@ -80,9 +81,18 @@ ENGINE_ENV_KINDS: Mapping[str, str] = dict.fromkeys(
      # SGLang ships switched off.
      "SGLANG_DSV4_KV_LAYOUT", "SGLANG_OPT_DEEPGEMM_MEGA_GATE", "SGLANG_OPT_ENGRAM_EXTEND_HASH",
      "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION",
+     # Kernels for V4.1 on Blackwell that SGLang ships switched off: the attention output's first projection, and the
+     # index lookup over drafts and over long ranges. With FlashMLA's newer attention kernels
+     # (SGLANG_DSV4_KV_LAYOUT=v41_new) and an MXFP8 drafter head they cut a DEP8 decode step by 2.5% (8xB300, 2026-12-29).
+     "SGLANG_OPT_DSV41_SM103_WO_A_EINSUM", "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE",
+     "SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE", "SGLANG_DEEP_SELECT_MULTIWAVE",
+     # With moe_a2a_backend=megamoe SGLang writes "0" here unless the arena names a value, so a stock tuned with
+     # NCCL's cuMem allocator on has to seal it.
+     "NCCL_CUMEM_ENABLE",
      # "2" keeps the same entries among equal index scores on every run. V4.1's bf16 selector promises no such
-     # choice, and a stock engine that does not repeat itself cannot be audited (2026-10-15), so an arena sets
-     # this with SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=0.
+     # choice, and a stock engine that does not repeat itself cannot be audited (2026-10-15), so an audited arena
+     # sets this with SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=0. It selects from at most 2^20 scores a row, and an engine
+     # with V4.1's full context stops at boot with it (2026-12-29).
      "SGLANG_TOPK_V2_MODE",
      # The prefill role's eight UCX workers took 41 s alone and missed SGLang's 60 s NIXL deadline beside
      # seven other ranks (8xB300 spot, 2026-10-27).

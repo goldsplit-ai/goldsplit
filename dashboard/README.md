@@ -191,7 +191,9 @@ Each qualification attempt also has a **Performance** section:
   first-token time, and service attainment. A retained-reference grade adds one
   row per load: stock and candidate cost as the scorer computes it (seconds per
   warm turn under a sealed steady span), that load's gain, and the pooled decode
-  median against the load's floor. Warm output throughput counts output tokens over the timed warm span.
+  median against the load's floor. An arena scored at a per-user speed shows one row per boot in their place: the
+  open requests it held, the node-hour at list price, the first limit to give way and the average wait there.
+  Warm output throughput counts output tokens over the timed warm span.
   Per-load service goodput counts completed turns meeting both sealed service limits and their output tokens over
   the full replay, from the first credit through the last request. Attainment includes every attempted turn.
   When the request sealed a payment bar it is
@@ -225,8 +227,9 @@ intake reads `waiting`, and `GOLDSPLIT_DASH_EXCLUSIONS` removes excluded claims
 from the record.
 
 `/api/winners` reads each reservation's rounded `weight_share` from the served
-offer's `submission_weights_ppm`. An absent submission gets zero. Waiting rows and
-offers without a readable breakdown get null. `/api/miners` gives the hotkey
+offer's `submission_weights_ppm`. An absent submission gets zero. An arena that holds
+the whole pool serves no breakdown, and there a hotkey's share is shown on its one
+rewarded submission. Waiting rows and offers that stay ambiguous get null. `/api/miners` gives the hotkey
 total. Both include the projection digest, effective block and `crown_count`.
 `/api/weights` shows the vector, UID, on-chain incentive and follower journal.
 
@@ -322,8 +325,12 @@ Set `GOLDSPLIT_DASH_SOURCES` to an absolute JSON config path. It has `default`
 ```
 
 Paths are absolute; private bundles remain under `mission/private`. Each source
-needs distinct intake, enrichment cache and private roots. Caches must never
-point to an intake DB. Configure separate spool, log and evidence roots too.
+needs its own enrichment cache, never an intake DB. Sources on different databases
+need separate private, spool, log and evidence folders too. Arenas of one intake
+name the same `db` and `mission`, because that intake keeps every checked bundle in
+one private folder, and can share the other folders. Each sets its own
+`worker_arena`, and a worker counts for the arena its registration names.
+
 For replaceable GPU workers, point `heartbeat` and `registration` at the durable
 CPU spool's current files, which the worker handoff updates, and `stage` at the
 directory containing its worker generations. Process checks may name that
@@ -346,7 +353,6 @@ miner preview when both `submissions_open` and `weights_included` are false.
 Set `GOLDSPLIT_DASH_ENRICH=0` to keep the dashboard off chain. The public
 key endpoint reads the same key as intake. The normal dashboard continues to
 serve historical results for closed arenas with an existing database.
-The dashboard does not derive a public target from joint producer settings.
 Per-submission weights use the allocation evidence in a served offer and
 exclude other rewards earned by the same hotkey.
 The dashboard reads current WAL contents and reports an unreadable DB; it does
@@ -365,10 +371,9 @@ The reverse proxy must forward these paths to
 the dashboard app, as it does `/`; domain configuration is unchanged.
 API clients continue to pass `?arena=<key>` (or the versioned name); omission
 selects `default`. `/api/arenas` exposes each source's URL `slug` alongside its key.
-Unknown keys return 404 and unavailable selected databases 503. Each source uses
-its registered arena namespace (`competition_arena`). Replicated published bundles are
-displayed only in their selected arena. Queries and downloads share
-this scope without changing the intake database. `/api/arenas` reports each
+Unknown keys return 404 and unavailable selected databases 503. Each source shows
+and serves only the entries, leases, events and downloads of its own arena
+(`competition_arena`), whatever else its database holds. `/api/arenas` reports each
 source's health independently. `/api/arena-events` combines events by retained
 block, using source and local sequence only for ties, and names unavailable
 sources. The Timeline offers an all-arena toggle.
@@ -410,7 +415,8 @@ to 100% using the existing allocator; totals below 100% stay unchanged. Future
 rows do not display early, and earnings or historical submission terms do not
 alter the displayed target. A single-source producer without an allocation
 schedule shows 100% for its configured intake database and 0% for other sources.
-Missing configuration, unreadable settings or a joint plan with Ingot show no target.
+Missing configuration, unreadable settings or two sources on the producer's
+database show no target.
 `/api/arenas` exposes the result as `target_weight_ppm`; this does not enable
 weights for an arena marked weights-off. For live process tracking, set
 `weight_producer_pidfile` to the active service manager's absolute PID-file path.

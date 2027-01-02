@@ -158,7 +158,14 @@ def test_an_operator_answers_miners_from_the_live_stores_and_restores_them_elsew
                          and status["last_disposition"] == "committed")
         supervisor.until(lambda status: e2e.waiting(status) and len(e2e.carriers(root)) == 3)
         # The reads and the snapshot take no controller lock: they run while a writer holds the store.
-        with FinalizedIntakeStore(db, sealed.policy, scope=sealed.scope):
+        with FinalizedIntakeStore(db, sealed.policy, scope=sealed.scope) as intake:
+            from goldsplit.eval.evidence_store import publish_evidence
+            prior = root / "first-evidence"
+            ref = publish_evidence(prior, b'{"first":true}', domain="qualification.cohort-attempt",
+                                   schema="goldsplit.qualification.cohort-attempt.v3", media_type="application/json")
+            intake._db.execute("INSERT INTO metadata(key,value) VALUES(?,?)", (
+                "reward_recovered_attempt:" + ids["miner-pass"],
+                json.dumps({"evidence_root": str(prior), "attempt_ref": ref.to_dict()})))
             leased = _json(*read,"--reservation-id", ids["miner-twice"])
             snapshot = _cli("chain-snapshot", "--intake-db", str(db), "--audit-log", str(audit),
                             "--sealed-input", f"commission={root / 'pod' / 'commissioned'}", *bucket, env=s3_env)
@@ -182,11 +189,13 @@ def test_an_operator_answers_miners_from_the_live_stores_and_restores_them_elsew
 
     # Restore drill: the snapshot reopens elsewhere and answers exactly what the live store answers.
     manifest_key = snapshot.split("manifest_key:")[1].split()[0]
-    assert "bundles:        3" in snapshot and "evidence:       1" in snapshot, snapshot
+    assert "bundles:        3" in snapshot and "evidence:       2" in snapshot, snapshot
     restored = tmp_path / "restored"
     verified = _cli("chain-snapshot-verify", "--manifest-key", manifest_key, "--restore-root", str(restored),
                     *bucket, env=s3_env)
     assert "private archive semantic reopen: verified" in verified
+    first, = restored.rglob(ref.sha256)
+    assert first.read_bytes() == b'{"first":true}'
     for name in ("miner-raised", "miner-pass"):
         live = _json(*read,"--reservation-id", ids[name], "--audit-log", str(audit))
         assert _json("chain-reservation-status", "--json", "--intake-db", str(restored / "intake.sqlite3"),

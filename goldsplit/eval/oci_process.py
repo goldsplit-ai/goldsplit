@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Iterable, Protocol
 
-from goldsplit.eval.oci_client_cleanup import await_container_absence, cleanup_client as _cleanup_client
+from goldsplit.eval.oci_client_cleanup import await_container_absence, cleanup_client as _cleanup_client, still_held
 
 
 LEASE_SCHEMA = "goldsplit.oci-process-lease.v1"
@@ -1284,9 +1284,8 @@ class OCIProcessManager:
 
     def force_remove_container(self, lease: OCILease) -> None:
         container_id = self._listed_container_id(lease)
-        if container_id is None:
+        if container_id is None or not still_held(self, lease, container_id):
             return
-        self._verify_container_lease(lease, container_id)
         try:
             self._run_control(
                 (self.docker_binary, "rm", "--force", container_id),

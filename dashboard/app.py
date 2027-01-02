@@ -42,7 +42,7 @@ from dashboard.winners import (
     baseline_kind,
     settlement_hold_notice, settlement_label,
     list_results, result_summary, reward_exclusion_notice, submission_reward_comparison,
-    live_offer_shares, qualified_winners, winner_lists, winner_reward,
+    live_offer_shares, qualified_winners, rewarded_hotkeys, winner_lists, winner_reward,
 )
 
 MISSION = Path(os.environ.get("GOLDSPLIT_DASH_MISSION", "."))
@@ -129,12 +129,13 @@ def emission_symbol() -> str:
     return str((value("ENRICHER", ENRICHER).metagraph or {}).get("emission_symbol") or "")
 
 
-def current_offer(*, submissions=False) -> tuple[dict[str, Any] | None, dict[str, Decimal]]:
-    """The served weight offer with a clock, or ``(None, {})`` when absent."""
+def current_offer(con=None) -> tuple[dict[str, Any] | None, dict[str, Decimal]]:
+    """The served weight offer with a clock, or ``(None, {})`` when absent; its shares are per submission when ``con`` is given."""
     roots = [path.parent / "weight-allocation-evidence" for path in (
-        DB_PATH, value("DB_PATH", DB_PATH), *value("PEER_DB_PATHS", ()))] if submissions else None
+        DB_PATH, value("DB_PATH", DB_PATH), *value("PEER_DB_PATHS", ()))] if con else None
     summary, shares = live_offer_shares(OFFER_PATH, submission_roots=roots,
-        submission_path=os.environ.get("GOLDSPLIT_DASH_SUBMISSION_SHARES") if submissions else None)
+        submission_path=os.environ.get("GOLDSPLIT_DASH_SUBMISSION_SHARES") if con else None,
+        rewarded=rewarded_hotkeys(con) if con else None)
     if summary is None:
         return None, {}
     try:
@@ -234,8 +235,6 @@ def worker_status(now: int, *, queue: bool = False) -> dict:
     workers = []
     for i, spool in enumerate(current_spools(value("SPOOL", SPOOL)), 1):
         reg = load_json(spool / "state/current-registration.json")
-        if reg.get("worker_readiness", {}).get("arena_id") != value("WORKER_ARENA", ""):
-            raise HTTPException(503, "Worker registration differs from the selected arena")
         epoch = str(reg.get("worker_epoch") or "")
         row = {"worker": i, "worker_epoch": epoch,
                **worker_heartbeats(spool / "state/heartbeat.json", reg, now)}
@@ -414,8 +413,6 @@ def overview() -> dict[str, Any]:
         JOIN reservations r ON r.reservation_id = sc.reservation_id
         WHERE r.block >= ? GROUP BY sc.status
     """, (cutoff,))}
-    claims = {r["status"]: r["n"] for r in rows(
-        con, "SELECT status, count(*) AS n FROM standing_reward_claims GROUP BY status")}
     active_leases = con.execute(
         "SELECT count(*) FROM evaluation_leases WHERE state='active'").fetchone()[0]
     con.close()
@@ -442,7 +439,6 @@ def overview() -> dict[str, Any]:
             "active_leases": active_leases,
             "crowned": settlement.get("crowned", 0),
             "settlement_held": settlement.get("held", 0),
-            "claims": claims,
         },
         "failure_reasons": fail_reasons,
         "submissions_per_day": [
@@ -493,7 +489,7 @@ def submissions(
         LIMIT ? OFFSET ?
     """, (*args, limit, offset))
     shaped = [submission_row(r) for r in data]
-    bars = list_results(con, shaped, evidence_roots(con), *current_offer(submissions=True))
+    bars = list_results(con, shaped, evidence_roots(con), *current_offer(con))
     grading = {row[0] for row in con.execute("SELECT m.reservation_id FROM evaluation_lease_members m "
                                              "JOIN evaluation_leases l USING(lease_id) WHERE l.state='active' AND m.active=1")}
     for item in shaped:
@@ -541,8 +537,9 @@ def submission_detail(reservation_id: str, response: Response) -> dict[str, Any]
             "status": cand["status"],
             "reason": cand["reason"],
             "speedup_primary": safe_float(primary.get("speedup")),
+            "arena_digest": primary.get("arena_digest", ""),
         }
-        detail["settlement"].update(submission_reward_comparison(con, rid, *current_offer(submissions=True)))
+        detail["settlement"].update(submission_reward_comparison(con, rid, *current_offer(con)))
     detail["reward_notice"] = reward_exclusion_notice(r["hotkey"], OFFER_PATH, rid)
     detail["hold_notice"] = settlement_hold_notice(con, rid, detail.get("settlement", {}))
     if cand:
@@ -673,8 +670,8 @@ def winners() -> dict[str, Any]:
             speeds_by_reservation.setdefault(
                 disposition["reservation_id"], []).append(speed)
     labels = {row["reservation_id"]: settlement_label(row["status"]) for row in passed}
+    offer, shares = current_offer(con)
     con.close()
-    offer, shares = current_offer(submissions=True)
 
     items = []
     for row in passed:
@@ -784,8 +781,8 @@ def events(limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
         SELECT e.sequence, e.event_type, e.reservation_id, e.target_id, e.event_json,
                (SELECT max(retained_block) FROM settlement_qualifications q WHERE q.reservation_id=e.reservation_id) AS retained_block
         FROM settlement_events e
-        LEFT JOIN reservations r ON r.reservation_id = e.reservation_id
-        WHERE r.reservation_id IS NULL OR r.block >= ?
+        JOIN reservations r ON r.reservation_id = e.reservation_id
+        WHERE r.block >= ?
         ORDER BY e.sequence DESC LIMIT ?
     """, (cutoff, limit))
     con.close()

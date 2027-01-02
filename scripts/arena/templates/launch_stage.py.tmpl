@@ -68,7 +68,7 @@ files = [Path(args.operator_archive),Path(args.bootstrap_inputs),
          helper/'replay-inputs-@SLUG@.tar',Path(args.source),
          Path(args.source_metadata),Path(args.model_input),
          Path(args.image_proof),Path(args.known_hosts),base/'bootstrap-tools/uv',model_token]
-subprocess.run(['scp','-q',*opts,*map(str,files),endpoint+':'+transfer+'/'],check=True,timeout=180)
+subprocess.run(['scp','-q',*opts,*map(str,files),endpoint+':'+transfer+'/'],check=True,timeout=1800)
 root = args.shared+'/workers/'+args.tag
 payload = {'shared':args.shared,'root':root,'transfer':transfer,'host':args.host,
            'user':args.user,'tag':args.tag,'lane':args.lane,

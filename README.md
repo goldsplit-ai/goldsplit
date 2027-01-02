@@ -1,9 +1,9 @@
 # Goldsplit
 
 Goldsplit is an inference-speed competition for **vLLM** and **SGLang** on
-Bittensor. Miners optimize model modules, prefix caching, or scheduling within
-an arena's registered slots; validators measure end-to-end speed and output
-quality in isolated GPU containers.
+Bittensor. Miners change what an arena opens, from one model module to the whole
+engine; validators measure end-to-end speed and output quality in isolated GPU
+containers.
 
 This repository ([`goldsplit-ai/goldsplit`](https://github.com/goldsplit-ai/goldsplit))
 contains the miner SDK, example kits, validator/chain control plane, evaluation
@@ -16,7 +16,7 @@ runtime, and settlement and weight-publication machinery.
 
 ## Start here
 
-[Qwen4 on one H100](https://goldsplit.ai/docs/miner-guide/examples/#qwen4-on-a-single-h100) · [Miner kit](examples/arena_inputs/qwen435b/) · [Arena dashboard](https://dash.goldsplit.ai/)
+[DeepSeek V4.1 Flash 1214 on eight B300s, opens on 4 January 2027](https://goldsplit.ai/docs/miner-guide/submitting/) · [Arena kit](examples/arena_inputs/dsv41flash/) · [Arena dashboard](https://dash.goldsplit.ai/)
 
 | Goal | Documentation |
 |---|---|
@@ -42,10 +42,9 @@ python -m goldsplit.cli scan examples/miner_node_identity
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-For the active vLLM Qwen4 `engine` kit, pass
-`examples/arena_inputs/qwen435b/controls/combined` instead. `scan` and `verify`
-are local checks only; numerical audits, CUDA graphs, and speed scoring run
-under `goldsplit check` in the arena image and validator qualification.
+For a whole-engine entry pass `examples/miner_engine_files` instead. `scan` and
+`verify` are local checks only. Speed and replies are measured by the validator,
+and entries with slots can run `goldsplit check` in the arena image first.
 
 ## Design boundaries
 

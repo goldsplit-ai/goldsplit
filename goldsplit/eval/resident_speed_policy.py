@@ -41,8 +41,10 @@ class ResidentSpeedPolicy:
             or not 0 <= self.max_noise < 1
         ):
             raise CrossoverRuntimeError("resident speed policy is unsupported")
-        if self.max_noise > 0.02:
-            raise CrossoverRuntimeError("resident speed policy requires max_noise <= 0.02")
+        # At a sealed speed 1% of speed moves the load, and so the revenue, by 3% to 5%.
+        ceiling = 0.05 if getattr(self.goodput, "bar_tps", 0) else 0.02
+        if self.max_noise > ceiling:
+            raise CrossoverRuntimeError(f"resident speed policy requires max_noise <= {ceiling}")
         if (
             type(self.goodput) is not GoodputPolicy
             or self.goodput.required != 1
@@ -73,6 +75,10 @@ class ResidentSpeedPolicy:
             if self.goodput.itl_bound_s or self.goodput.decode_p10_floors
             else "pooled_decode_p50_at_every_look"
         )
+        aggregation, arrival = "log_mean_effective_api_revenue_cost_per_boot", "closed_loop_after_cold_round"
+        if self.goodput.bar_tps:
+            gate = "first_of_speed_wait_p10_and_stall_to_give_way"
+            aggregation, arrival = "log_api_revenue_cost_at_the_heaviest_load_held", "closed_loop_after_seeded_history"
         return canonical_digest("goldsplit.qualification.goodput-speed-policy.v1", {
             **self.to_dict(),
             "timing": "fixed_work_host_time",
@@ -80,10 +86,10 @@ class ResidentSpeedPolicy:
             "topology": "pd_prefill_decode_on_one_node" if self.times_pair else "one_engine_owns_the_lane",
             "reference_boots": self.reference_boots,
             "candidate_boots": CANDIDATE_BOOTS,
-            "aggregation": "log_mean_effective_api_revenue_cost_per_boot",
+            "aggregation": aggregation,
             "eligibility": "alpha_spending_0.05_0.05_0.10_0.80_at_boot_boundaries",
             "continuation": "completed_stage",
-            "arrival": "closed_loop_after_cold_round",
+            "arrival": arrival,
             "gate": gate,
             "reference_pair_boots": CANDIDATE_BOOTS,
             "reference_pair_process": "first_lifetimes_of_a_fresh_evaluator",

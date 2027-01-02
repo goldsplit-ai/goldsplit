@@ -1,0 +1,70 @@
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -239,4 +239,5 @@ from sglang.srt.utils import (
+     kill_process_tree,
+ )
++from sglang.srt.utils.arena_cpus import pin_thread
+ from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
+ from sglang.srt.utils.json_response import (
+@@ -3655,4 +3656,5 @@ def launch_server(
+                         scheduler_init_result.block_until_scheduler_exits()
+         else:
++            pin_thread("http")
+             _setup_and_run_http_server(
+                 server_args,
+--- a/python/sglang/srt/managers/data_parallel_controller.py
++++ b/python/sglang/srt/managers/data_parallel_controller.py
+@@ -81,4 +81,5 @@ from sglang.srt.server_args import (
+ )
+ from sglang.srt.utils import numa_utils
++from sglang.srt.utils.arena_cpus import pin_thread
+ from sglang.srt.utils.common import TypeBasedDispatcher
+ from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
+@@ -1017,4 +1018,5 @@ class DataParallelController:
+ 
+     def event_loop(self):
++        pin_thread("controller")
+         poller = zmq.Poller()
+         poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -525,4 +525,5 @@ from sglang.srt.utils import (
+     triton_load_watch,
+ )
++from sglang.srt.utils.arena_cpus import pin_thread
+ from sglang.srt.utils.common import TypeBasedDispatcher
+ from sglang.srt.utils.device import is_confidential_compute, is_npu
+@@ -2481,4 +2482,5 @@ class Scheduler(
+         triton_load_watch.install()
+         triton_load_watch.mark_serving_started()
++        pin_thread("scheduler", torch.cuda.current_device())
+ 
+         if use_mlx():
+--- /dev/null
++++ b/python/sglang/srt/utils/arena_cpus.py
+@@ -0,0 +1,25 @@
++"""Put the engine's busiest threads on the fastest cores of the arena's machine.
++
++Some B300 machines run a few cores at twice the speed of the others, and the kernel can't tell them apart. The validator
++times them and names the ones to use in GOLDSPLIT_CPU_PINS, a vCPU for the scheduler of every GPU in the lane and two for
++the DP controller and the HTTP server of the engine that owns the lane's first GPU. Without the variable nothing is pinned.
++"""
++
++import json
++import os
++
++
++def pin_thread(role: str, gpu: int = 0) -> None:
++    """Pin the calling thread, and every thread it starts from now on, for ``role``: scheduler, controller or http."""
++    plan, lane_gpus = os.environ.get("GOLDSPLIT_CPU_PINS"), os.environ.get("CUDA_VISIBLE_DEVICES")
++    # Stock also runs inside the validator's worker, to check an entry's replies. That worker pins it and names no GPUs.
++    if not plan or not lane_gpus:
++        return
++    plan, lane_gpus = json.loads(plan), lane_gpus.split(",")
++    if role == "scheduler":
++        cpu = plan["schedulers"][int(lane_gpus[gpu])]
++    elif lane_gpus[0] == "0":
++        cpu = plan["engines"][0][("controller", "http").index(role)]
++    else:
++        return
++    os.sched_setaffinity(0, {cpu})
