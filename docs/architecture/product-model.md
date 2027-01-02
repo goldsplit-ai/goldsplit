@@ -67,7 +67,7 @@ digest formulas, and validation rules.
 
 ## Registered targets and scope
 
-The validator-owned [target catalog](../reference/target-catalog.md) defines four
+The validator-owned [target catalog](../reference/target-catalog.md) defines five
 registered targets. Packaging and manifest row order never mint new reward titles.
 
 | Target | Registered roots | Attribution scope |
@@ -76,6 +76,7 @@ registered targets. Packaging and manifest row order never mint new reward title
 | `prefix_cache` | `tree_cache` | Scheduler prefix cache (`BasePrefixCache` on SGLang; `KVCacheManager` on vLLM) |
 | `engine` | `model`, `logits_processor`, `tree_cache`, `queue_order`, `batch_policy`, 11 `sglang.*` objects | Joint data-plane, cache, and bounded scheduling optimization timed as one engine |
 | `engine_weights` | All `engine` roots plus `weights` | Joint engine optimization with checkpoint weight or NVFP4 scale substitution |
+| `engine_files` | None | SGLang's own source files and launch settings, credited as one engine ([format](../miner-guide/engine-files.md)) |
 
 ### Data plane vs. control plane
 
@@ -85,7 +86,8 @@ registered targets. Packaging and manifest row order never mint new reward title
 | **Service control plane** | HTTP/API semantics, auth, tokenization, external request admission, fleet orchestration, autoscaling, observability, deployment lifecycle | Upstream runtime and operator |
 
 Cross-cutting work outside registered roots, engine-wide `setup` hooks, and dependency
-patches are refused. Expanding attribution scope or rebuild capabilities requires a
+patches are refused. Only an `engine_files` entry may change SGLang wherever it likes, and
+it is then judged by what it serves. Expanding attribution scope or rebuild capabilities requires a
 reviewed validator-side catalog change followed by fresh qualification.
 
 ## Product boundary invariants

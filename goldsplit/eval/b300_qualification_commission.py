@@ -96,6 +96,7 @@ _TEACHER_STRIPPED_KWARGS = frozenset({
     "scheduler_cls",
     "cuda_graph_bs",
     "cuda_graph_bs_decode",
+    "cuda_graph_bs_prefill",
     "cuda_graph_max_bs_decode",
     "cuda_graph_max_bs_prefill",
     "cuda_graph_backend_prefill",
@@ -430,6 +431,7 @@ def _compose_locked(
         load_sessions=load_sessions,
         feedback_turns=settings.get("feedback_turns", False),
         pause_load=settings.get("pause_load", False),
+        seed_turns=settings.get("seed_turns", False),
     )
     if replay.slice.digest != settings["slice_digest"]:
         raise B300QualificationCommissionError("replay slice differs from its sealed authority")

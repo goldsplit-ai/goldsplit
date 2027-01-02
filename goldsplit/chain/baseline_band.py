@@ -129,7 +129,8 @@ def replay_measurements(witness: dict[str, Any]) -> dict[str, Any]:
             "window_limit": reads.window_limit, "reference_boots": reads.reference_boots,
             "candidate_boots": reads.boots,
             "contract": asdict(policy.contract),
-            "per_load": _per_load(reads, policy),
+            "per_load": _per_load(reads, policy) if not policy.speed_bar else [],
+            **({"at_speed_bar": _at_speed_bar(reads, policy)} if policy.speed_bar else {}),
             "grading": {"steady_span": policy.steady_span or None,"decision": grade.decision.value, "detail": grade.verdict.detail,
                         "required_speedup": grade.verdict.required,
                         "null_noise": policy.null_noise,
@@ -183,6 +184,28 @@ def _per_load(reads, policy) -> list[dict[str, Any]]:
             row[f"{name}_service"] = _service_goodput(arm, policy.contract)
         rows.append(row)
     return rows
+
+
+def _at_speed_bar(reads, policy) -> dict[str, Any]:
+    """Where each boot was scored and the limit that stopped it there, with every load's median whole-request speed."""
+    from dataclasses import asdict
+    from statistics import median
+
+    from goldsplit.eval.service_capacity import _scored_span, bar_point
+
+    bar, size, boots = policy.speed_bar, len(reads.loads), []
+    work = {load: reads.work(load) for load in reads.loads}
+    for role, arm in (("stock", reads.incumbent), ("candidate", reads.candidate)):
+        for first in range(0, len(arm), size):
+            life = arm[first:first + size]
+            point = bar_point(life, work, policy.steady_span, policy.api_prices, bar, policy.itl_bound_s)
+            boots.append({"role": role, "open_requests": point.load, "limit": point.limit, "loads_either_side": point.loads,
+                          "usd_per_node_hour": 3600 * math.exp(-point.log_cost), "median_tps": point.tps,
+                          "wait_s": point.wait_s, "p10_tps": point.p10_tps, "loads": [{
+                              "load": read.load,
+                              "median_tps": median(r.request_tps for r in _scored_span(read, work[read.load], policy.steady_span, seeded=True)[1]
+                                                   if r.output_tokens >= bar.reply_tokens)} for read in life]})
+    return {"bar": asdict(bar), "boots": boots}
 
 
 def _output_tokens(read) -> int:

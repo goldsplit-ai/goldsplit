@@ -2,6 +2,8 @@
 
 Every Goldsplit contribution is a source-only directory rooted at `manifest.toml`. The validator parses `manifest.toml` as data before importing any candidate code and binds proposal identity to the canonical SHA-256 hash of the extracted bundle tree.
 
+This page covers bundles with `[[ops]]` rows. An entry for `target = "engine_files"` has no such rows and a folder layout of its own, described with its `serve.json` in [Engine file entries](../miner-guide/engine-files.md). The archive limits and the content hash at the end of this page apply to it too.
+
 ## Directory layout and tree allowlist
 
 ```text

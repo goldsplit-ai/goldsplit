@@ -46,13 +46,15 @@ python -m goldsplit.cli scan path/to/bundle
 
 Parses `manifest.toml` as data, recursively scans `.py` sources and tree allowlist rules (rejecting symlinks, binaries, `.patch`/`.diff`), validates declared `weights` `.safetensors` files (`entry_weights.check`), and runs an advisory Triton `@triton.jit` check (exits `2` on known host-only helpers inside a kernel). Local check only; see [Bundle & manifest schema](manifest-schema.md).
 
+For an [`engine_files` entry](../miner-guide/engine-files.md) it checks the folder and `serve.json` as intake does, without scanning any Python, and prints the entry's digest and servers. It exits `2` on the first thing an entry may not hold.
+
 ### `verify`
 
 ```bash
 python -m goldsplit.cli verify examples/miner_node_identity
 ```
 
-Runs `scan`, then spawns a fresh child process to import declared modules and check `entry` / optional `prepare` signatures. Runs no model or forward math; use `check` for numerics and CUDA graphs.
+Runs `scan`, then spawns a fresh child process to import declared modules and check `entry` / optional `prepare` signatures. Runs no model or forward math; use `check` for numerics and CUDA graphs. An `engine_files` entry declares no module to import, and for one of those `verify` is `scan`.
 
 ### `check`
 
@@ -62,7 +64,7 @@ python -m goldsplit.cli check /bundles/my_bundle \
   --requests /arena/development-requests.json --output /work/check-001
 ```
 
-Runs inside the published arena image for either SGLang or vLLM (`engine_env.GOLDSPLIT_ENGINE_BACKEND=vllm`). Executes an eager audit pass first (early-stopping on gross mismatch) and then a fresh graphs-on pass verifying captured execution on every claimed node and rank. Exit codes: `0` pass, `2` fail/error, `3` incomplete (`NO_DECISION`).
+Runs inside the published arena image for either SGLang or vLLM (`engine_env.GOLDSPLIT_ENGINE_BACKEND=vllm`). Executes an eager audit pass first (early-stopping on gross mismatch) and then a fresh graphs-on pass verifying captured execution on every claimed node and rank. Exit codes: `0` pass, `2` fail/error, `3` incomplete (`NO_DECISION`). It compares declared slots with stock and refuses an `engine_files` entry, which has none.
 
 | Option | Default | Notes |
 |---|---|---|

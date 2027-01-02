@@ -6,6 +6,7 @@ candidate, choose an incumbent, crown a winner, or mutate settlement state.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -62,8 +63,7 @@ from goldsplit.eval.reference_protocol import (
     ReferenceRoleInput, request_sha256,
 )
 from goldsplit.eval.reference_quality import (
-    RAW_QUALITY_DOMAIN, RAW_QUALITY_SCHEMA,
-    RawPromptQualityEvidence,
+    RAW_QUALITY_DOMAIN, RAW_QUALITY_MEDIA_TYPE, RAW_QUALITY_SCHEMA, RawPromptQualityEvidence,
     ReferenceQualityRawArtifact, ReferenceQualityRawBinding, ReferenceQualityVerdict,
     reopen_reference_quality_evidence,
     score_reference_quality,
@@ -76,6 +76,7 @@ from goldsplit.eval.scoring import (
     RawSpeedEvidenceError, SpeedupVerdict, marginal_workload_digest,
 )
 from goldsplit.eval.speed_verdict import SPEED_FAIL_REASONS, fail_reason
+from goldsplit.manifest import ENGINE_FILES_TARGET
 from goldsplit.stack_identity import canonical_digest, canonical_json_bytes, require_sha256_hex
 from goldsplit.stack_manifest import EvaluationStackManifest
 from goldsplit._strict import require_exact_fields
@@ -238,18 +239,18 @@ class CausalQualificationInput:
         ):
             raise QualificationRunnerError("candidate authority order differs from the sealed cohort")
         object.__setattr__(self, "candidates", candidates)
+        # An ``engine_files`` entry names no slot to audit; the teacher alone judges what it serves.
+        audited = tuple(row for row in self.prepared.candidates if row.arm.transition.target_id != ENGINE_FILES_TARGET)
         audit_policies = tuple(self.audit_policies)
         if (
-            len(audit_policies) != len(candidates)
+            len(audit_policies) != len(audited)
             or any(type(row) is not SlotAuditPolicy for row in audit_policies)
             or any(
                 row.expected_member_count != untimed_ranks(
                     prepared.session_plan.engine_config.tp_size,
                     prepared.session_plan.engine_config.engine_kwargs,
                 )
-                for row, prepared in zip(
-                    audit_policies, self.prepared.candidates, strict=True
-                )
+                for row, prepared in zip(audit_policies, audited, strict=True)
             )
             or self.prepared.baseline_session_plan.audit_policy is not None
             or any(
@@ -267,7 +268,7 @@ class CausalQualificationInput:
                 "resident speed plan coverage differs from speed policy"
             )
         resident_audit = self.resident_audit_plan
-        if type(resident_audit) is not ResidentAuditExecutionAuthority:
+        if type(resident_audit) is not (ResidentAuditExecutionAuthority if audited else type(None)):
             raise QualificationRunnerError(
                 "resident audit plan coverage differs from speed policy"
             )
@@ -362,7 +363,7 @@ class CausalQualificationInput:
             raise QualificationRunnerError(
                 "resident speed plan differs from qualification authority"
             )
-        if (
+        if resident_audit is not None and (
             resident_audit.charged_launch != prepared_candidate.launch
             or resident_audit.charged_binding != prepared_candidate.binding.launch_binding
             or resident_audit.charged_plan != prepared_candidate.session_plan
@@ -380,10 +381,10 @@ class CausalQualificationInput:
         if (
             self.speed_stage_disposition
             is SpeedStageDisposition.CALIBRATION_OBSERVATION
-            and len(candidates) != 1
+            and not audited
         ):
             raise QualificationRunnerError(
-                "calibration speed continuation requires a registered resident singleton"
+                "calibration speed continuation observes an audit, which this target does not have"
             )
         for authority in candidates:
             profile = authority.profile
@@ -408,8 +409,11 @@ def _decision(value: str | QualificationDecision) -> QualificationDecision:
     except (TypeError, ValueError) as exc:
         raise QualificationRunnerError("component decision is unsupported") from exc
 
-def _aggregate_decision(*values: QualificationDecision) -> QualificationDecision:
-    if not values or any(type(row) is not QualificationDecision for row in values):
+def _aggregate_decision(
+    speed: QualificationDecision, quality: QualificationDecision, audit: QualificationDecision | None,
+) -> QualificationDecision:
+    values = (speed, quality) if audit is None else (speed, quality, audit)
+    if any(type(row) is not QualificationDecision for row in values):
         raise QualificationRunnerError("aggregate decisions are not exactly typed")
     if QualificationDecision.FAIL in values:
         return QualificationDecision.FAIL
@@ -826,9 +830,10 @@ class CandidateQualificationReport:
     raw_quality_binding: ReferenceQualityRawBinding
     speed_witness: ResidentSpeedWitness
     t_request_sha256: str
-    audit_evidence_digest: str
-    audit_decision: QualificationDecision
-    audit_witness: AuditWitness
+    # All three are null for an ``engine_files`` entry, and only for one.
+    audit_evidence_digest: str | None
+    audit_decision: QualificationDecision | None
+    audit_witness: AuditWitness | None
     decision: QualificationDecision
     reason: str
     retryable: bool
@@ -836,31 +841,32 @@ class CandidateQualificationReport:
     quality_lost: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        audit = self.audit_witness
         for name in (
             "selected_delta_digest", "marginal_arm_digest", "candidate_launch_digest",
             "profile_digest", "calibration_digest",
             "speed_evidence_digest", "quality_evidence_digest", "t_request_sha256",
-            "audit_evidence_digest",
         ):
             object.__setattr__(self, name, require_sha256_hex(getattr(self, name), field=name))
-        for name in ("speed_decision", "quality_decision", "audit_decision", "decision"):
+        for name in ("speed_decision", "quality_decision", "decision", *(() if audit is None else ("audit_decision",))):
             object.__setattr__(self, name, _decision(getattr(self, name)))
         if (
             type(self.raw_quality_artifact) is not EvidenceArtifactRef
             or type(self.raw_quality_binding) is not ReferenceQualityRawBinding
             or type(self.speed_witness) is not ResidentSpeedWitness
-            or type(self.audit_witness) is not AuditWitness
+            or type(audit) is not (type(None) if self.target_id == ENGINE_FILES_TARGET else AuditWitness)
         ):
             raise QualificationRunnerError("candidate evidence witness is not typed")
         expected = _aggregate_decision(
             self.speed_decision, self.quality_decision, self.audit_decision,
         )
         if (
-            self.audit_witness.digest != self.audit_evidence_digest
-            or self.audit_witness.decision is not self.audit_decision
-            or self.audit_witness.selected_delta_digest != self.selected_delta_digest
-            or not ResidentAuditExecutionAuthority.audit_launch_matches_role(
-                self.audit_witness.candidate_launch_digest, self.candidate_launch_digest,
+            (self.audit_evidence_digest, self.audit_decision)
+            != ((None, None) if audit is None else (audit.digest, audit.decision))
+            or audit is not None and (
+                audit.selected_delta_digest != self.selected_delta_digest
+                or not ResidentAuditExecutionAuthority.audit_launch_matches_role(
+                    audit.candidate_launch_digest, self.candidate_launch_digest)
             )
             or self.decision is not expected
             or type(self.retryable) is not bool
@@ -898,7 +904,7 @@ class CandidateQualificationReport:
             "raw_quality_artifact": EvidenceArtifactRef.from_dict(raw["raw_quality_artifact"]),
             "raw_quality_binding": ReferenceQualityRawBinding.from_dict(raw["raw_quality_binding"]),
             "speed_witness": ResidentSpeedWitness.from_dict(raw["speed_witness"]),
-            "audit_witness": AuditWitness.from_dict(raw["audit_witness"]),
+            "audit_witness": None if raw["audit_witness"] is None else AuditWitness.from_dict(raw["audit_witness"]),
         })  # type: ignore[arg-type]
 
     @property
@@ -1079,7 +1085,8 @@ class CohortQualificationAttempt:
                 "resident attempt timing differs from retained evidence"
             )
         # A replacement audits under its own runtime; reopen binds it to the worker-recovery record.
-        if self.worker_recovery is None and (report.audit_witness.runtime_resource_policy_digest
+        if self.worker_recovery is None and report.audit_witness is not None and (
+                report.audit_witness.runtime_resource_policy_digest
                 != report.speed_witness.candidate_runtime_resource_policy_digest):
             raise QualificationRunnerError("candidate aggregate headline is inconsistent")
         before, after = self.teardown_before_t, self.teardown_after_t
@@ -1139,11 +1146,11 @@ class CohortQualificationAttempt:
 QualificationAttempt = CohortQualificationAttempt
 
 def _planned_prompt_digests(prepared: PreparedMarginalRuntime) -> tuple[str, ...]:
-    from goldsplit.eval.qualification_trajectories import prompt_pool
+    from goldsplit.eval.qualification_trajectories import graded_prompts
 
     if prepared.baseline_session_plan.replay is None:
         raise QualificationRunnerError("qualification workloads are sealed session replays")
-    return tuple(sorted(prompt_pool(prepared.baseline_session_plan.replay)))
+    return graded_prompts(prepared.baseline_session_plan.replay)
 
 
 def _validate_pre_execution(value: CausalQualificationInput) -> CalibrationManifest:
@@ -1346,28 +1353,14 @@ def _run_slot_audits(
     return witnesses, last_completed
 
 
-def _lifecycle_causal_completion(lifecycle: object) -> float:
-    if type(lifecycle) is ResidentMarginalLifecycleEvidence:
-        return lifecycle.final_baseline.device_receipts[-1].completed_monotonic_s
-    # Tests and injected seam doubles historically expose only this projection;
-    # the production runner validates its concrete lifecycle before this helper.
-    try:
-        return float(
-            lifecycle.final_baseline.device_receipts[-1].completed_monotonic_s
-        )
-    except (AttributeError, TypeError, ValueError, IndexError) as exc:
-        raise QualificationRunnerError(
-            "qualification lifecycle has no causal completion"
-        ) from exc
-
 def _report_reason(
     speed: QualificationDecision,
     quality: ReferenceQualityVerdict,
-    audit: AuditWitness,
+    audit: AuditWitness | None,
     *,
     speed_reason: str | None = None,
 ) -> str:
-    if audit.decision is not QualificationDecision.PASS:
+    if audit is not None and audit.decision is not QualificationDecision.PASS:
         return audit.reason
     if speed is QualificationDecision.NO_DECISION:
         return "speed_noise"
@@ -1415,9 +1408,9 @@ def qualification_authority_digest(value: CausalQualificationInput) -> str:
         "source": value.prepared.source.digest,
         }
         assert value.resident_speed_plan is not None
-        assert value.resident_audit_plan is not None
         payload["resident_speed_plan"] = value.resident_speed_plan.digest
-        payload["resident_audit_authority"] = value.resident_audit_plan.digest
+        audit = value.resident_audit_plan
+        payload["resident_audit_authority"] = None if audit is None else audit.digest
         if (
             value.speed_stage_disposition
             is SpeedStageDisposition.CALIBRATION_OBSERVATION
@@ -1511,9 +1504,7 @@ def reopen_qualification_stage_exit(
 ) -> QualificationStageExit:
     try:
         if (
-            type(expected.resident_speed_plan) is not ResidentCrossoverPlan
-            or type(expected.resident_audit_plan) is not ResidentAuditExecutionAuthority
-            or len(expected.candidates) != 1
+            type(expected) is not CausalQualificationInput
             or type(reference) is not EvidenceArtifactRef
             or reference.domain != STAGE_EXIT_DOMAIN
             or reference.media_type != "application/json"
@@ -1697,9 +1688,9 @@ def reopen_causal_qualification(
                 expected.calibration_context,
             )
             audit_witness = report.audit_witness
-            audit_grade, audit_detail = audit_witness.regrade()
+            audit_grade, audit_detail = (None, "") if audit_witness is None else audit_witness.regrade()
             # A replacement audits under its own sealed seed and runtime policy.
-            if (
+            if audit_witness is not None and (
                 audit_witness.policy != actual_audit.audit_policy
                 or audit_witness.selected_delta_digest
                 != authority.selected_delta_digest
@@ -1735,8 +1726,7 @@ def reopen_causal_qualification(
                 report.speed_decision, report.speedup,
                 report.quality_evidence_digest, report.quality_decision,
                 report.candidate_mean_teacher_nll, report.quality_lost,
-                report.audit_evidence_digest, report.audit_decision,
-                report.decision,
+                report.audit_decision, report.decision,
                 report.reason, report.retryable,
             )
             expected_headline = (
@@ -1746,7 +1736,7 @@ def reopen_causal_qualification(
                 report.speed_witness.evidence_digest, speed_grade, speedup,
                 quality.evidence_digest, quality_grade,
                 quality.candidate_mean_teacher_nll, quality.lost,
-                audit_witness.digest, audit_grade, decision,
+                audit_grade, decision,
                 _report_reason(
                     speed_grade, quality, audit_witness,
                     speed_reason=speed_reason,
@@ -1986,9 +1976,9 @@ def run_causal_qualification(
         )
         raw_ref = publish_evidence(
             value.evidence_root,
-            canonical_json_bytes(raw.to_dict()),
+            gzip.compress(canonical_json_bytes(raw.to_dict()), 6, mtime=0),
             domain=RAW_QUALITY_DOMAIN,
-            media_type="application/json",
+            media_type=RAW_QUALITY_MEDIA_TYPE,
             schema=RAW_QUALITY_SCHEMA,
         )
         quality_evidence = reopen_reference_quality_evidence(
@@ -2008,10 +1998,9 @@ def run_causal_qualification(
             row for row in lifecycle.candidates
             if row.arm.selected_delta_digest == authority.selected_delta_digest
         )
-        audit_witness = audit_witnesses[authority.selected_delta_digest]
-        decision = _aggregate_decision(
-            speed_grade, quality_grade, audit_witness.decision,
-        )
+        audit_witness = audit_witnesses[authority.selected_delta_digest] if value.audit_policies else None
+        audit_grade = None if audit_witness is None else audit_witness.decision
+        decision = _aggregate_decision(speed_grade, quality_grade, audit_grade)
         reports.append(CandidateQualificationReport(
             authority.selected_delta_digest,
             candidate.arm.digest,
@@ -2029,8 +2018,8 @@ def run_causal_qualification(
             raw.binding,
             speed_witness,
             exchange.request_sha256,
-            audit_witness.digest,
-            audit_witness.decision,
+            None if audit_witness is None else audit_witness.digest,
+            audit_grade,
             audit_witness,
             decision,
             _report_reason(

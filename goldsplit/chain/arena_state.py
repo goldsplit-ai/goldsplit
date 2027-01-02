@@ -293,11 +293,14 @@ class ArenaStateMixin:
         retired: list[tuple[str, str]] = []
         while True:
             before = len(retired)
+            baseline = self.qualification_queue_baseline()
             for row in self.claimable(limit=limit):
                 first_claim = row.status == "published" and not row.arena_service_digest
                 ungraded = (row.target_id in (ENGINE_TARGET, ENGINE_WEIGHTS_TARGET) and not graded
                             and not any(map(audited, row.target_members)))
-                if (row.target_id in closed_targets or ungraded) and first_claim:
+                # A lane commissioned before a target existed has no row to close for it, and cannot plan one either.
+                unknown = baseline is not None and row.target_id not in baseline.manifest.sealed_target_spec_digests
+                if (row.target_id in closed_targets or unknown or ungraded) and first_claim:
                     parked = self.mark_target_unavailable(row.reservation_id, target_id=row.target_id)
                     retired.append((row.reservation_id, parked.reason))
                     continue

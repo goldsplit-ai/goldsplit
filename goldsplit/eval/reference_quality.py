@@ -6,9 +6,12 @@ is the authoritative path, and accepts no candidate-supplied aggregate.
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import math
 import statistics
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
@@ -25,6 +28,7 @@ from goldsplit.eval.calibration import (
 )
 from goldsplit.eval.evidence_store import (
     DEFAULT_MAX_EVIDENCE_BYTES,
+    HARD_MAX_EVIDENCE_BYTES,
     EvidenceArtifactRef,
     EvidenceStoreError,
     reopen_evidence,
@@ -39,9 +43,10 @@ QUALITY_SCHEMA_VERSION = 1
 QUALITY_POLICY_VERSION = "pristine-reference-quality.v1"
 RAW_QUALITY_DOMAIN = "reference-quality.raw"
 RAW_QUALITY_SCHEMA = "goldsplit.reference-quality-raw.v1"
+RAW_QUALITY_MEDIA_TYPE = "application/gzip"
 QUALITY_DECISIONS = frozenset({"PASS", "FAIL", "NO_DECISION"})
 _METRICS = frozenset({"mean_nll", "worst_nll", "tail_rate", "tail_excess_nll", "entropy_residual", "entropy_delta",
-                      "pick_mismatch", "pick_excess"})
+                      "pick_mismatch", "pick_excess", "token_mismatch"})
 _MAX_PROMPTS = 4096
 _TAIL_EVENT_PROMPTS = 4
 _MAX_TOKENS = 1_048_576
@@ -481,13 +486,16 @@ def reopen_reference_quality_evidence(
     if type(reference) is not EvidenceArtifactRef or type(expected_binding) is not ReferenceQualityRawBinding:
         raise ReferenceQualityError("raw quality reference/binding is not typed")
     if (reference.domain, reference.media_type, reference.schema) != (
-        RAW_QUALITY_DOMAIN, "application/json", RAW_QUALITY_SCHEMA
+        RAW_QUALITY_DOMAIN, RAW_QUALITY_MEDIA_TYPE, RAW_QUALITY_SCHEMA
     ):
         raise ReferenceQualityError("raw quality artifact type is not authoritative")
     try:
-        payload = reopen_evidence(root, reference, max_bytes=max_bytes)
-    except EvidenceStoreError as exc:
+        with gzip.GzipFile(fileobj=io.BytesIO(reopen_evidence(root, reference, max_bytes=max_bytes))) as handle:
+            payload = handle.read(HARD_MAX_EVIDENCE_BYTES + 1)
+    except (EvidenceStoreError, OSError, EOFError, zlib.error) as exc:
         raise ReferenceQualityError(f"cannot reopen raw quality evidence: {exc}") from None
+    if len(payload) > HARD_MAX_EVIDENCE_BYTES:
+        raise ReferenceQualityError("raw quality evidence expands beyond its size limit")
     raw = _parse_canonical(payload)
     if raw.binding != expected_binding:
         raise ReferenceQualityError("raw quality artifact binding was relabeled or is stale")
@@ -541,7 +549,7 @@ def _metric(prompt: PromptQualityEvidence, policy: MetricCalibration) -> tuple[f
             return float(_ratio(decimal_value(sealed(nll.tail_excess_sum, "the sealed per-token excess")), nll.token_count))
         if policy.name in ("entropy_residual", "entropy_delta"):
             return nll.mean - float(_ratio(decimal_value(sealed(nll.entropy_sum, "sealed per-token teacher entropy")), nll.token_count))
-        if policy.name == "pick_mismatch":
+        if policy.name in ("pick_mismatch", "token_mismatch"):
             return sealed(nll.pick_misses, pick) / nll.token_count
         if policy.name == "pick_excess":
             misses = sealed(nll.pick_misses, pick)
@@ -574,7 +582,7 @@ def stock_drift_upper_bound(
     z = float(decimal_value(_decimal(familywise_z, "familywise z", Decimal(10))))
     triplets = [_metric(prompt, policy) for prompt in evidence.prompts]
     drifts = ([abs(control) for _b, _c, control in triplets]
-              if policy.name in ("entropy_residual", "pick_mismatch", "pick_excess") else
+              if policy.name in ("entropy_residual", "pick_mismatch", "pick_excess", "token_mismatch") else
               [abs(baseline - control) for baseline, _candidate, control in triplets])
     bound = _bounds(drifts, z)[2]
     if policy.name == "worst_nll" and len(drifts) >= _TAIL_EVENT_PROMPTS:
@@ -590,13 +598,16 @@ def _mean_nll(prompts: tuple[PromptQualityEvidence, ...]) -> str:
 
 
 def _regressions(evidence: ReferenceQualityEvidence, policy: MetricCalibration) -> list[float]:
-    """How much worse than stock the candidate reads on each prompt."""
+    """How much worse than stock the candidate reads on each prompt, or on each prompt's share of all graded tokens.
+
+    ``token_mismatch`` counts by token what ``pick_mismatch`` counts by reply. By reply alone, drafts kept past the
+    first thousand tokens of the few long replies all but vanish in the mean."""
 
     triplets = [_metric(prompt, policy) for prompt in evidence.prompts]
-    if policy.name in ("entropy_residual", "entropy_delta"):
+    if policy.name in ("entropy_residual", "entropy_delta", "token_mismatch"):
         tokens = [prompt.candidate.teacher_nll.token_count for prompt in evidence.prompts]
         mean = statistics.fmean(tokens)
-        relative = policy.name == "entropy_delta"
+        relative = policy.name != "entropy_residual"
         return [(candidate - (baseline if relative else 0)) * count / mean
                 for count, (baseline, candidate, _control) in zip(tokens, triplets, strict=True)]
     return [candidate - baseline if policy.direction == "lower" else baseline - candidate
@@ -670,7 +681,7 @@ __all__ = [
     "expected_raw_binding",
     "PromptQualityEvidence",
     "QUALITY_DECISIONS", "QUALITY_POLICY_VERSION", "QUALITY_SCHEMA_VERSION",
-    "RAW_QUALITY_DOMAIN", "RAW_QUALITY_SCHEMA",
+    "RAW_QUALITY_DOMAIN", "RAW_QUALITY_MEDIA_TYPE", "RAW_QUALITY_SCHEMA",
     "RawPromptQualityEvidence", "RawRolloutEvidence", "RawTokenEvidence",
     "ReferenceQualityError", "ReferenceQualityEvidence", "ReferenceQualityRawArtifact",
     "ReferenceQualityRawBinding", "ReferenceQualityVerdict",

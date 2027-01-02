@@ -156,7 +156,7 @@ goldsplit chain-miner-report --intake-db /srv/goldsplit/state/intake.sqlite3 \
 |---|---|---|
 | Preview / claim / readmit expired cohort | [`goldsplit chain-evaluation-lease`](../reference/cli.md#chain-evaluation-lease) | `requeue-expired --authority <SEALED_JSON>` readmits exact `validator_worker_unavailable` rows retaining publications with a fresh SLA |
 | Release a `held` row | [`goldsplit chain-release-hold`](../reference/cli.md#chain-release-hold) | Requires `--reason`; appends audit record and requeues from retained publication state without erasing attempt history |
-| Off-pod recovery backup & verify | `goldsplit chain-snapshot` / `chain-snapshot-verify` | Uploads/reopens consistent online SQLite backup, audit journal, DB-referenced publications/evidence, and explicit `--sealed-input` roots into a fresh `--restore-root` (never overlays live state; schedule outside pass windows) |
+| Off-pod recovery backup & verify | `goldsplit chain-snapshot` / `chain-snapshot-verify` | Restore the intake DB, audit journal, publications, settlement and recovered reward attempts, and explicit `--sealed-input` roots into a fresh `--restore-root`. Include the separate follower journal and raw grading evidence in the controller backup. |
 
 ## Remote worker transport
 
@@ -186,8 +186,10 @@ and settlement over `intake.sqlite3` using a closed, owner-controlled JSON confi
 - **Optional pruning review (`pruning_review_root`):** Owner-private `0700` directory
   holding `<reservation_id>.json` (`goldsplit-pruning-review-v1`: `reservation_id`,
   `content_hash`, `verdict` of `pass`/`fail`, optional `fail_reason`). Admission fails
-  `fail` verdicts (`repackaged_upstream_pr` or default `routed_expert_pruning`), holds
-  unreviewed first claims, and halts on mismatched bindings (`chain/pruning_review.py`).
+  `fail` verdicts (`repackaged_upstream_pr` or default `routed_expert_pruning`; for an
+  `engine_files` entry `games_the_measurement`, `repackaged_upstream_pr` or default `drops_experts_or_layers`), holds
+  unreviewed first claims, and halts on mismatched bindings and on a reason that belongs to
+  another target (`chain/pruning_review.py`).
 - **Settlement stage (`enable_settlement=true`):** Clocks lease and commit from finalized
   `settlement_network` without wallet access (enabling with an empty endpoint is refused).
 - **Multi-worker pools:** Run one supervisor per GPU worker (`enable_settlement=false`,
@@ -252,7 +254,8 @@ Qualification attempt counters persist across restarts.
 | Invalid payload, `hotkey_already_evaluated`, unsafe archive, hash mismatch, malformed proposal | `failed` / `FAIL` | Terminal; no retry |
 | Transient HTTPS/DNS or publication storage fault | `transport_retry` / `NO_DECISION` -> `held` at limit | Fix origin/storage; bounded retry or `chain-release-hold` |
 | Cohort-wide qualification infrastructure fault | `NO_DECISION` + persisted bisection plan | Preserve failure digest; bisection isolates poisoning under frozen authority |
-| Completed remote `NO_DECISION` | `held` (no reward) | Lane and priority release immediately; later `PASS`es settle normally |
+| Checkpoint request returns `qualification_runner` with no attempt report | `post_publication_no_decision` on the recovery | Preserve the lease, priority and attempt. Repair the reader and transfer the saved stages before releasing the retired worker. |
+| Completed remote HOLD | `held` (no reward) | The lane and priority are released. Later passes can settle. |
 | Finalized cursor regression or hash change | Controller halts | Stop controller; preserve DB/endpoint logs; never overwrite cursor |
 | Exclusive DB lock collision outlasting retries | Pass fails loudly | Identify active owner; never delete `.lock` |
 | Evidence root unavailable | Blocks settlement & weights | Restore exact referenced artifacts via `chain-snapshot-verify`; never fabricate JSON |

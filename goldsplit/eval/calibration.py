@@ -49,9 +49,10 @@ _METRIC_DIRECTIONS = {
     "entropy_delta": "lower",
     "entropy_residual": "lower", "pick_mismatch": "lower", "pick_excess": "lower",
     "tail_rate": "lower",
+    "token_mismatch": "lower",
     "worst_nll": "lower",
 }
-_UNIT_METRICS = frozenset({"pick_mismatch", "tail_rate"})
+_UNIT_METRICS = frozenset({"pick_mismatch", "tail_rate", "token_mismatch"})
 _CONTROL_ORDER = ("negative", "positive", "stock")
 
 

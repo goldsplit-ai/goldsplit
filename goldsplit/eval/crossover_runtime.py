@@ -82,6 +82,7 @@ def _workload(plan: SessionExecutionPlan) -> tuple[object, ...]:
         plan.batch_max_new_tokens,
         plan.batch_expected_prompt_tokens,
         plan.measure_phase_latency,
+        plan.engine_files,
         None if plan.replay is None else plan.replay.workload_identity(),
     )
 
@@ -113,6 +114,8 @@ class ResidentCrossoverPlan:
         if (replay is None or replay.contract != self.policy.goodput.contract
                 or set(dict(self.policy.goodput.decode_floors) or replay.loads) != set(replay.loads)):
             raise CrossoverRuntimeError("goodput plan requires its sealed loads, their floors and its service contract")
+        if replay.seed_turns != bool(self.policy.goodput.bar_tps):
+            raise CrossoverRuntimeError("a speed bar needs seeded histories, and seeded histories a speed bar")
         span = self.policy.goodput.steady_span if self.policy.goodput.drain_ratio else 0
         if float(replay.slice.rules.get("stream_credit_share", 0)) != span:
             raise CrossoverRuntimeError("replay stream cutoff differs from the sealed speed policy")

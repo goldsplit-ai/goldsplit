@@ -11,7 +11,7 @@ def _bootstrap_calibration(_inputs, context, stage):
     metrics = tuple(MetricCalibration(name, "lower", **limits)
                     for name, limits in sorted(policy["limits"].items()))
     threshold = CalibrationThresholdPolicy(
-        context, policy["algorithm_id"], "frozen", SpeedCalibration("0.01", "2", "0.02"),
+        context, policy["algorithm_id"], "frozen", SpeedCalibration("0.01", "2", "@MAX_NOISE@"),
         metrics, policy["familywise_z"],
     )
     observations = tuple(CalibrationObservation.from_dict(row) for row in QUALITY_CONTROLS["observations"])

@@ -312,12 +312,19 @@ def test_a_first_claim_waits_for_its_pruning_review_while_another_pair_holds_a_l
         "miner-third": ("failed", "FAIL", 1, "speed_regression")}
 
 
-def test_a_failing_review_names_its_reason_and_only_a_fail_carries_one(tmp_path):
+@pytest.mark.parametrize("target, default, named, foreign", [
+    ("engine", "routed_expert_pruning", "repackaged_upstream_pr", "games_the_measurement"),
+    ("engine_files", "drops_experts_or_layers", "games_the_measurement", "routed_expert_pruning"),
+    ("engine_files", "drops_experts_or_layers", "repackaged_upstream_pr", "routed_expert_pruning"),
+])
+def test_a_failing_review_names_a_reason_of_its_target_and_only_a_fail_carries_one(
+        tmp_path, target, default, named, foreign):
     from types import SimpleNamespace
 
+    from goldsplit.chain.miner_feedback import _guidance
     from goldsplit.chain.pruning_review import PruningReviewError, review_verdict
 
-    row = SimpleNamespace(reservation_id="r" * 64, arrival=SimpleNamespace(content_hash="c" * 64))
+    row = SimpleNamespace(reservation_id="r" * 64, target_id=target, arrival=SimpleNamespace(content_hash="c" * 64))
 
     def verdict(**fields):
         (tmp_path / f"{row.reservation_id}.json").write_text(json.dumps({
@@ -325,8 +332,9 @@ def test_a_failing_review_names_its_reason_and_only_a_fail_carries_one(tmp_path)
         return review_verdict(tmp_path, row)
 
     assert verdict(verdict="pass") == "pass"
-    assert verdict(verdict="fail") == "routed_expert_pruning"
-    assert verdict(verdict="fail", fail_reason="repackaged_upstream_pr") == "repackaged_upstream_pr"
-    for bad in ({"verdict": "pass", "fail_reason": "repackaged_upstream_pr"}, {"verdict": "fail", "fail_reason": "slow"}):
+    assert verdict(verdict="fail") == default
+    assert verdict(verdict="fail", fail_reason=named) == named
+    assert _guidance(default) and _guidance(named)
+    for bad in ({"verdict": "pass", "fail_reason": named}, {"verdict": "fail", "fail_reason": foreign}):
         with pytest.raises(PruningReviewError, match="does not bind"):
             verdict(**bad)

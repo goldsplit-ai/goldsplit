@@ -130,6 +130,7 @@ def commissioned_incumbent_arm(inputs, manifest, executor, *, replay, stock_auth
     """
     from dataclasses import replace
     import goldsplit.eval.b300_deployment as b300_deployment
+    from goldsplit.eval import pd_engine
     from goldsplit.eval.b300_arena_definition import (
         data_parallel_size as _data_parallel_size,
         hardware_bindings as _hardware_bindings, scored_cell as _scored_cell,
@@ -140,6 +141,7 @@ def commissioned_incumbent_arm(inputs, manifest, executor, *, replay, stock_auth
     from goldsplit.eval.marginal_runtime import MaterializedArmBinding
     from goldsplit.eval.oci_backend import expected_runtime_preflight
     from goldsplit.eval.oci_outer_session import SessionExecutionPlan
+    from goldsplit.manifest import ENGINE_FILES_TARGET
     from goldsplit.target_catalog import default_target_catalog
 
     policy_block = inputs.qualification_commission["policy"]
@@ -160,6 +162,15 @@ def commissioned_incumbent_arm(inputs, manifest, executor, *, replay, stock_auth
             )
         )
     engine_config = replace(inputs.engine_template, disable_cuda_graph=False)
+    engine_files = ENGINE_FILES_TARGET in inputs.registered_target_ids
+    # One stock reference serves the lane, and it is measured over HTTP where no bundle can load.
+    if engine_files and (
+        len(inputs.registered_target_ids) > 1 or pd_engine.is_pair(engine_config.engine_kwargs)
+        or engine_config.engine_env.get("GOLDSPLIT_ENGINE_BACKEND", "sglang") != "sglang"
+    ):
+        raise B300QualificationCommissionError(
+            f"an arena that takes {ENGINE_FILES_TARGET!r} entries takes no other target, and its stock is one "
+            "SGLang server")
     dp_size = _data_parallel_size(engine_config)
     baseline_hardware, baseline_physical = _hardware_bindings(
         inputs.runtime, executor.device_policy, dp_size=dp_size, tp_size=engine_config.tp_size,
@@ -224,6 +235,7 @@ def commissioned_incumbent_arm(inputs, manifest, executor, *, replay, stock_auth
         expected_prompt_tokens=quality_cell.input_tokens,
         measure_phase_latency=session_block.get("measure_phase_latency", False),
         replay=replay,
+        engine_files=engine_files,
         batch_max_new_tokens=tuple(warmup_tokens for _ in batch_cells),
         batch_expected_prompt_tokens=tuple(cells_by_id[cell_id].input_tokens for cell_id in batch_cells),
     )

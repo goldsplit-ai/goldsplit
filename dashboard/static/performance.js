@@ -41,7 +41,7 @@ function replayPerformance(speed, title) {
       ${metricNumber(speed.window_limit, 0)} times per fresh engine boot; the candidate ran ${metricNumber(speed.windows / speed.window_limit, 0)} boots against ${metricNumber(speed.reference_boots, 0)} retained stock boots.</p>
     <div class="cards">${card(metricGain(speed.speedup), "Measured gain", grade.decision === "PASS" ? "ok" : "bad")}
       ${card(metricGain(needed), stopped ? "Needed after boot 1 to run boot 2" : early ? `Needed at pass ${metricNumber(speed.windows, 0)} of ${metricNumber(speed.window_limit, 0)}` : "Needed")}
-      ${grade.payment_bar == null ? "" : card(metricGain(grade.payment_bar), "Payment bar (best paid PASS + 1.5%)")}
+      ${grade.payment_bar == null ? "" : card(metricGain(grade.payment_bar), "Payment bar (best paid PASS plus the arena's margin)")}
       ${speed.lanes[0].goodput_tps == null ? "" : card(sideBySide(...["B", "C"].map((role) => goodput(speed.lanes.filter((lane) => lane.role === role))), 0, "more"),
         "Warm output tok/s, baseline → candidate")}
       ${card(sideBySide(arm("B", "decode_tps"), arm("C", "decode_tps"), 1, "more"), "Decode tok/s, baseline → candidate")}
@@ -53,6 +53,7 @@ function replayPerformance(speed, title) {
         ? `A run whose first boot reads more than ${metricNumber(grade.futility_margin * 100, 2)}% below the payment bar, under ${metricGain(grade.continue_at)}, stops there: its second boot could not lift it to a paid PASS.${stopped ? " This run stopped after its first boot." : ""}`
         : `A run whose first boot reads more than ${metricNumber(grade.futility_margin * 100, 2)}% slower than the baseline stops there.`}</p>
     <div class="metrics-table">${table(["Engine boot", "Same work (s)", "Warm output tok/s", "Decode (tok/s)", "First token (s)", "In service level (%)"], rows)}</div>
+    ${speed.at_speed_bar ? speedBar(speed.at_speed_bar) : ""}
     ${(speed.per_load || []).length ? `<div class="metrics-table">${table(["Load", grade.steady_span ? "Scored s per warm turn" : "Scored same work (s)",
       "Gain", "Warm output tok/s", "Within service limits", "Decode median tok/s (floor)"], speed.per_load.map((row) => `<tr><td>${metricNumber(row.load, 0)} sessions</td>
       <td>${sideBySide(row.stock_cost, row.candidate_cost, grade.steady_span ? 4 : 1)}</td><td><b>${metricGain(row.gain)}</b></td>
@@ -78,6 +79,20 @@ function replayPerformance(speed, title) {
       Final log standard error: ${metricNumber(grade.standard_error * 100, 3)}%; configured boot log SD: ${metricNumber(grade.boot_noise * 100, 3)}%. The statistical bound depends on the commissioned calibration.
       Workload <code style="overflow-wrap:anywhere">${esc(speed.workload_digest)}</code>.</p></details>
   </section>`;
+}
+
+// In an arena scored at a per-user speed, the load each boot held, what that earned and the limit that gave way there.
+const LIMITS = {service_speed_bar_not_met: "speed of the middle reply", bar_first_token_not_met: "wait for a first token",
+  bar_slowest_tenth_not_met: "speed of the slowest tenth", bar_stall_not_met: "pauses inside replies"};
+function speedBar({bar, boots}) {
+  const rows = boots.map((boot, i) => `<tr><td>${boot.role === "stock" ? "Stock" : "Candidate"} boot ${boots.slice(0, i + 1).filter((row) => row.role === boot.role).length}</td>
+    <td>${metricNumber(boot.open_requests, 1)}${boot.loads_either_side[0] ? "" : " (missed)"}</td><td>$${metricNumber(boot.usd_per_node_hour, 1)}</td>
+    <td>${LIMITS[boot.limit] || "none, it held the heaviest load"}</td><td>${metricNumber(boot.wait_s, 1)}</td>
+    <td>${boot.loads.map((row) => `${metricNumber(row.median_tps, 0)} at ${row.load}`).join(", ")}</td></tr>`);
+  return `<div class="metrics-table">${table(["Engine boot", "Open requests held", "Node-hour at list price", "First limit to give way", "Average wait there (s)",
+    "Middle reply (tok/s) at each load"], rows)}</div>
+    <p class="metric-note">The measured gain compares these node-hours. The middle reply has to keep ${metricNumber(bar.tps, 0)} tok/s and the slowest tenth
+      ${metricNumber(bar.tps * bar.p10_share, 0)}, and a new prompt token may wait ${metricNumber(bar.wait_s, 0)} s on average for its first answer.</p>`;
 }
 
 const metricNumber = (value, digits = 1) => value != null && Number.isFinite(Number(value))

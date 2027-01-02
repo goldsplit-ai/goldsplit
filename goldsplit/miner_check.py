@@ -123,8 +123,11 @@ def _early_audit_failure(root: Path, slots: list[str], ranks: int, minimum: int)
 def verify_nodes(bundle: str) -> int:
     """Scan and smoke-test imports/signatures; numerical checking needs the model."""
     from goldsplit.cli import cmd_scan
+    from goldsplit.manifest import load_manifest
 
     try:
+        if not load_manifest(bundle).ops:  # an engine_files entry has no node to import; the scan reads all of it
+            return cmd_scan(argparse.Namespace(bundle=bundle))
         _manifest(bundle)
         if cmd_scan(argparse.Namespace(bundle=bundle)):
             return 2

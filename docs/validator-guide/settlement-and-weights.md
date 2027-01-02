@@ -13,7 +13,9 @@ exposing the eval host to chain signing keys.
 ## Transactional settlement (`standing_cpu_supervisor`)
 
 One complete audited `PASS` creates a `SettlementCandidate` (`v5`, evidence `v2`) inside
-intake. A dedicated supervisor (`python -m goldsplit.chain.standing_cpu_supervisor
+intake. The record of an [`engine_files` entry](engine-files.md#what-it-leaves-out) has
+three null audit fields, because that target isn't audited.
+A dedicated supervisor (`python -m goldsplit.chain.standing_cpu_supervisor
 --config <JSON>` with `enable_settlement=true`, `enable_qualification=false`, clocked by
 `settlement_network`) drains pending settlement atomically:
 
@@ -129,8 +131,11 @@ flowchart LR
   `GOLDSPLIT_OBJECT_STORE_*` (`pip install -e ".[object-store]"`).
 - **Follower (`follow-weights`) and 12h fallback:** Keeps its own `--journal-db`, pins
   `--expected-authority` (defaulting to subnet-owner hotkey), and requires offers within
-  `--refresh-blocks`. Confirms on finalized commit (`block_inclusion`), retrying failed
-  commits on the next tick. Without `--require-ingot`, gateway outage/staleness falls
+  `--refresh-blocks`. While the chain's rate limit applies, `status=rate_limited`
+  skips signing and writes no attempt. The next tick checks the latest offer again.
+  The finalized receipt's inclusion height starts reward decay. An accepted submission
+  without an inclusion height raises an error and leaves the intent unconfirmed.
+  Failed commits retry on the next tick. Without `--require-ingot`, gateway outage/staleness falls
   back to last accepted weights (`mode=retained`) for up to **12 hours** (never reset on
   restart); if the window expires—or if *any* recipient in the retained offer leaves the
   metagraph—`follower_fallback.py` drops the retained offer and switches to 100%

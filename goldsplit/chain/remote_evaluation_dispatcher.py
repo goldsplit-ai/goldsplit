@@ -60,7 +60,7 @@ _REQUEST_AUTH_DOMAIN = b"goldsplit.remote-evaluation.request-auth.v1"
 _RESPONSE_AUTH_DOMAIN = b"goldsplit.remote-evaluation.response-auth.v1"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _AUTH_TAG = re.compile(r"[0-9a-f]{64}\Z")
-_MAX_PROTOCOL_BODY_BYTES = 64 << 20
+_MAX_PROTOCOL_BODY_BYTES = 512 << 20
 
 REMOTE_EVALUATION_PROTOCOL_DIGEST = canonical_digest(
     "goldsplit.chain.remote-evaluation-protocol.v4",

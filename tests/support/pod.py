@@ -35,6 +35,7 @@ from goldsplit.eval.qualification_intake import (
     QualificationReservation,
 )
 from goldsplit.eval.remote_run_forensics import append_event, journal_path
+from goldsplit.manifest import ENGINE_FILES_TARGET
 from goldsplit.settlement import ResidentLaneOrientation, SettlementQualification
 from goldsplit.stack_identity import canonical_digest, canonical_json_bytes
 from goldsplit.stack_manifest import ProposalContributionRef
@@ -116,7 +117,10 @@ def pod_answer(root: Path, sealed, carrier: Path, decision: QualificationDecisio
         arm = plan_marginal_arm(incumbent, contribution, catalog=catalog,
                                 incumbent_tree_digest=sealed.incumbent_tree.tree_digest,
                                 candidate_tree_digest=tree.tree_digest, expected_context=context, parent=parent)
-        audit = SlotAuditPolicy(pod_output("audit-seed")[:32], 100_000, 32, reservation.target_members, 1)
+        audit = (None, None, None)
+        if reservation.target_id != ENGINE_FILES_TARGET:  # that one has no slot to audit
+            policy = SlotAuditPolicy(pod_output("audit-seed")[:32], 100_000, 32, reservation.target_members, 1)
+            audit = (policy.control.digest, policy, pod_output("audit-evidence"))
         settlement = SettlementQualification(
             lane="registered", arena_digest=incumbent.arena_digest,
             reservation_digest=reservation.reservation_digest, finalized_block=reservation.finalized_block,
@@ -132,8 +136,7 @@ def pod_answer(root: Path, sealed, carrier: Path, decision: QualificationDecisio
             incumbent_tree_digest=arm.baseline_before.tree_digest,
             candidate_stack_digest=arm.challenger.stack_digest, candidate_tree_digest=arm.challenger.tree_digest,
             speedup=speedup, incumbent_manifest=incumbent, candidate_manifest=arm.candidate,
-            audit_control_digest=audit.control.digest, audit_policy=audit,
-            audit_evidence_digest=pod_output("audit-evidence"),
+            audit_control_digest=audit[0], audit_policy=audit[1], audit_evidence_digest=audit[2],
             resident_lane_orientation=ResidentLaneOrientation(
                 pod_output("lane-control"), pod_output("lane"), pod_output("lane")))
     outcome = QualificationIntakeOutcome(

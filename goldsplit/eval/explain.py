@@ -229,6 +229,11 @@ def _speed_lines(stage_exit: dict, *, baseline: str = _STOCK) -> list[str]:
     if grade.get("lower_speedup") is not None:
         lines.append(f"  {'after noise':<26s} at least {float(grade['lower_speedup']):.4f}x "
                      "once the configured noise allowance is taken off")
+    # The verdict names no limit when a heavier load was missed, only a lower score.
+    for boot in speed.get("at_speed_bar", {}).get("boots", ()):
+        lines.append(f"  {'stock held' if boot['role'] == 'stock' else 'your engine held':<26s} "
+                     f"{boot['open_requests']:.1f} open requests and earned ${boot['usd_per_node_hour']:.1f} an hour, "
+                     + (f"then {boot['limit']}" if boot["limit"] else "with every limit met at the heaviest load"))
     lines.append(f"  {'verdict':<26s} {grade['decision']}: {grade['detail']}")
     return lines
 
@@ -488,7 +493,7 @@ def crash_report(value: object) -> dict[str, str] | None:
     """Name the error that ended an engine and where it surfaced: one line, readable without the raw log.
 
     The dashboard shows this before the raw log opens, so it carries no source lines and quotes at most
-    200 characters of an error text the bundle may have written itself.
+    200 characters each of an error and a place the bundle may have written itself.
     """
 
     streams = value.get("oci_streams") if isinstance(value, dict) else None
@@ -505,7 +510,7 @@ def crash_report(value: object) -> dict[str, str] | None:
         "error": error[:200],
         "meaning": fault + " The GPU reports this late, so this line is where it was noticed, and the kernel at fault"
         " may have run earlier." if fault else "A check in the code failed." if error == "AssertionError" else "",
-        "where": f"{'bundle' if bundle else 'engine'}: {bundle.group('source') if bundle else _trace_path(path, '')}:{line}",
+        "where": f"{'bundle' if bundle else 'engine'}: {bundle.group('source') if bundle else _trace_path(path, '')}:{line}"[:200],
     }
 
 

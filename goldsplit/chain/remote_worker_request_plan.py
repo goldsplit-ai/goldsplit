@@ -704,7 +704,7 @@ def _local_result(
         return "result_ready", result["failure_code"], None, refusal
     try:
         response = AuthenticatedRemoteEvaluationResponse.from_dict(
-            load_json(artifact_for_role(result, root, "adapter_result"), maximum=64 << 20)
+            load_json(artifact_for_role(result, root, "adapter_result"), maximum=MAX_WIRE_PAYLOAD_BYTES)
         )
     except (RemoteWorkerError, RemoteEvaluationDispatcherError) as exc:
         _hold(plan, "result_tampered", str(exc))

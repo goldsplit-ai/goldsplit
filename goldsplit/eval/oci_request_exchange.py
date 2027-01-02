@@ -64,7 +64,7 @@ async def _ready(transport, *, writing: bool, deadline: float) -> None:
         if check is None:
             await asyncio.wait_for(future, transport._remaining(deadline))
         else:
-            # A failed candidate must not leave its peer loading a model until READY.
+            # A server that died must not leave the worker waiting for it until READY.
             # The wait raises in its owning thread; the OCI manager still owns teardown.
             while not future.done():
                 check()
@@ -275,8 +275,7 @@ class RequestExchange:
                     request.batch_index, request.request_id, request.nonce, item.started, completed,
                     evidence.observed_tokens, evidence, receipts,
                     item.tokens.finish(evidence, completed) if request.measure_phase_latency else (),
-                    tuple(hashlib.sha256(struct.pack(f">{len(ids)}I", *ids)).hexdigest()
-                          for ids in request.input_ids),
+                    tuple(hashlib.sha256(ids).hexdigest() for ids in request.packed_ids),
                     item.tokens.max_gaps(evidence) if request.measure_phase_latency else (),
                 )
                 del self.requests[request.request_id]

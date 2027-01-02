@@ -1,6 +1,7 @@
 """Stock imports retain old lane identities without admitting unrelated reads."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,15 @@ def test_import_rejects_another_reference_or_candidate_lane():
     bracket = replace(imported.incumbent[0], lane="original")
     with pytest.raises(ValueError, match="whole lifetimes"):
         replace(imported, incumbent=(*imported.incumbent, bracket))
+
+
+def test_an_engine_files_arena_refuses_an_imported_reference():
+    from goldsplit.eval import goodput_runtime
+
+    plan = SimpleNamespace(baseline=SimpleNamespace(session_plan=SimpleNamespace(engine_files=True)))
+    assert goodput_runtime._reference_arm(plan, "") is plan.baseline
+    with pytest.raises(goodput_runtime.CrossoverRuntimeError, match="cannot import a stock reference"):
+        goodput_runtime._reference_arm(plan, "{}")
 
 
 def test_steady_span_policy_round_trips_and_grades_the_same_complete_work():

@@ -45,7 +45,6 @@ from goldsplit.eval.oci_session_protocol import (
     validate_ready,
 )
 from goldsplit.eval.pd_engine import untimed_ranks
-from goldsplit.stack_identity import require_sha256_hex
 from goldsplit.eval.service_capacity import LoadRead
 
 
@@ -96,6 +95,10 @@ class OuterSessionInfrastructureError(OuterSessionError):
 
 class OuterSessionTimeoutError(OuterSessionInfrastructureError):
     """The one absolute session deadline expired."""
+
+
+class OuterSessionOverrunError(OuterSessionTimeoutError):
+    """A request, the replay or both boots together ran past a sealed time that stock keeps on the same lane."""
 
 
 class OuterSessionProcessError(OuterSessionInfrastructureError):
@@ -290,12 +293,14 @@ class SessionExecutionPlan:
     top_logprobs_num: int
     temperature: float
     expected_prompt_tokens: int | None = None
-    expected_discovery_overlay_identity_digest: str | None = None
     audit_policy: SlotAuditPolicy | None = None
     batch_max_new_tokens: tuple[int, ...] = ()
     batch_expected_prompt_tokens: tuple[int | None, ...] = ()
     measure_phase_latency: bool = False
     replay: object | None = None
+    # The arena takes ``engine_files`` entries: stock and candidate both serve from a container of their own
+    # (``entry_container``), which the worker reaches over HTTP.
+    engine_files: bool = False
 
     def __post_init__(self) -> None:
         if self.replay is not None:
@@ -314,18 +319,6 @@ class SessionExecutionPlan:
             )
         if self.engine_config.digest != self.expected_engine_config_digest:
             raise OuterSessionInfrastructureError("engine config digest differs from plan")
-        if self.expected_discovery_overlay_identity_digest is not None:
-            try:
-                identity = require_sha256_hex(
-                    self.expected_discovery_overlay_identity_digest,
-                    field="expected discovery overlay identity",
-                )
-            except ValueError as exc:
-                raise OuterSessionInfrastructureError(str(exc)) from None
-            if identity == "0" * 64:
-                raise OuterSessionInfrastructureError(
-                    "expected discovery overlay identity must not be all zero"
-                )
         if (
             not isinstance(self.expected_preflight, RuntimePreflightFacts)
             or self.expected_preflight.launch_digest != self.launch_digest
@@ -739,6 +732,9 @@ class OpenedOuterSession:
                 raise OuterSessionProtocolError(
                     "worker emitted output before first request"
                 )
+            # The wait for READY is over. A server that dies now breaks the worker's own requests, and looking for it on
+            # every read cost the timed replay a third of the frames it can take (2026-12-29).
+            self.transport.check_cancelled = None
             self.started = True
         except BaseException as exc:
             self._fail(exc)

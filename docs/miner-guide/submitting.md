@@ -2,6 +2,18 @@
 
 Submitting a bundle commits its plaintext tree hash and an anonymous HTTPS URL to its encrypted `.sealed` archive via a hotkey-signed timelock commit-reveal. There is no TAO submission fee; intake admits one evaluated submission per registered hotkey (`max_evaluated_per_hotkey = 1`).
 
+!!! success "Open now: Qwen 4 35B on one H100, Bittensor SN97"
+    - Submissions count from block **9777452**. Anything committed earlier was not read; commit it again.
+    - `NET=finney`, `NETUID=97`, target `engine`, and `arena = "qwen435b-h100-node-v1"` in the bundle's `[competition]`
+      table. A bundle without that arena name is never graded and blocks its hotkey.
+    - The arena takes **33%** of SN97's miner weight from its first rewarded winner. Until then Ingot's competitions
+      receive all of it.
+    - Registering a hotkey burns SN97's current registration cost. Submitting costs nothing more than the transaction
+      fee. Each hotkey gets one graded submission, whichever arena it enters.
+    - One hotkey can enter both Ingot and Goldsplit. Wait until one commitment is revealed before you send the other,
+      or use two hotkeys: a second commitment can replace the first while it is still sealed.
+    - Follow your submission on the [dashboard](https://dash.goldsplit.ai/). `chain-status` does not work on SN97 yet.
+
 ```bash
 # Fast path (after registering your hotkey and passing local scan/verify/check):
 python -m goldsplit.cli chain-publish my_bundle --out dist/my_bundle.sealed
@@ -68,7 +80,7 @@ python -m goldsplit.cli scan "$BUNDLE"
 python -m goldsplit.cli verify "$BUNDLE"
 ```
 
-`scan` and `verify` are local checks only; run `goldsplit check` in the arena container ([Your first kernel](your-first-kernel.md)) for live numerical and CUDA-graph verification. See [Troubleshooting and failures](diagnostics.md) if any check reports violations.
+`scan` and `verify` are local checks only; run `goldsplit check` in the arena container ([Your first kernel](your-first-kernel.md)) for live numerical and CUDA-graph verification. An `engine_files` entry skips `check`, which refuses that target ([Check it at home](engine-files.md#check-it-at-home)). See [Troubleshooting and failures](diagnostics.md) if any check reports violations.
 
 ### 4. Encrypt and host the `.sealed` archive
 
@@ -165,6 +177,7 @@ python -m goldsplit.cli chain-status \
 |---|---|
 | Evaluated submissions per hotkey | `max_evaluated_per_hotkey = 1` (spent only on finalized `PASS` or candidate-fault `FAIL`; `NO_DECISION` and `target_unavailable:*` preserve the hotkey) |
 | Queue capacity | `max_pending = 256` (overflow enters `deferred` and activates FIFO as capacity opens) |
+| Entries per target and arena | 64 in 360 blocks, about 72 minutes. A later one closes as `target_epoch_admission_limit` and keeps its hotkey, so commit it again |
 | Queue SLA expiry | `expiry_blocks = 500,000` finalized blocks (~69 days at 12 s/block) |
 | On-chain payload | 1,024 bytes max, canonical JSON `{"v":1,"h":...,"u":...}`, canonical HTTPS URL |
 | Archive size | 64 MiB max (`goldsplit-sealed-v1\0` recipient-encrypted gzip tar) |

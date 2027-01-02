@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Callable, Iterable, Mapping
 
 from goldsplit.eval.oci_session_protocol import SlotAuditPolicy
+from goldsplit.manifest import ENGINE_FILES_TARGET
 from goldsplit.stack_identity import canonical_digest
 from goldsplit.stack_manifest import EvaluationStackManifest
 from goldsplit.stack_plan import StackArmIdentity
@@ -250,14 +251,16 @@ class SettlementQualification:
     speedup: str
     incumbent_manifest: EvaluationStackManifest
     candidate_manifest: EvaluationStackManifest
-    audit_control_digest: str
-    audit_policy: SlotAuditPolicy
-    audit_evidence_digest: str
+    # All three are null for an ``engine_files`` entry, which has no slot to audit, and only for one.
+    audit_control_digest: str | None
+    audit_policy: SlotAuditPolicy | None
+    audit_evidence_digest: str | None
     resident_lane_orientation: ResidentLaneOrientation
 
     def __post_init__(self) -> None:
         if self.lane not in _LANES:
             raise SettlementError("settlement lane is unsupported")
+        audited = self.target_id != ENGINE_FILES_TARGET
         for field in (
             "arena_digest",
             "reservation_digest",
@@ -274,8 +277,7 @@ class SettlementQualification:
             "incumbent_tree_digest",
             "candidate_stack_digest",
             "candidate_tree_digest",
-            "audit_control_digest",
-            "audit_evidence_digest",
+            *(("audit_control_digest", "audit_evidence_digest") if audited else ()),
         ):
             object.__setattr__(self, field, _digest(getattr(self, field), field))
         for field in ("finalized_block", "event_index", "event_subindex"):
@@ -292,7 +294,10 @@ class SettlementQualification:
             raise SettlementError("settlement members are not canonical")
         object.__setattr__(self, "members", members)
         object.__setattr__(self, "speedup", _speedup(self.speedup))
-        if (
+        if not audited:
+            if (self.audit_policy, self.audit_control_digest, self.audit_evidence_digest) != (None, None, None):
+                raise SettlementError(f"{ENGINE_FILES_TARGET!r} settles without a slot audit")
+        elif (
             type(self.audit_policy) is not SlotAuditPolicy
             or self.audit_policy.control.digest != self.audit_control_digest
         ):
@@ -425,9 +430,7 @@ class SettlementQualification:
                 "selection_digest": attempt.selection.digest,
             },
         )
-        audit_evidence_digest = report.audit_evidence_digest
-        if report.audit_witness is None:
-            raise SettlementError("settlement requires an audited qualification")
+        audit_policy = None if report.audit_witness is None else report.audit_witness.policy
         resident_witness = report.speed_witness
         if type(resident_witness) is not ResidentSpeedWitness:
             raise SettlementError("qualification report speed witness is not resident")
@@ -474,9 +477,9 @@ class SettlementQualification:
             speedup=report.speedup,
             incumbent_manifest=arm.incumbent,
             candidate_manifest=manifest,
-            audit_control_digest=report.audit_witness.policy.control.digest,
-            audit_policy=report.audit_witness.policy,
-            audit_evidence_digest=audit_evidence_digest,
+            audit_control_digest=None if audit_policy is None else audit_policy.control.digest,
+            audit_policy=audit_policy,
+            audit_evidence_digest=report.audit_evidence_digest,
             resident_lane_orientation=resident_lane_orientation,
         )
 
@@ -486,7 +489,7 @@ class SettlementQualification:
             "arm_digest": self.arm_digest,
             "audit_control_digest": self.audit_control_digest,
             "audit_evidence_digest": self.audit_evidence_digest,
-            "audit_policy": self.audit_policy.to_dict(),
+            "audit_policy": None if self.audit_policy is None else self.audit_policy.to_dict(),
             "candidate_manifest": self.candidate_manifest.to_dict(),
             "candidate_stack_digest": self.candidate_stack_digest,
             "candidate_tree_digest": self.candidate_tree_digest,
@@ -519,7 +522,8 @@ class SettlementQualification:
         if type(value) is not dict or set(value) != fields:
             raise SettlementError("settlement qualification fields do not match")
         row = dict(value)
-        row["audit_policy"] = SlotAuditPolicy.from_dict(row["audit_policy"])
+        if row["audit_policy"] is not None:
+            row["audit_policy"] = SlotAuditPolicy.from_dict(row["audit_policy"])
         row["resident_lane_orientation"] = ResidentLaneOrientation.from_dict(
             row["resident_lane_orientation"]
         )

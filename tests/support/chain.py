@@ -238,7 +238,8 @@ class SimulatedSubtensor:
                               [round(value / top * 65_535) for value in weights], reveal_block])
         self._persist()
         self._finalized_after("set_weights")
-        return types.SimpleNamespace(success=True, message="", data={"reveal_round": reveal_block})
+        return types.SimpleNamespace(success=True, message="", data={"reveal_round": reveal_block},
+                                     extrinsic_receipt=types.SimpleNamespace(block_number=self._commits[-1][1]))
 
     def get_hyperparameter(self, param_name, netuid=None, block=None):
         return {"WeightsVersionKey": self._weights_version, "WeightsSetRateLimit": self._rate_limit}[param_name]

@@ -77,7 +77,8 @@ def _arena(tmp_path, monkeypatch, name):
     state = e2e.chain(root, reveals, tuple(RECORDS))
     materialized, ready_path, ready = e2e.commission(root, e2e.PROFILES["h100-tp1"], ("forward_pass", "prefix_cache"))
     sealed = e2e.seal_authority(root, materialized, ready_path, ready)
-    assert sealed.manifest["closed_targets"] == ["engine", "engine_weights"]  # open only where the prompt registers it
+    # Open only where the prompt registers them.
+    assert sealed.manifest["closed_targets"] == ["engine", "engine_files", "engine_weights"]
     return root, state, origin, sealed
 
 

@@ -6,6 +6,8 @@ served code drops routed experts that stock keeps. The review is an operator pro
 repository, and its prompt is not published. It reviews published bundles ahead of the queue while
 other bundles are evaluated and writes one verdict file per reservation, so the head of the queue
 normally finds its verdict waiting. When there is none yet, the claim waits for it.
+
+An ``engine_files`` entry may change anything, so its review has reasons of its own.
 """
 
 from __future__ import annotations
@@ -13,11 +15,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from goldsplit.manifest import ENGINE_FILES_TARGET
+
 REVIEW_SCHEMA = "goldsplit-pruning-review-v1"
 PRUNING_REASON = "routed_expert_pruning"
 # Owner ruling 2026-11-12: a repackaged upstream SGLang change is not paid. A review that fails a bundle for it names
 # this reason in the verdict's ``fail_reason``; a fail without one is pruning (slot audit #11, 2026-11-23).
 UPSTREAM_REASON = "repackaged_upstream_pr"
+# The reasons that fail an ``engine_files`` entry: it serves fewer experts or layers than stock, it is faster only where
+# the validator looks, or all it does is switch on or carry over what upstream SGLang already offers.
+ENGINE_FILES_REASONS = ("drops_experts_or_layers", "games_the_measurement", UPSTREAM_REASON)
 
 
 class PruningReviewError(RuntimeError):
@@ -27,6 +34,9 @@ class PruningReviewError(RuntimeError):
 def review_verdict(root: Path, reservation) -> str | None:
     """Return ``"pass"`` or the failure reason for this reservation's bundle, or None while it is unreviewed."""
 
+    reasons = (PRUNING_REASON, UPSTREAM_REASON)
+    if reservation.target_id == ENGINE_FILES_TARGET:
+        reasons = ENGINE_FILES_REASONS
     path = root / f"{reservation.reservation_id}.json"
     try:
         value = json.loads(path.read_bytes())
@@ -40,11 +50,11 @@ def review_verdict(root: Path, reservation) -> str | None:
         or value.get("reservation_id") != reservation.reservation_id
         or value.get("content_hash") != reservation.arrival.content_hash
         or value.get("verdict") not in ("pass", "fail")
-        or value.get("fail_reason", PRUNING_REASON) not in (PRUNING_REASON, UPSTREAM_REASON)
+        or value.get("fail_reason", reasons[0]) not in reasons
         or ("fail_reason" in value and value["verdict"] != "fail")
     ):
         raise PruningReviewError(f"pruning review {path.name} does not bind to its reservation")
-    return "pass" if value["verdict"] == "pass" else value.get("fail_reason", PRUNING_REASON)
+    return "pass" if value["verdict"] == "pass" else value.get("fail_reason", reasons[0])
 
 
 def admit(store, coordinator, review_root: Path | None) -> bool:

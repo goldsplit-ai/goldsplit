@@ -4,8 +4,20 @@ from goldsplit import chain
 from goldsplit.chain.weights import (
     StaleWeightProjectionError, WeightPublicationError, WeightPublicationRecord,
     WeightPublicationResult, _advance, _authority_uids_unchanged, _metagraph_digest,
-    _reveal_round,
+    _rate_limit_until, _reveal_round,
 )
+
+
+def _inclusion_block(subtensor, response):
+    # Decay starts when the chain includes the update. On 2026-12-22 the
+    # pre-sign finalized head preceded both miners' first payments by four blocks.
+    receipt = getattr(response["result"], "extrinsic_receipt", None)
+    block = getattr(receipt, "block_number", None)
+    if block is None and getattr(receipt, "block_hash", None):
+        block = subtensor.substrate.get_block_number(receipt.block_hash)
+    if type(block) is not int or block <= 0:
+        raise WeightPublicationError("accepted weight submission lacks an inclusion block")
+    return block
 
 
 def commit_weight_publication(
@@ -47,6 +59,10 @@ def commit_weight_publication(
                 and live.block < current.confirmed_block + refresh_blocks):
             return WeightPublicationResult(previous.digest, "confirmed", current,
                                            False, False, False, live.block)
+    # The SDK paces submissions by best head. The offer and UIDs stay bound to finality.
+    if subtensor.get_current_block() < _rate_limit_until(subtensor, projection, live):
+        return WeightPublicationResult(projection.digest, "rate_limited", None,
+                                       False, False, False, live.block)
     intent = _advance(journal, current, WeightPublicationRecord(
         projection.digest, "intent", submit_block=live.block,
         retry_after_block=live.block, reason="before_sdk_submission"))
@@ -67,7 +83,7 @@ def commit_weight_publication(
     record = _advance(journal, intent, WeightPublicationRecord(
         projection.digest, "confirmed" if accepted else "released",
         submit_block=live.block, retry_after_block=live.block,
-        confirmed_block=live.block if accepted else 0,
+        confirmed_block=_inclusion_block(subtensor, response) if accepted else 0,
         reveal_round=_reveal_round(response),
         reason="block_inclusion" if accepted else "commit_failed_retry_next_pass"))
     return WeightPublicationResult(projection.digest, record.status, record,

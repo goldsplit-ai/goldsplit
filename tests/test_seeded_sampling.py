@@ -158,3 +158,20 @@ def test_pick_mismatch_grades_tokens_against_the_seeded_pick():
                                    (54, (("pick_mismatch", "0.04"),), "PASS"), (64, (("pick_mismatch", "0.049"),), "FAIL")):
         graded = grade(7, misses, 6, kept=kept)
         assert (graded.decision, graded.lost) == (decision, (("pick_mismatch", f"{(misses - 7) / 1000}"),)), (misses, kept)
+
+
+def test_token_mismatch_sees_the_long_replies_that_a_count_by_reply_hides():
+    from goldsplit.eval import reference_quality as quality
+    from goldsplit.eval.calibration import MetricCalibration
+
+    def prompt(index: int):  # one reply in eight writes 8,000 tokens and keeps a wrong draft every 25 past the first 1,000
+        tokens, late = (8000, 280) if index % 8 == 0 else (300, 0)
+        roll = lambda misses: quality.RolloutQualityEvidence(
+            quality.TeacherNLLEvidence(tokens, str(tokens // 2), "0.5", 0, None, None, misses, "10"))
+        return quality.PromptQualityEvidence(f"{index:064x}", roll(0), roll(late), roll(0), 5, tokens)
+
+    evidence = quality.ReferenceQualityEvidence(_D, _D, _D, tuple(prompt(index) for index in range(1, 129)))
+    by_reply, by_token = (quality._regressions(evidence, MetricCalibration(name, "lower", "0.03", "0.015"))
+                          for name in ("pick_mismatch", "token_mismatch"))
+    assert sum(by_reply) / 128 == pytest.approx(0.035 / 8)
+    assert sum(by_token) / 128 == pytest.approx(280 / (8000 + 7 * 300))

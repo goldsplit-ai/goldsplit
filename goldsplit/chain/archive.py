@@ -949,13 +949,12 @@ def create_validator_archive(
                     "ORDER BY content_hash,publication_digest,publication_root"
                 )
             )
-            evidence_records = tuple(
-                connection.execute(
-                    "SELECT DISTINCT evidence_root,attempt_ref_json "
-                    "FROM settlement_qualifications WHERE evidence_root!='' "
-                    "AND attempt_ref_json!='' ORDER BY evidence_root,attempt_ref_json"
-                )
-            )
+            evidence_records = tuple(connection.execute(
+                "SELECT evidence_root,attempt_ref_json FROM settlement_qualifications "
+                "WHERE evidence_root!='' AND attempt_ref_json!='' "
+                "UNION SELECT json_extract(value,'$.evidence_root'),json_extract(value,'$.attempt_ref') "
+                "FROM metadata WHERE key GLOB 'reward_recovered_attempt:*' ORDER BY 1,2"
+            ))
         finally:
             connection.close()
 

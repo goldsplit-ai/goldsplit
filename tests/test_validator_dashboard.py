@@ -225,7 +225,8 @@ VLLM = "/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/sampler.py"
     # 2026-12-26: a kernel the bundle rewrote crashed, and vLLM's next launch reported it.
     (VLLM, "RuntimeError: an illegal instruction was encountered", "RuntimeError: an illegal instruction was encountered",
      "engine: vllm/v1/worker/sampler.py:7"),
-    (BUNDLE, "ValueError: " + "x" * 5000, "ValueError: " + "x" * 188, "bundle: kernels/layers.py:7"),
+    # A bundle can print a traceback of its own making, with the prompts it was sent in both places.
+    (BUNDLE + "x" * 5000, "ValueError: " + "x" * 5000, "ValueError: " + "x" * 188, "bundle: kernels/layers.py" + "x" * 175),
 ])
 def test_a_crash_shows_its_error_before_the_raw_log_opens(tmp_path, monkeypatch, path, raised, shown, where):
     """The page names the root error at once, not the engine's obituary, and still withholds the log and its source lines."""
@@ -406,7 +407,74 @@ def test_closed_arena_and_distinct_worker_health_without_an_intake(tmp_path, mon
         selected.reset(token)
     reg["worker_readiness"]["arena_id"] = "other"
     (state / "current-registration.json").write_text(json.dumps(reg))
-    assert client.get("/api/health").status_code == 503
+    assert [w["worker_epoch"] for w in client.get("/api/health").json()["workers"]] == ["lane-1"]
+
+
+def test_two_arenas_of_one_intake_show_only_their_own_entries(tmp_path, monkeypatch):
+    """One database and one private folder hold both arenas, and a source answers for the arena it names."""
+    monkeypatch.setenv("GOLDSPLIT_DASH_ENRICH", "0")
+    from fastapi.testclient import TestClient
+    from starlette.datastructures import State
+    from dashboard import app as api, winners
+    from dashboard.snapshot import ARENA_REQUESTS
+    from dashboard.sources import load_sources
+    from tests.test_chain_intake import (
+        _fingerprint, _publish, _qualified_settlement_candidate, _reserve_one, _settlement_plan, _store)
+
+    arenas = ("arena-free", "arena-second")
+    with _store(tmp_path) as store:
+        for index, arena in enumerate(arenas):
+            store.select_arena(arena)
+            passed = _qualified_settlement_candidate(store, index=index, marker=arena, arena_marker=arena)
+        while (lease := store.lease_settlement_cohort(current_block=11)) is not None:
+            store.commit_settlement(lease, *_settlement_plan(store, lease), current_block=11)
+        # The second arena gives one claim back and is grading the same entry on its next one.
+        waiting = _reserve_one(store, index=2, hotkey="miner-waiting").reservation_id
+        _publish(store, waiting, _fingerprint("forward_pass", "forward_pass"), digest="e" * 64, root="/published/w")
+        store._bind_reservation_baseline_segment(waiting, store.evaluation_stack(passed.arena_digest), reason="test")
+        first = store.claim_recoverable_qualification(owner="pair", current_block=10)
+        store._release_recovery(first, current_block=10, reason="pod_stopped")
+        assert store.claim_recoverable_qualification(owner="pair", current_block=10)
+        held = "SELECT reservation_id,hotkey,content_hash FROM reservations", "SELECT lease_id FROM evaluation_leases"
+        marks = {arena: [mark for query in held for row in store._db.execute(
+            f"{query} WHERE competition_arena=?", (arena,)) for mark in row] for arena in arenas}
+    rows = [_source(tmp_path, tmp_path / arena, worker_arena=arena) for arena in arenas]
+    for row in rows:
+        row["paths"].update(db=str(store.path), mission=str(tmp_path))
+
+    def load(*sources):
+        (tmp_path / "sources.json").write_text(json.dumps({"default": arenas[0], "sources": sources}))
+        return load_sources(tmp_path / "sources.json", "", 97, False)
+
+    # The same arena twice, an arena left unnamed, and another intake's database over this private folder.
+    for clash in (dict(rows[1], worker_arena=arenas[0]), {k: v for k, v in rows[1].items() if k != "worker_arena"},
+                  dict(rows[1], paths=dict(rows[1]["paths"], db=str(tmp_path / "other.sqlite3")))):
+        with pytest.raises(ValueError, match="names its own worker_arena"):
+            load(rows[0], clash)
+    default, sources = load(*rows)
+    monkeypatch.setattr(api.app, "state", State({"dashboard_default": default, "dashboard_sources": sources}))
+    monkeypatch.setattr(api, "process_matches", lambda *a: False)
+    walk, walks = winners.reward_comparisons, []
+    monkeypatch.setattr(winners, "reward_comparisons", lambda con: walks.append(con) or walk(con))
+    client = TestClient(api.app)
+    get = lambda path, arena: client.get(f"{path}{'&' if '?' in path else '?'}arena={arena}")  # noqa: E731
+    for arena, other in (arenas, arenas[::-1], arenas):
+        answers = {path: get(path, arena) for path in ARENA_REQUESTS}
+        assert {answer.status_code for answer in answers.values()} == {200}
+        assert not [path for path, answer in answers.items() if any(mark in answer.text for mark in marks[other])]
+        assert all(any(mark in answer.text for answer in answers.values()) for mark in marks[arena])
+        assert answers["/api/overview"].json()["totals"]["active_leases"] == arenas.index(arena)
+    assert len(walks) == 2  # one reward walk an arena, however often a reader changes between them
+    timeline = client.get("/api/arena-events").json()["items"]
+    assert sorted(row["sequence"] for row in timeline) == list(range(6))
+    # Past the eight-hour delay a bundle leaves the shared folder through its own arena alone. The folder planted here
+    # is empty, so the route that reaches it answers 409.
+    for index, arena in enumerate(arenas):
+        _stamp(tmp_path, 10, 1, arena)
+        reservation, _, digest = marks[arena][:3]
+        e2e.private(tmp_path / "private" / digest)
+        assert get(f"/api/submissions/{reservation}/bundle.tar.gz", arena).status_code == 409
+        assert get(f"/api/submissions/{reservation}/bundle.tar.gz", arenas[1 - index]).status_code == 404
 
 
 @pytest.fixture(name="dashboards")
@@ -459,10 +527,10 @@ def _dashboards():
         process.wait(timeout=30)
 
 
-def _stamp(tmp_path: Path, block: int, unix: int) -> None:
+def _stamp(tmp_path: Path, block: int, unix: int, arena: str = "arena-free") -> None:
     """The chain timestamp of ``block``, as the enrichment thread caches it."""
 
-    with sqlite3.connect(tmp_path / "enrichment-arena-free.sqlite3") as cache:
+    with sqlite3.connect(tmp_path / f"enrichment-{arena}.sqlite3") as cache:
         cache.execute("INSERT OR REPLACE INTO block_times VALUES(?, ?)", (block, unix))
 
 

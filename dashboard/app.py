@@ -234,8 +234,6 @@ def worker_status(now: int, *, queue: bool = False) -> dict:
     workers = []
     for i, spool in enumerate(current_spools(value("SPOOL", SPOOL)), 1):
         reg = load_json(spool / "state/current-registration.json")
-        if reg.get("worker_readiness", {}).get("arena_id") != value("WORKER_ARENA", ""):
-            raise HTTPException(503, "Worker registration differs from the selected arena")
         epoch = str(reg.get("worker_epoch") or "")
         row = {"worker": i, "worker_epoch": epoch,
                **worker_heartbeats(spool / "state/heartbeat.json", reg, now)}
@@ -414,8 +412,6 @@ def overview() -> dict[str, Any]:
         JOIN reservations r ON r.reservation_id = sc.reservation_id
         WHERE r.block >= ? GROUP BY sc.status
     """, (cutoff,))}
-    claims = {r["status"]: r["n"] for r in rows(
-        con, "SELECT status, count(*) AS n FROM standing_reward_claims GROUP BY status")}
     active_leases = con.execute(
         "SELECT count(*) FROM evaluation_leases WHERE state='active'").fetchone()[0]
     con.close()
@@ -442,7 +438,6 @@ def overview() -> dict[str, Any]:
             "active_leases": active_leases,
             "crowned": settlement.get("crowned", 0),
             "settlement_held": settlement.get("held", 0),
-            "claims": claims,
         },
         "failure_reasons": fail_reasons,
         "submissions_per_day": [
@@ -541,6 +536,7 @@ def submission_detail(reservation_id: str, response: Response) -> dict[str, Any]
             "status": cand["status"],
             "reason": cand["reason"],
             "speedup_primary": safe_float(primary.get("speedup")),
+            "arena_digest": primary.get("arena_digest", ""),
         }
         detail["settlement"].update(submission_reward_comparison(con, rid, *current_offer(submissions=True)))
     detail["reward_notice"] = reward_exclusion_notice(r["hotkey"], OFFER_PATH, rid)
@@ -784,8 +780,8 @@ def events(limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
         SELECT e.sequence, e.event_type, e.reservation_id, e.target_id, e.event_json,
                (SELECT max(retained_block) FROM settlement_qualifications q WHERE q.reservation_id=e.reservation_id) AS retained_block
         FROM settlement_events e
-        LEFT JOIN reservations r ON r.reservation_id = e.reservation_id
-        WHERE r.reservation_id IS NULL OR r.block >= ?
+        JOIN reservations r ON r.reservation_id = e.reservation_id
+        WHERE r.block >= ?
         ORDER BY e.sequence DESC LIMIT ?
     """, (cutoff, limit))
     con.close()

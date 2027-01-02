@@ -1,6 +1,6 @@
 # Slots, targets, and ABIs
 
-Every Goldsplit contribution targets one registered slot family in the serving engine. Pick the smallest module or scheduler hook enclosing your optimization, declare its target in `manifest.toml`, and match the exact runtime ABI below.
+Every Goldsplit contribution targets one registered slot family in the serving engine. Pick the smallest module or scheduler hook enclosing your optimization, declare its target in `manifest.toml`, and match the exact runtime ABI below. The exception is an [`engine_files` entry](engine-files.md), which has no slots and replaces SGLang's own source files.
 
 ## Master optimization surface
 
@@ -18,7 +18,7 @@ In node addresses, `*` matches exactly one dotted segment (for example `model.la
 
 ## Arena availability
 
-Declare `target`, `mode = "slot"`, and `arena` explicitly in `[competition]`. All four registered targets admit `entry`, `variants`, `prepare`, `cuda_sources`, and `rebuild:build_cuda_ext` ([target_catalog.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py)).
+Declare `target`, `mode = "slot"`, and `arena` explicitly in `[competition]`. All four targets in the table admit `entry`, `variants`, `prepare`, `cuda_sources`, and `rebuild:build_cuda_ext` ([target_catalog.py](https://github.com/goldsplit-ai/goldsplit/blob/main/goldsplit/target_catalog.py)).
 
 !!! warning "Scheduler-only intake gate"
     An `engine` or `engine_weights` submission that claims **only** unaudited scheduler slots (`queue_order`, `batch_policy`, `sglang.*`) on a stock baseline (no crowned `forward_pass` or `prefix_cache`) parks as `target_unavailable:<target>` (for example `target_unavailable:engine` or `target_unavailable:engine_weights`) without spending your hotkey. Pair scheduler policies with a model node or `tree_cache`, as in the Qwen4 combined control.
@@ -28,6 +28,7 @@ Declare `target`, `mode = "slot"`, and `arena` explicitly in `[competition]`. Al
 Use the active arena's exact development kit, model revision, and container image — checks against a different arena do not prove live node coverage:
 
 - **Qwen4 35B on 1x H100 (vLLM, `engine`):** [Qwen4 on a single H100](examples.md#qwen4-on-a-single-h100) and [examples/arena_inputs/qwen435b](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/qwen435b). Combines disjoint `model.layers.*` (incl. MTP draft `model.layers.40.mlp`), `logits_processor`, `tree_cache`, `queue_order`, and `batch_policy`.
+- **DeepSeek V4.1 Flash 1214 on 8x B300 (SGLang, `engine_files`):** [examples/arena_inputs/dsv41flash](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/dsv41flash), which takes [changed SGLang files](engine-files.md) and no slots. It is a development kit until [dash.goldsplit.ai](https://dash.goldsplit.ai) shows the arena.
 - **Inkling 2 Mini (SGLang):** [examples/arena_inputs/inkling2mini](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/inkling2mini).
 - **Kimi K3.1 Pro (vLLM):** [examples/arena_inputs/kimik31pro](https://github.com/goldsplit-ai/goldsplit/tree/main/examples/arena_inputs/kimik31pro).
 

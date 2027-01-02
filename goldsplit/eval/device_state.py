@@ -986,7 +986,7 @@ class DeviceStateGuard:
         engine_gpu_ids: tuple[int, ...] | None = None,
     ) -> tuple[bool, str]:
         violations: list[str] = []
-        occupied = set(engine_gpu_ids or self.policy.physical_gpu_ids)
+        occupied = set(self.policy.physical_gpu_ids if engine_gpu_ids is None else engine_gpu_ids)
         process_gpu_ids = {item.physical_id for item in processes}
         if self.policy.active_require_process_on_every_gpu:
             missing = occupied - process_gpu_ids
@@ -1176,6 +1176,7 @@ class DeviceStateGuard:
         wait_for_release: Callable[[float], bool] | None = None,
         cancel: Callable[[], bool] | None = None,
         engine_gpu_ids: tuple[int, ...] | None = None,
+        idle_gpus: bool = False,
     ) -> DeviceStateActiveReceipt:
         """Poll until consecutive active-envelope samples permit timed work.
 
@@ -1195,6 +1196,8 @@ class DeviceStateGuard:
 
         ``engine_gpu_ids`` names the selected GPUs a lifetime's engine occupies when
         it runs on fewer than all of them; telemetry and the receipt cover only those.
+        ``idle_gpus`` is for an engine that places its own ranks: GPUs without a
+        process may be idle and the others may stay busy, at its own cost in speed.
         """
 
         if not isinstance(launch_id, str) or _LABEL.fullmatch(launch_id) is None:
@@ -1396,12 +1399,13 @@ class DeviceStateGuard:
                     )
                 continue
             idle, idle_reason = self._idle_verdict(telemetry, processes)
+            occupied = tuple({row.physical_id for row in processes}) if idle_gpus else engine_gpu_ids
             active_passed, active_reason = self._active_envelope_verdict(
-                telemetry, processes, engine_gpu_ids
+                telemetry, processes, occupied
             )
             post_release = release is not None and released
-            if post_release:
-                passed, reason = self._ready_envelope_verdict(telemetry, processes, engine_gpu_ids)
+            if post_release and not idle_gpus:
+                passed, reason = self._ready_envelope_verdict(telemetry, processes, occupied)
             else:
                 passed, reason = active_passed, active_reason
             samples.append(

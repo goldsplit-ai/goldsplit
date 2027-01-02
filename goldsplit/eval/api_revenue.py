@@ -72,7 +72,7 @@ def turn_list_value(record, prices: ApiPriceTable) -> float:
     ) / 1e6
 
 
-def _percentile(values: Sequence[float], q: float) -> float:
+def percentile(values: Sequence[float], q: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, max(0, int(q * (len(ordered) - 1))))]
 
@@ -82,7 +82,7 @@ def decode_p10(reads: Sequence[object]) -> float:
     rates = [rate for read in reads for r in read.records if (rate := r.decode_tps) is not None]
     if not rates:
         raise ValueError("reads hold no turn with a per-user decode rate")
-    return _percentile(rates, 0.10)
+    return percentile(rates, 0.10)
 
 
 def ttft_p95_s(reads: Sequence[object]) -> float:
@@ -90,7 +90,7 @@ def ttft_p95_s(reads: Sequence[object]) -> float:
     ttfts = [r.ttft_s for read in reads for r in read.records]
     if not ttfts:
         raise ValueError("reads hold no turn records")
-    return _percentile(ttfts, 0.95)
+    return percentile(ttfts, 0.95)
 
 
 def itl_p99_s(reads: Sequence[object]) -> float | None:
@@ -103,7 +103,7 @@ def itl_p99_s(reads: Sequence[object]) -> float | None:
     ]
     if not gaps:
         return None
-    return _percentile(gaps, 0.99)
+    return percentile(gaps, 0.99)
 
 
 def effective_revenue_summary(records: Sequence[object], duration_s: float, prices: ApiPriceTable) -> float:
@@ -125,6 +125,7 @@ __all__ = [
     "decode_p10",
     "effective_revenue_summary",
     "itl_p99_s",
+    "percentile",
     "ttft_p95_s",
     "turn_list_value",
 ]

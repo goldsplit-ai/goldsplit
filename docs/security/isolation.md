@@ -85,7 +85,9 @@ warm content-addressed entries.
   rejecting symlinks, binaries, and `.patch`/`.diff` files. `cutlass.cute.compile(...)`
   is admitted only through a single plain absolute `cutlass.cute` import alias with no
   string/bytes arguments, shadowing, or `builtins` import (`dsl_jit_policy.py`). Declared
-  `.cu`/`.cuh` files use the isolated build tier rather than Python AST scanning.
+  `.cu`/`.cuh` files use the isolated build tier rather than Python AST scanning. An
+  [`engine_files` entry](../miner-guide/engine-files.md) is not scanned. Intake reads its
+  files as text without importing them, and only its container limits what they do.
 
 ## Host authority, leases, and failure behavior
 

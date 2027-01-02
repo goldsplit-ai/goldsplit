@@ -24,7 +24,7 @@ Qualification grades each bundle on its slower candidate boot (`c`, the Policy
 stock reference). To earn credit, a proposal must pass speed, eager Audit Role A,
 and Pristine T quality, **and** clear the marginal reward bar:
 
-- **1.5% marginal bar (`c >= 1.015 * q`):** `q` is `1.0` for the first rewarded
+- **1.5% marginal bar (`c >= 1.015 * q`), unless the arena's page names another:** `q` is `1.0` for the first rewarded
   PASS in a reward group (`arena` + incumbent stack) or the highest settled
   speedup `c` among earlier rewarded PASSes in that group.
 - **Finalized arrival order:** On-chain finalized submission order sets

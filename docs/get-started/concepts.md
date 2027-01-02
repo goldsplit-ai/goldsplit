@@ -26,9 +26,11 @@ unrouted calls execute stock runtime code.
 | `prefix_cache` | `tree_cache` (`KVCacheManager` on vLLM; `BasePrefixCache` on SGLang) | vLLM, SGLang |
 | `engine` | All `forward_pass` and `prefix_cache` slots, plus `queue_order`, `batch_policy` (vLLM), and `sglang.*` (SGLang) | vLLM, SGLang |
 | `engine_weights` | All `engine` slots plus `weights` (bundle-supplied weight tensors) | SGLang (weights refused on vLLM) |
+| `engine_files` | None; the entry replaces SGLang's own source files and launch settings | SGLang |
 
 See [Slots, targets & ABIs](../miner-guide/slots.md) for exact slot signatures,
-runtime differences, and scheduler-slot pairing rules.
+runtime differences, and scheduler-slot pairing rules, and
+[Engine file entries](../miner-guide/engine-files.md) for the one target without slots.
 
 ## Proposal lifecycle
 

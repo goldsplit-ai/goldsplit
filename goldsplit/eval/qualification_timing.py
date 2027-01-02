@@ -27,7 +27,7 @@ class QualificationTimingWitness:
 
     policy_digest: str
     speed_evidence_digest: str
-    audit_evidence_digest: str
+    audit_evidence_digest: str | None  # null for a target that is not audited, whose audit then took no time
     reference_session_digest: str
     max_qualification_seconds: int
     speed_started_monotonic_s: float
@@ -42,12 +42,9 @@ class QualificationTimingWitness:
     def __post_init__(self) -> None:
         from goldsplit.eval.qualification_runner import QualificationRunnerError
 
-        for name in (
-            "policy_digest",
-            "speed_evidence_digest",
-            "audit_evidence_digest",
-            "reference_session_digest",
-        ):
+        audited = self.audit_evidence_digest is not None
+        for name in ("policy_digest", "speed_evidence_digest", "reference_session_digest",
+                     *(("audit_evidence_digest",) if audited else ())):
             object.__setattr__(
                 self, name, require_sha256_hex(getattr(self, name), field=name)
             )
@@ -74,8 +71,8 @@ class QualificationTimingWitness:
                 < self.speed_completed_monotonic_s
                 and (bool(domains) and domains[0] != domains[1]
                      or self.speed_completed_monotonic_s <= self.audit_started_monotonic_s)
-                and self.audit_started_monotonic_s
-                < self.audit_completed_monotonic_s
+                and (self.audit_started_monotonic_s < self.audit_completed_monotonic_s if audited
+                     else self.audit_started_monotonic_s == self.audit_completed_monotonic_s)
                 # A pair lane's T runs beside the audit (2026-11-05); the budget charges the overlap twice.
                 and (bool(domains) and domains[1] != domains[2]
                      or self.audit_started_monotonic_s <= self.t_started_monotonic_s

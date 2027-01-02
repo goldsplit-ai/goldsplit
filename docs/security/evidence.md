@@ -70,7 +70,9 @@ re-running the causal grader.
   `SIGQUIT` unwinds through the rank-receipt reporter (at launch and after running-phase
   signal-handler installation) before teardown. On vLLM, teardown reaps `EngineCore` and
   TP workers directly by PID. Only a candidate-owned failure receipt attributes candidate
-  `FAIL`; missing receipts or generic exits remain `NO_DECISION`.
+  `FAIL`; missing receipts or generic exits remain `NO_DECISION`. An `engine_files` entry
+  writes no receipts, and it is charged when one of
+  [its own servers exits](../validator-guide/engine-files.md#whose-failure-it-is).
 
 ## Regrading and failure treatment
 

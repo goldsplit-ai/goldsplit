@@ -48,6 +48,13 @@ validator-published reference):
 | Similar Python control-flow skeleton, different authoritative identities | **Advisory only** | Structural AST similarity (identifiers/constants blanked) is non-dispositive; CUDA identifier renames also evade it |
 | Both materialized engines include the same validator incumbent | **No match** | Incumbent bytes sit outside submitted-delta scope |
 
+An `engine_files` entry is compared whole, file by file and by path. It is a copy when every
+file matches after the same normalization, whatever its `serve.json` says. An entry that is
+only a `serve.json` is compared by that. For text other than Python and C-family sources the
+normalization only collapses whitespace. The containment row
+does not apply to it. An entry that carries a winner's files and changes or adds code is the
+next step after that winner, and nothing keeps its per-file fingerprints.
+
 Copy reconciliation compares across distinct hotkeys idempotently: if an earlier
 fingerprint lands after a restart window, a later unresolved or even qualified copy is
 demoted before settlement. Copy disposition never crowns the earlier proposal and does

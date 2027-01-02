@@ -174,9 +174,7 @@ def resident_audit_session_plan_digest(plan: SessionExecutionPlan) -> str:
     payload = {
             "audit_policy": plan.audit_policy.digest,
             "conditioning_count": plan.conditioning_count,
-            "discovery_overlay_identity": (
-                plan.expected_discovery_overlay_identity_digest
-            ),
+            "discovery_overlay_identity": None,  # retired; it stays so that retained audit plans keep their digest
             "engine_config": plan.expected_engine_config_digest,
             "launch": plan.launch_digest,
             "max_new_tokens": plan.max_new_tokens,
@@ -302,8 +300,6 @@ class ResidentAuditExecutionAuthority:
                 frozenset({"launch_digest", "engine_config_digest"}),
             )
             or eager.temperature != charged.temperature
-            or eager.expected_discovery_overlay_identity_digest
-            != charged.expected_discovery_overlay_identity_digest
         ):
             raise ResidentAuditAuthorityError(
                 "eager audit drifted outside graph mode and audit workload"

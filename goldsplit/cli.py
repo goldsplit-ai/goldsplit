@@ -793,7 +793,7 @@ def _cmd_follow_weights_once(
     )
     if result.refresh_due:
         return 3
-    return 0 if result.status in {"dry_run", "confirmed", "released"} else 2
+    return 0 if result.status in {"dry_run", "confirmed", "released", "rate_limited"} else 2
 
 
 def cmd_follow_weights(args: argparse.Namespace) -> int:
@@ -1482,11 +1482,13 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    from goldsplit import entry_weights
+    from goldsplit import engine_files, entry_weights
     from goldsplit.sandbox import scan_compilability_path, scan_tree
 
     m = load_manifest(args.bundle)
     print(f"bundle: {m.bundle_id}  abi: {m.abi_version}  ops: {len(m.ops)}")
+    if not m.ops:
+        return engine_files.scan(Path(args.bundle))
     rc = 0
     for op in m.ops:
         src = resolve_source(args.bundle, op)
@@ -1510,10 +1512,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         else:
             status = "BROKEN KERNEL"
         print(f"  [{status}] {op.slot} <- {op.source}")
-        for v in result.violations:
-            print(f"      {v}")
-            rc = 2
-        for v in build.violations:
+        for v in (*result.violations, *build.violations):
             print(f"      {v}")
             rc = 2
     # Recursive guard: catch a vendored/extra .py the per-op (entry-only) scan misses, and

@@ -21,7 +21,9 @@ from pathlib import Path
 from goldsplit.eval.api_revenue import ApiPriceTable, decode_p10, itl_p99_s, ttft_p95_s
 from goldsplit.eval.continuation_codec import ContinuationCodec
 from goldsplit.eval.scoring import CrossoverRuntimeError, SpeedupVerdict, marginal_workload_digest
-from goldsplit.eval.service_capacity import LoadRead, ServiceContract, ServiceVerdict, TurnRecord, fixed_work_rate
+from goldsplit.eval.service_capacity import (
+    LoadRead, ServiceContract, ServiceVerdict, SpeedBar, TurnRecord, bar_breach, bar_point, fixed_work_rate,
+)
 from goldsplit.eval.speed_verdict import SpeedStageDecision
 from goldsplit.stack_identity import canonical_digest, canonical_json_bytes
 
@@ -31,6 +33,7 @@ _COMPACT_AFTER_BYTES = 32 << 20
 REFERENCE_DOMAIN = "goldsplit.qualification.stock-reference"
 REFERENCE_SCHEMA = "goldsplit.qualification.stock-reference.v1"
 _REFERENCE_BYTES = 1 << 30
+_BAR = ("bar_tps", "bar_reply_tokens", "bar_wait_s", "bar_p10_share")
 
 
 @dataclass(frozen=True)
@@ -62,11 +65,16 @@ class GoodputPolicy:
     itl_bound_s: float = 0.0
     decode_p10_floors: tuple[tuple[int, float], ...] = ()
     drain_ratio: float = 0.0
+    bar_tps: float = 0.0
+    bar_reply_tokens: float = 0.0
+    bar_wait_s: float = 0.0
+    bar_p10_share: float = 0.0
 
     def __post_init__(self):
+        bar = tuple(getattr(self, name) for name in _BAR)
         values = (self.required, self.null_noise, self.attainment_tolerance, self.attainment_margin,
                   self.boot_noise, self.futility_margin, self.load_margin, self.steady_span,
-                  self.bar_futility, self.cold_span, self.itl_bound_s, self.drain_ratio)
+                  self.bar_futility, self.cold_span, self.itl_bound_s, self.drain_ratio, *bar)
         floors, p10_floors = self.decode_floors, self.decode_p10_floors
         if (type(self.contract) is not ServiceContract
             or type(self.api_prices) is not ApiPriceTable
@@ -80,6 +88,8 @@ class GoodputPolicy:
             or self.cold_span not in (0, 1) or (self.cold_span and not self.steady_span)
             or not 0 <= self.drain_ratio <= 1 or (self.drain_ratio and (not self.cold_span or self.api_prices.input_per_m))
             or self.itl_bound_s < 0
+            or any(bar) and (min(bar) <= 0 or self.bar_p10_share > 1 or not self.steady_span or self.cold_span
+                             or self.load_margin or self.decode_floors or self.decode_p10_floors)
             or type(floors) is not tuple
             or type(p10_floors) is not tuple
             or any(type(row) is not tuple or len(row) != 2 or type(row[0]) is not int or row[0] < 1
@@ -97,8 +107,15 @@ class GoodputPolicy:
             if name not in ("contract", "decode_floors", "decode_p10_floors", "api_prices"):
                 object.__setattr__(self, name, float(getattr(self, name)))
 
+    @property
+    def speed_bar(self) -> SpeedBar | None:
+        """The per-user speed a load ladder is scored at, or None where every sealed load is scored."""
+        return SpeedBar(*(getattr(self, name) for name in _BAR)) if self.bar_tps else None
+
     def floors(self, loads) -> dict[int, float]:
-        """Each replayed load's per-user decode p50 floor."""
+        """Each replayed load's per-user decode p50 floor; none under a speed bar, which replaces them."""
+        if self.bar_tps:
+            return {}
         floors = dict(self.decode_floors) or dict.fromkeys(loads, self.contract.decode_floor_tps)
         if set(floors) != set(loads):
             raise ValueError("sealed decode floors name other loads than the replay")
@@ -125,7 +142,7 @@ class GoodputPolicy:
                 **{key: format(getattr(self, key), ".17g") for key in self.__dataclass_fields__
                    if key not in ("contract", "decode_floors", "decode_p10_floors", "api_prices")
                    and (key not in ("futility_margin", "load_margin", "steady_span",
-                                    "bar_futility", "cold_span", "itl_bound_s", "drain_ratio") or getattr(self, key))},
+                                    "bar_futility", "cold_span", "itl_bound_s", "drain_ratio", *_BAR) or getattr(self, key))},
                 **({"decode_floors": {str(load): format(floor, ".17g") for load, floor in self.decode_floors}}
                    if self.decode_floors else {}),
                 **({"decode_p10_floors": {str(load): format(floor, ".17g") for load, floor in self.decode_p10_floors}}
@@ -137,7 +154,7 @@ class GoodputPolicy:
         fields = set(cls.__dataclass_fields__)
         for optional in ("futility_margin", "decode_floors", "load_margin",
                          "steady_span", "bar_futility", "cold_span", "itl_bound_s",
-                         "decode_p10_floors", "drain_ratio"):
+                         "decode_p10_floors", "drain_ratio", *_BAR):
             if type(value) is dict and optional not in value:
                 fields -= {optional}
         if (type(value) is not dict or set(value) != fields or type(value["contract"]) is not dict
@@ -224,7 +241,7 @@ class GoodputReadSet:
             load_margin=policy.load_margin, steady_span=policy.steady_span, cold_span=bool(policy.cold_span),
             futility_bar=float(self.payment_bar) if policy.bar_futility and self.payment_bar else 1.0,
             prices=policy.api_prices, itl_bound_s=policy.itl_bound_s,
-            decode_p10_floors=policy.p10_floors(self.loads), drain_ratio=policy.drain_ratio,
+            decode_p10_floors=policy.p10_floors(self.loads), drain_ratio=policy.drain_ratio, speed_bar=policy.speed_bar,
         )
         if type(result) is not ServiceVerdict or not math.isfinite(result.ratio) or result.ratio <= 0:
             raise ValueError("service scorer returned another policy or result type")
@@ -280,6 +297,7 @@ class GoodputReadSet:
 def _boot(executor, arm, lane, model_mount, *, prefix, deadline):
     """Run one engine lifetime's sealed windows."""
     from goldsplit.eval.agent_replay import run_replay
+    from goldsplit.eval.oci_outer_session import OuterSessionOverrunError, OuterSessionTimeoutError
 
     replay = replace(arm.session_plan.replay, arm=prefix, lane=lane,
                      output_directory=arm.session_plan.replay.output_directory / prefix)
@@ -289,8 +307,6 @@ def _boot(executor, arm, lane, model_mount, *, prefix, deadline):
     def drive(controller):
         gc.collect()
         gc.freeze()
-        for _ in range(session_plan.warmup_count):
-            controller.execute_next()
         held["directory"] = replay.output_directory / controller.session_id
         read_plan = replace(replay, output_directory=held["directory"])
 
@@ -299,11 +315,16 @@ def _boot(executor, arm, lane, model_mount, *, prefix, deadline):
             return await asyncio.wait_for(task, timeout=read_plan.max_work_seconds or None)
 
         try:
+            for _ in range(session_plan.warmup_count):
+                controller.execute_next()
             asyncio.run(bounded_replay())
+        except OuterSessionTimeoutError:
+            raise OuterSessionOverrunError(
+                "the stage's time for both boots ran out" if controller.clock() >= controller.deadline else
+                f"a request had no answer after {controller.batch_timeout_s:g} s") from None
         except asyncio.TimeoutError:
-            from goldsplit.eval.oci_outer_session import OuterSessionTimeoutError
-
-            raise OuterSessionTimeoutError("replay exceeded its sealed work bound") from None
+            raise OuterSessionOverrunError(
+                f"the replay was not finished after its sealed {read_plan.max_work_seconds} s") from None
         return controller.finish(require_all=False)
 
     execution = executor.execute_opened(arm.launch, arm.binding, model_mount, session_plan,
@@ -336,6 +357,8 @@ def _reference_arm(plan, origin):
     """Keep imported stock launches unchanged and compare their measured envelope."""
     if not origin:
         return plan.baseline
+    if plan.baseline.session_plan.engine_files:  # an entry answers for its servers only where stock's have served
+        raise CrossoverRuntimeError("an 'engine_files' arena boots stock itself and cannot import a stock reference")
     from goldsplit.eval.qualification_worker_checkpoint import restore_speed_arm
 
     row = json.loads(origin)
@@ -351,7 +374,7 @@ def _reference_arm(plan, origin):
         # Floors, the window's scored span, where it starts and the first-lifetime bar only grade the retained
         # records; the stock measurement is unchanged.
         policy["goodput"] = {key: value for key, value in policy["goodput"].items()
-                             if key not in ("decode_floors", "steady_span", "bar_futility", "cold_span")}
+                             if key not in ("decode_floors", "steady_span", "bar_futility", "cold_span", *_BAR)}
     if old != new:
         raise CrossoverRuntimeError("stock reference import changed its scoring policy")
     arm = restore_speed_arm(plan.baseline, row["arm"])
@@ -412,6 +435,15 @@ def open_reference(plan, *, executor, model_mount, evidence_root, deadline):
     from goldsplit.eval.service_capacity import decode_p50
 
     loads = plan.baseline.session_plan.replay.loads
+    if (bar := plan.policy.goodput.speed_bar) is not None:
+        work = {load: plan.baseline.session_plan.replay.work_at(load) for load in loads}
+        for row in executions:
+            point = bar_point(row.session.replay_reads, work, plan.policy.goodput.steady_span,
+                              plan.policy.goodput.api_prices, bar, plan.policy.goodput.itl_bound_s)
+            if (reason := bar_breach([point], bar, plan.policy.goodput.itl_bound_s)) or point.loads[0] == point.loads[1]:
+                raise CrossoverRuntimeError(
+                    f"the arena's loads are mis-sealed: stock {reason or 'still meets every limit at the heaviest load'}")
+        return executions
     for load, floor in plan.policy.goodput.floors(loads).items():
         load_reads = tuple(read for row in executions for read in row.session.replay_reads if read.load == load)
         stock = decode_p50(load_reads)

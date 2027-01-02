@@ -493,14 +493,13 @@ def build_weight_projection(
         policy, context, **inputs,
     )
     store._bind_emissions_policy(policy)
-    evidence = tuple(
-        sorted(
-            {
-                claim.retained_evidence_digest
-                for claim in (*standing, *earning)
-            }
-        )
+    recovered = store._db.execute(
+        "SELECT value FROM metadata WHERE key GLOB 'reward_recovered_attempt:*'"
     )
+    evidence = tuple(sorted(
+        {claim.retained_evidence_digest for claim in (*standing, *earning)}
+        | {json.loads(row[0])["attempt_ref"]["sha256"] for row in recovered}
+    ))
     policy_digest = policy.digest
     if grandfathered:
         boundary_digest = canonical_digest("goldsplit.operator.reward-grandfathering.v1", grandfathered)

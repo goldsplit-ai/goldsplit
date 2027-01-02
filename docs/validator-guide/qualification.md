@@ -93,6 +93,9 @@ Native extensions compile inside a GPU-free, no-egress **prebuild** OCI containe
 any GPU runtime container starts. Both runtimes share one request-addressed host pipe
 exchange with no HTTP listener or container network access: ordinary generation requests
 may overlap and complete out of order while conditioning and eager audits stay serial.
+An `engine_files` entry has nothing to prebuild. Its servers run in a container of their
+own, and the session worker reaches them over loopback HTTP from a second one
+([Engine file lifetimes](engine-files.md)).
 
 === "vLLM"
 
@@ -131,6 +134,8 @@ runs `gc.freeze` so every engine lifetime begins from an identical host heap.
 | `load_sessions` | Maps concurrency `L` to resident sessions `S >= L` using disjoint consecutive slices so no prefix repeats across loads |
 | `pause_order`, `pause_load` | Orders freed slots by trace `think_time` without sleeps; `pause_load` varies in-flight count from the trace timeline |
 | `feedback_turns` | Appends actual generated output tokens into turn `t + 1` so finish-time cache shortcuts cannot skip continuations |
+| `seed_turns` | Makes every session's first turn an untimed one-token seed. The last seed ends before any timed turn leaves, and the next turn goes to the GPU with the fewest open requests |
+| `salt_at` *(in a trace's opening turn)* | Position where 16 tokens picked at run time go in, so an engine can't have read the conversation beforehand; the reference rebuilds them from the retained nonce |
 | `max_work_seconds` | Bounds each boot's replay work; expiry aborts without grading partial work |
 
 Conditioning runs first (`<= load` per batch, 16 output tokens). Each timed window opens
@@ -167,6 +172,9 @@ and green:
 | **Audit Role A** | Exact slot x TP-rank/PID matrix with 0 violations ([Audit outcomes](fidelity.md#audit-outcomes)) | `FAIL` (`slot_audit_failed`) | `NO_DECISION` (`audit_not_covered`) |
 | **Pristine T** | Passes all calibrated quality metrics ([Quality decisions](fidelity.md#quality-decisions)) | `FAIL` (`quality_regression`) | `NO_DECISION` on stock drift or missing evidence |
 | **Stack identity** | Report matches frozen incumbent, target, delta, and materialized tree digests | — | `NO_DECISION` (never converts to `FAIL`) |
+
+An `engine_files` entry has no dispatcher receipts and no Audit Role A, and the other
+four products decide it ([What it leaves out](engine-files.md#what-it-leaves-out)).
 
 Report schema `goldsplit.qualification.candidate-report.v3` has no offline graph stage.
 CUDA-graph proof combines three products: timed dispatcher receipts prove execution
@@ -237,6 +245,10 @@ retired `lane.baseline_devices` are rejected).
   completed ones, excluding downtime from budgets. Changed code, image, model, workload,
   or grading rules trigger `checkpoint_computation_changed` before GPU launch, retiring
   the checkpoint to `checkpoints/retired/` and restarting with zero retry charge.
+  If the validator cannot reopen a restored qualification, preserve the signed response
+  and CPU checkpoint. A `qualification_runner` error without a report parks that request
+  across restarts. Verify the index and bytes on every replacement lane before releasing
+  the old worker. The original attempt number identifies the saved work.
 - **Crowned parents (`parent_entries`):** After a crown, re-render the operator packet
   with `python scripts/arena/render_operator.py --crown-db /path/to/intake.sqlite3
   --quality-controls ...` so candidates assemble on crowned parents while the stock

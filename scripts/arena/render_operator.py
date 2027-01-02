@@ -47,12 +47,17 @@ KEYS = {"schema", "arena_id", "slug", "model_profile_key", "tensor_parallel_size
 # cold_span: true starts each load's steady span at the host's cold-round release, sealed with steady_span;
 # quality_every_load: true draws the quality controls from every load's first window, not only the top load's;
 # pause_load: true lets the requests in flight follow the trace's recorded pauses around each load (with pause_order);
-# target: the one target the prompt authority registers, engine_weights where entries may carry weights, else absent.
+# target: the one target the prompt authority registers, engine_weights where entries may carry weights, engine_files
+# where they replace SGLang's own files, else absent.
 OPTIONAL_KEYS = {"decode_floors", "decode_p10_floors", "replay_windows", "audit_row_floor_ppm", "load_margin",
                  "replay_warm_windows", "steady_span", "quality", "speed_policy_version", "bar_futility",
                  "pause_order", "audit_sample_rate_ppm", "audit_max_new_tokens", "cold_span", "quality_every_load",
                  "flush_each_load", "load_sessions", "feedback_turns", "itl_bound_s", "api_prices",
-                 "service_contract", "temperature", "pause_load", "replay_max_work_seconds", "target", "drain_ratio"}
+                 "service_contract", "temperature", "pause_load", "replay_max_work_seconds", "target", "drain_ratio",
+                 "seed_turns", "speed_bar"}
+# speed_bar: the per-user speed the loads are scored at and the limits that hold with it, with seed_turns, replacing
+# the decode floors; seed_turns: true makes every session's first turn an untimed one-token seed.
+SPEED_BAR = ("bar_tps", "bar_reply_tokens", "bar_wait_s", "bar_p10_share")
 # architecture and topology_class: the GPU's sm target and NVLink class the deployment profile seals (sm103 and
 # nvlink-sxm6 on the B300 pods, sm90 and nvlink-sxm5 on H200).
 NODE_KEYS = {"name", "scheduler_starts", "helper_starts", "client_cpus", "architecture", "topology_class"}
@@ -123,7 +128,12 @@ def load_operator(path: Path) -> dict:
                          "list) are positive integers")
     if "replay_max_work_seconds" in operator and operator["replay_max_work_seconds"] > 7200:
         raise SystemExit(f"{path}: replay_max_work_seconds is at most 7200")
-    floors = operator.get("decode_floors", {})
+    bar = operator.get("speed_bar", {})
+    if bar and (set(bar) != set(SPEED_BAR) or operator.get("seed_turns") is not True or "steady_span" not in operator
+                or not all(re.fullmatch(r"0\.[0-9]*[1-9]|[1-9][0-9]*(\.[0-9]*[1-9])?", str(value)) for value in bar.values())
+                or operator.keys() & {"decode_floors", "decode_p10_floors", "cold_span", "load_margin"}):
+        raise SystemExit(f"{path}: speed_bar carries {', '.join(SPEED_BAR)}, sealed with seed_turns and steady_span and no floors")
+    floors = operator.get("decode_floors", {}) or ({str(load): "1" for load in loads} if bar else {})
     if not floors and operator.keys() & {"decode_p10_floors", "itl_bound_s", "api_prices"}:
         raise SystemExit(f"{path}: pricing and latency controls require decode_floors")
     if (sorted(floors) != (sorted(map(str, loads)) if floors or len(loads) > 1 else [])
@@ -146,7 +156,7 @@ def load_operator(path: Path) -> dict:
         or operator.get("api_prices", {}).get("input_per_m") != "0"
     ):
         raise SystemExit(f"{path}: drain_ratio requires one cold output-only pass and a floor in (0, 1]")
-    for flag in ("quality_every_load", "flush_each_load", "feedback_turns", "pause_load"):
+    for flag in ("quality_every_load", "flush_each_load", "feedback_turns", "pause_load", "seed_turns"):
         if flag in operator and operator[flag] is not True:
             raise SystemExit(f"{path}: {flag} is true when present")
     if "load_sessions" in operator:
@@ -184,8 +194,8 @@ def load_operator(path: Path) -> dict:
         raise SystemExit(f"{path}: speed_policy_version must be 24 or 25")
     if "temperature" in operator and (type(operator["temperature"]) is not int or operator["temperature"] not in (0, 1)):
         raise SystemExit(f"{path}: temperature must be 0 or 1")
-    if operator.get("target", "engine_weights") != "engine_weights":
-        raise SystemExit(f"{path}: target is engine_weights, absent at the engine default")
+    if operator.get("target", "engine_weights") not in ("engine_files", "engine_weights"):
+        raise SystemExit(f"{path}: target is engine_files or engine_weights, absent at the engine default")
     starts, helpers = operator["node"]["scheduler_starts"], operator["node"]["helper_starts"]
     if len(helpers) != len(starts) or not all(type(c) is int for c in (*starts, *helpers)):
         raise SystemExit(f"{path}: helper_starts names one helper vCPU per scheduler start, in GPU order")
@@ -262,7 +272,7 @@ def archive(output: Path, root: Path, members: list[Path]) -> None:
     output.chmod(0o600)
 
 
-def render_quality(packet: Path, policy: dict, receipt: Path, slice_digest: str) -> None:
+def render_quality(packet: Path, policy: dict, receipt: Path, slice_digest: str, max_noise: str = "0.02") -> None:
     """Replace the retained synthetic calibration with the measured controls consumed by this commission."""
     import pprint
 
@@ -278,7 +288,7 @@ def render_quality(packet: Path, policy: dict, receipt: Path, slice_digest: str)
     begin = text.index("def _threshold(context):")
     end = text.index("def _seal_calibration_from_durable()", begin)
     loader = (TEMPLATES / "quality_controls.py.tmpl").read_text().replace(
-        "@CONTROL_RECEIPT@", pprint.pformat(controls, sort_dicts=True))
+        "@CONTROL_RECEIPT@", pprint.pformat(controls, sort_dicts=True)).replace("@MAX_NOISE@", max_noise)
     text = text[:begin] + loader + "\n\n" + text[end:]
     before = '"source": "bootstrap-calibration-seed"'
     if text.count(before) != 1:
@@ -373,7 +383,8 @@ def main() -> None:
     if not re.fullmatch(r"[0-9a-f]{64}", slice_digest):
         raise SystemExit(f"{args.slice_manifest}: sha256_of_named_files is not a sha256 digest")
     if args.quality_controls:
-        render_quality(inputs / "commission-inputs/packet", operator["quality"], args.quality_controls, slice_digest)
+        render_quality(inputs / "commission-inputs/packet", operator["quality"], args.quality_controls, slice_digest,
+                       "0.05" if "speed_bar" in operator else "0.02")
     capabilities = inputs / "commission-inputs/packet/qualification_capabilities.py"
     text = capabilities.read_text()
     if parent is not None:
@@ -390,9 +401,10 @@ def main() -> None:
                 (r'(?P<indent>[ \t]*)"audit_control_delta_digests": \[(?:\s*"[0-9a-f]{64}",)*\s*\]', controls)]
     if "replay_max_work_seconds" in operator:  # one boot's whole replay, at most 7,200 (agent_replay)
         rewrites.append((r'"max_work_seconds": \d+', lambda _: f'"max_work_seconds": {operator["replay_max_work_seconds"]}'))
-    if "decode_floors" in operator:  # keywords of the packet's GOODPUT_POLICY = GoodputPolicy(...)
-        floors = ", ".join(f"({load}, {operator['decode_floors'][load]})" for load in sorted(operator["decode_floors"], key=int))
-        margin = f', load_margin={operator["load_margin"]}' if "load_margin" in operator else ""
+    if operator.keys() & {"decode_floors", "speed_bar"}:  # keywords of the packet's GOODPUT_POLICY = GoodputPolicy(...)
+        floors = "".join(f"({load}, {operator['decode_floors'][load]}), " for load in sorted(operator.get("decode_floors", ()), key=int)).rstrip()
+        margin = "".join(f", {key}={value}" for key, value in operator.get("speed_bar", {}).items())
+        margin += f', load_margin={operator["load_margin"]}' if "load_margin" in operator else ""
         margin += f', steady_span={operator["steady_span"]}' if "steady_span" in operator else ""
         margin += ", bar_futility=1.0" if "bar_futility" in operator else ""
         margin += ", cold_span=1.0" if "cold_span" in operator else ""
@@ -407,11 +419,11 @@ def main() -> None:
             margin += f', api_prices=__import__("goldsplit.eval.api_revenue", fromlist=["ApiPriceTable"]).ApiPriceTable({ap["input_per_m"]}, {ap["cached_input_per_m"]}, {ap["output_per_m"]})'
         rewrites.append((
             r"GoodputPolicy\((?P<args>[^)]*)\)",
-            lambda m: f"GoodputPolicy({m['args']}, decode_floors=({floors},){margin})",
+            lambda m: f"GoodputPolicy({m['args']}, decode_floors=({floors}){margin})",
         ))
     # The commission refuses boolean replay flags that are not true.
     replay_flags = ("pause_order", "quality_every_load", "flush_each_load", "feedback_turns", "load_sessions",
-                    "pause_load")
+                    "pause_load", "seed_turns")
     if ({"replay_windows", *replay_flags}) & set(operator):
         extra = "".join(f', "{key}": {operator[key]!r}' for key in replay_flags if key in operator)
         rewrites.append((r'"windows": (\d+)', lambda m: f'"windows": {operator.get("replay_windows", m[1])}{extra}'))

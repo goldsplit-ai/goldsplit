@@ -47,6 +47,17 @@ def prompt_pool(replay) -> dict[str, int]:
     return {key: count for load in quality_loads(replay) for key, count in _load_pool(replay, load).items()}
 
 
+def graded_prompts(replay) -> tuple[str, ...]:
+    """The pool's turns that quality is drawn from.
+
+    Where sessions open with a one-token seed the seeds are left out, and every load gives as many turns as the lightest
+    one, so that the heavy loads' many turns don't crowd out the two loads that set the score."""
+    if not replay.seed_turns:
+        return tuple(sorted(prompt_pool(replay)))
+    pools = [sorted(key for key, count in _load_pool(replay, load).items() if count > 1) for load in quality_loads(replay)]
+    return tuple(sorted(key for pool in pools for key in pool[:min(map(len, pools))]))
+
+
 def _load_pool(replay, load: int) -> dict[str, int]:
     result = {}
     start = replay.session_start(load)
@@ -199,6 +210,8 @@ def create_controls(value, reference, candidate, candidate_directory, candidate_
             }
             for (root_id, ordinal), ids in reconstruct_turn_inputs(
                 replay.slice, sessions, outputs, feedback=replay.feedback_turns, start=start,
+                nonces={s.id: joined[source_digest(replay, s.id, 0, None, load)].nonce
+                        for s in replay.slice.sessions[start:start + sessions]},
             ).items():
                 role_map[source_digest(replay, root_id, ordinal, None, load)] = ids
     result = []

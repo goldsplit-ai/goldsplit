@@ -855,7 +855,7 @@ function drawDetail(el, d) {
       ${kv("Miner", `${d.uid == null ? "" : `<b>UID ${Number(d.uid)}</b> · `}${key(d.hotkey, d.hotkey_links, 20)}`)}
       ${kv("Bundle", d.content_hash ? `<code>${esc(d.content_hash)}</code>` : "—")}
       ${kv("Submitted", fmtTime(d.submitted) + " · block " + blockLink(d.submitted, d.block_links))}
-      ${bar ? kv("To earn", `<b>${metricGain(bar.speedup)}</b> over stock, 1.5% above ${bar.reservation_id
+      ${bar ? kv("To earn", `<b>${metricGain(bar.speedup)}</b> over stock, ${metricNumber(bar.margin * 100, 1)}% above ${bar.reservation_id
         ? `the best earlier paid PASS, ${metricGain(bar.best_speedup)} by ${submissionLink(bar.reservation_id)}` : "stock: no earlier PASS is paid"}.`) : ""}
       ${kv("Source and logs", sourceLink)}
     </dl>

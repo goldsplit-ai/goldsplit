@@ -160,6 +160,10 @@ TARGET_MODULES = frozenset(a.target_module for a in SEAM_ADAPTERS)
 # speculative accept) and has the teacher recompute it (scored rows' positions, then their picks). Installed only
 # under SEEDED_SAMPLING_ENV.
 SEEDED_SAMPLING_ENV = "GOLDSPLIT_SEEDED_SAMPLING"
+# The validator sets this on the container of an ``engine_files`` entry, whose SGLang is the entry's own source: a
+# comma-separated list of the SEEDED_MODULES whose file it changed, which then keep the entry's sampling. Set at all,
+# even to nothing, it says that no bundle is there to load.
+ENTRY_REPLACED_ENV = "GOLDSPLIT_ENTRY_REPLACED_MODULES"
 SEEDED_MODULES = frozenset({
     "sglang.srt.sampling.sampling_params_pool",
     "sglang.kernels.ops.speculative.dspark.markov_sample",

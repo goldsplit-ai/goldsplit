@@ -12,6 +12,8 @@ site/
 
 # Local runtime state
 sglang/
+# An engine_files entry keeps its files under this name.
+!/examples/**/sglang/
 chain_intake/
 *.sqlite3*
 *.log

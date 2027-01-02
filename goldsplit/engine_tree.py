@@ -26,7 +26,9 @@ from typing import Iterator, Protocol
 from goldsplit import dsl_jit_policy, entry_weights
 from goldsplit.bundle_hash import content_hash
 from goldsplit.engine_tree_paths import cuda_source_paths, generated_name as _generated_name
-from goldsplit.manifest import ABI_VERSION, Manifest, OpEntry, WEIGHTS_SUFFIX, load_manifest
+from goldsplit.manifest import (
+    ABI_VERSION, ENGINE_FILES_TARGET, Manifest, OpEntry, WEIGHTS_SUFFIX, load_manifest,
+)
 from goldsplit.rebuild import RebuildPlan, parse_rebuild_plan
 from goldsplit.seams import WEIGHTS
 from goldsplit.stack_identity import (
@@ -35,6 +37,7 @@ from goldsplit.stack_identity import (
     require_sha256_hex,
     sha256_hex,
 )
+from goldsplit.stack_manifest import _selected_delta
 
 _MATERIALIZER_VERSION = 2
 _FILE_MODE = 0o444
@@ -96,6 +99,7 @@ class InspectedContribution:
     python_files: tuple[str, ...]
     metadata: tuple[tuple[str, bytes], ...]
     cuda_files: tuple[str, ...]
+    entry_files: tuple[str, ...] = ()  # an ``engine_files`` entry's files, carried as submitted
 
 
 def _logical_path(value: str, *, field: str) -> str:
@@ -858,6 +862,31 @@ def _validate_variant_domains(root: Path, manifest: Manifest) -> None:
         prior.append((op.variant, eligibility))
 
 
+def _inspect_entry(root: Path, manifest: Manifest, target_spec_digest: str) -> InspectedContribution:
+    """Inspect an ``engine_files`` entry as data; its digest is the selected payload."""
+
+    from goldsplit import engine_files
+
+    try:
+        entry = engine_files.read_entry(root, gpus=engine_files.MAX_GPUS)
+    except engine_files.EngineFilesError as exc:
+        raise EngineTreeError(str(exc)) from None
+    files = tuple(path for path, _sha256, _size in entry.files)
+    return InspectedContribution(
+        root=root,
+        manifest=manifest,
+        target_id=ENGINE_FILES_TARGET,
+        target_spec_digest=target_spec_digest,
+        selected_payload_digest=entry.digest,
+        selected_delta_digest=_selected_delta(ENGINE_FILES_TARGET, target_spec_digest, entry.digest),
+        rebuild_plan=None,
+        python_files=(),
+        metadata=(),
+        cuda_files=(),
+        entry_files=files if entry.serve is None else (*files, engine_files.SERVE),
+    )
+
+
 def _inspect_contribution(
     root: Path,
     *,
@@ -879,6 +908,9 @@ def _inspect_contribution(
         manifest, observed_features=observed_features
     )
     assert resolved.target_id is not None
+    target_spec_digest = catalog.target_spec_digest(resolved.target_id)
+    if resolved.target_id == ENGINE_FILES_TARGET:
+        return _inspect_entry(root, manifest, target_spec_digest)
 
     metadata_by_path: dict[str, bytes] = {}
     for op in manifest.ops:
@@ -960,15 +992,6 @@ def _inspect_contribution(
     selected_payload_digest = canonical_digest(
         "goldsplit.contribution.selected-payload", selected
     )
-    target_spec_digest = catalog.target_spec_digest(resolved.target_id)
-    selected_delta_digest = canonical_digest(
-        "goldsplit.contribution.selected_delta",
-        {
-            "selected_payload_digest": selected_payload_digest,
-            "target_id": resolved.target_id,
-            "target_spec_digest": target_spec_digest,
-        },
-    )
     after = _tree_snapshot(root)
     if before != after:
         raise EngineTreeError("contribution source tree changed during inspection")
@@ -978,7 +1001,7 @@ def _inspect_contribution(
         target_id=resolved.target_id,
         target_spec_digest=target_spec_digest,
         selected_payload_digest=selected_payload_digest,
-        selected_delta_digest=selected_delta_digest,
+        selected_delta_digest=_selected_delta(resolved.target_id, target_spec_digest, selected_payload_digest),
         rebuild_plan=plan,
         python_files=python_files,
         metadata=tuple(sorted(metadata_by_path.items())),
@@ -1007,21 +1030,13 @@ def _put_file(files: dict[str, bytes], path: str, data: bytes) -> None:
 
 def _resolve_contribution_source(
     resolver: ContributionSourceResolver | Mapping[tuple[str, str], str | Path],
-    ref: object,
+    digest: str,
 ) -> Path:
-    from goldsplit.stack_manifest import ProposalContributionRef
-
-    if isinstance(ref, ProposalContributionRef):
-        digest = ref.artifact_digest
-        source_type = "proposal"
-        method = "resolve_proposal"
-    else:
-        raise EngineTreeError("contribution ref has no registered source identity")
     try:
         value = (
-            resolver[(source_type, digest)]
+            resolver[("proposal", digest)]
             if isinstance(resolver, Mapping)
-            else getattr(resolver, method)(digest)
+            else resolver.resolve_proposal(digest)
         )
     except (AttributeError, KeyError, OSError, TypeError) as exc:
         raise EngineTreeError(f"cannot resolve contribution {digest}: {exc}") from exc
@@ -1033,6 +1048,8 @@ def _contribution_files(
     *,
     delta_digest: str,
 ) -> tuple[dict[str, bytes], list[dict[str, object]], list[dict[str, object]]]:
+    if inspection.target_id == ENGINE_FILES_TARGET:  # so the assembled tree reads back as the same entry
+        return {path: _stable_read(inspection.root, path) for path in inspection.entry_files}, [], []
     prefix = f"goldsplit_c_{delta_digest}"
     files: dict[str, bytes] = {}
     module_names = {
@@ -1135,6 +1152,8 @@ def _runtime_manifest(ops: list[dict[str, object]]) -> bytes:
         f"abi_version = {_toml_string(ABI_VERSION)}",
         "",
     ]
+    if not ops:  # only an ``engine_files`` entry declares none
+        lines += ["[competition]", f"target = {_toml_string(ENGINE_FILES_TARGET)}", 'mode = "slot"']
     for op in ops:
         lines.append("[[ops]]")
         for key in ("slot", "source") if op["slot"] == WEIGHTS else ("slot", "variant", "source", "entry"):
@@ -1216,14 +1235,7 @@ def _validate_contribution_rows(rows: object) -> list[dict[str, object]]:
                 require_sha256_hex(row[field], field=field)
             except ValueError as exc:
                 raise EngineTreeError(str(exc)) from exc
-        expected_delta = canonical_digest(
-            "goldsplit.contribution.selected_delta",
-            {
-                "selected_payload_digest": row["selected_payload_digest"],
-                "target_id": target_id,
-                "target_spec_digest": row["target_spec_digest"],
-            },
-        )
+        expected_delta = _selected_delta(target_id, row["target_spec_digest"], row["selected_payload_digest"])
         if row["selected_delta_digest"] != expected_delta:
             raise EngineTreeError("materialized selected-delta identity mismatch")
         if row["namespace"] != f"goldsplit_c_{expected_delta}":
@@ -1328,12 +1340,16 @@ def _write_materialized_tree(
     )
 
 
-def _reopen_engine_tree(
+def reopen_materialized_engine_tree(
     root: str | Path,
     *,
     expected_tree_digest: str | None = None,
 ) -> MaterializedEngineTree:
-    """Structurally reopen one static evaluation stack tree."""
+    """Reopen an exact evaluation stack tree.
+
+    A live launch authority must supply ``expected_tree_digest``. Without it this
+    is structural validation only.
+    """
 
     path = _source_directory(root, field="materialized tree")
     if stat.S_IMODE(path.stat().st_mode) != _DIR_MODE:
@@ -1407,7 +1423,7 @@ def _reopen_engine_tree(
             manifest = load_manifest(path)
         except ValueError as exc:
             raise EngineTreeError(f"materialized runtime manifest is invalid: {exc}") from exc
-        if manifest.bundle_id != _INTERNAL_BUNDLE_ID or manifest.competition is not None:
+        if manifest.bundle_id != _INTERNAL_BUNDLE_ID or (manifest.competition is None) != bool(manifest.ops):
             raise EngineTreeError("materialized runtime manifest authority mismatch")
         _validate_variant_domains(path, manifest)
     expected_files = [
@@ -1427,25 +1443,6 @@ def _reopen_engine_tree(
     )
 
 
-def reopen_materialized_engine_tree(
-    root: str | Path,
-    *,
-    expected_tree_digest: str | None = None,
-) -> MaterializedEngineTree:
-    """Reopen an exact evaluation stack tree.
-
-    A live launch authority must supply ``expected_tree_digest``. Without it this
-    is structural validation only.
-    """
-
-    reopened = _reopen_engine_tree(
-        root,
-        expected_tree_digest=expected_tree_digest,
-    )
-    assert isinstance(reopened, MaterializedEngineTree)
-    return reopened
-
-
 def materialize_engine_tree(
     stack: object,
     *,
@@ -1456,7 +1453,7 @@ def materialize_engine_tree(
 ) -> MaterializedEngineTree:
     """Assemble one validated evaluation stack without executing it."""
 
-    from goldsplit.stack_manifest import EvaluationStackManifest, ProposalContributionRef
+    from goldsplit.stack_manifest import EvaluationStackManifest
     from goldsplit.target_catalog import TargetCatalog
 
     if not isinstance(catalog, TargetCatalog):
@@ -1470,6 +1467,8 @@ def materialize_engine_tree(
     destination_path = Path(destination)
     destination_resolved = destination_path.resolve(strict=False)
     ordered_targets = catalog.validate_active_targets(entries)
+    if ENGINE_FILES_TARGET in ordered_targets and len(ordered_targets) > 1:
+        raise EngineTreeError(f"{ENGINE_FILES_TARGET!r} is the whole engine and cannot share a stack: {ordered_targets!r}")
     files: dict[str, bytes] = {}
     op_rows: list[dict[str, object]] = []
     rebuild_by_path: dict[str, dict[str, object]] = {}
@@ -1477,34 +1476,30 @@ def materialize_engine_tree(
 
     for target_id in ordered_targets:
         ref = entries[target_id]
-        source = _resolve_contribution_source(resolver, ref)
+        source_digest = ref.artifact_digest
+        source = _resolve_contribution_source(resolver, source_digest)
         if destination_resolved == source or source in destination_resolved.parents:
             raise EngineTreeError(
                 f"materialized destination must be outside contribution source {source}"
             )
         with _staged_source_tree(source) as staged:
-            if isinstance(ref, ProposalContributionRef):
-                source_kind = "proposal_artifact"
-                source_digest = ref.artifact_digest
-                if content_hash(staged) != source_digest:
-                    # Published worker bundles carry one validator-owned native-
-                    # artifact receipt beside the exact miner files.  That carrier
-                    # byte is deliberately outside the miner's committed content
-                    # hash, so admit the mismatch only when the original source
-                    # independently reopens as that exact typed publication.
-                    from goldsplit.chain.publication import (
-                        WorkerBundlePublicationError,
-                        reopen_worker_bundle,
-                    )
+            if content_hash(staged) != source_digest:
+                # Published worker bundles carry one validator-owned native-
+                # artifact receipt beside the exact miner files.  That carrier
+                # byte is deliberately outside the miner's committed content
+                # hash, so admit the mismatch only when the original source
+                # independently reopens as that exact typed publication.
+                from goldsplit.chain.publication import (
+                    WorkerBundlePublicationError,
+                    reopen_worker_bundle,
+                )
 
-                    try:
-                        reopen_worker_bundle(source, source_digest)
-                    except (WorkerBundlePublicationError, OSError, TypeError, ValueError):
-                        raise EngineTreeError(
-                            f"proposal artifact digest mismatch for {target_id!r}"
-                        ) from None
-            else:  # pragma: no cover - stack manifest already enforces this
-                raise EngineTreeError(f"unsupported contribution ref for {target_id!r}")
+                try:
+                    reopen_worker_bundle(source, source_digest)
+                except (WorkerBundlePublicationError, OSError, TypeError, ValueError):
+                    raise EngineTreeError(
+                        f"proposal artifact digest mismatch for {target_id!r}"
+                    ) from None
 
             inspection = _inspect_contribution(staged, catalog=catalog)
             if inspection.target_id != target_id or ref.target_id != target_id:
@@ -1539,7 +1534,7 @@ def materialize_engine_tree(
                     "selected_delta_digest": ref.selected_delta_digest,
                     "selected_payload_digest": ref.selected_payload_digest,
                     "source_digest": source_digest,
-                    "source_kind": source_kind,
+                    "source_kind": "proposal_artifact",
                     "target_id": target_id,
                     "target_spec_digest": ref.target_spec_digest,
                 }

@@ -18,7 +18,7 @@ flowchart LR
 
 ## Active policy (`goldsplit.emissions.v1.7`) {: #legacy-v1 }
 
-A distinct contribution with a complete audited PASS earns credit only when its **slower-lifetime point-estimate speedup** `c` clears a 1.5% margin (`V17_REWARD_MARGIN = 0.015`) over `q`, the highest settled `c` among earlier rewarded PASSes in the same reward group (`q = 1` for the first PASS):
+A distinct contribution with a complete audited PASS earns credit only when its **slower-lifetime point-estimate speedup** `c` clears the arena's margin (1.5%, `V17_REWARD_MARGIN = 0.015`, unless the operator set another for that arena) over `q`, the highest settled `c` among earlier rewarded PASSes in the same reward group (`q = 1` for the first PASS):
 
 ```text
 eligibility: c >= 1.015 × q
@@ -84,6 +84,13 @@ Append-only intake `metadata` keys keep reward history intact across recommissio
 | `reward_grandfathered_runtimes` | Sorted pre-policy runtime digests retaining baseline `q = 1` scoring and legacy clocks |
 | `reward_group_continuations` | Maps a recommissioned `arena_digest:incumbent_stack_digest` pair to the earlier pair it continues (chains resolve to root; cycles refused) |
 | `reward_group_remeasurements` | Maps a continued pair to `{"reservation_id": ..., "speedup": "<dec>"}` re-timed on a new host; uses `max(re-timed, carried)`. Adding `"new_scale": true` (when workload/policy/stock recipe changes) replaces the carried scale with the re-timed bar alone (`> 1`, tip-crowned record holder) |
+| `reward_recovered_attempt:<reservation_id>` | Append the original `qualification`, `attempt_ref` and `evidence_root` after a complete causal regrade recovers the first audited PASS lost to a validator reader error. |
+
+Recovery applies only to an already qualified submission whose first disposition was
+`NO_DECISION` from `qualification_runner` without a report. Reopen the original request
+and all three stages under its original authority. Apply the same rule to every affected
+submission. The reward comparison uses that first PASS for credit and subsequent bars.
+The signed decisions, crown, publication clocks and past weights remain intact.
 
 ## Worked example
 

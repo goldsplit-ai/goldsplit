@@ -25,12 +25,16 @@ import sys
 # table (goldsplit/seams.py), so adding a seam there is the only edit. seams.py is stdlib-only
 # (no torch/sglang), safe to import at interpreter startup. seam.activate() installs
 # whatever is loaded.
-from goldsplit.seams import SEEDED_MODULES as _SEEDED, SEEDED_SAMPLING_ENV, TARGET_MODULES as _TARGETS
+from goldsplit.seams import (
+    ENTRY_REPLACED_ENV, SEEDED_MODULES as _SEEDED, SEEDED_SAMPLING_ENV, TARGET_MODULES as _TARGETS,
+)
 
 _ENTROPY_TARGET = "sglang.srt.layers.logprob_processor"
 
 
 def _run_activate() -> None:
+    if ENTRY_REPLACED_ENV in os.environ:
+        return
     from goldsplit import seam
 
     seam.activate()
@@ -97,7 +101,8 @@ def _hooks(fullname: str) -> list:
     hooks = [lambda _module: _run_activate()] if fullname in _TARGETS else []
     if fullname == _ENTROPY_TARGET and os.environ.get("GOLDSPLIT_TEACHER_ENTROPY") == "1":
         hooks.append(_install_teacher_entropy)
-    if fullname in _SEEDED and os.environ.get(SEEDED_SAMPLING_ENV) == "1":
+    if (fullname in _SEEDED and os.environ.get(SEEDED_SAMPLING_ENV) == "1"
+            and fullname not in os.environ.get(ENTRY_REPLACED_ENV, "").split(",")):
         hooks.append(_install_seeded)
     return hooks
 

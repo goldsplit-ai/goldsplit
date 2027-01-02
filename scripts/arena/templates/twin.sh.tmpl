@@ -19,7 +19,7 @@ test -f "$STAGE/registration.json" && test -f "$R/registration.json" && test -f 
 case $CMD in
 serve)
   if pgrep -f "$SERVICE_CMD" > /dev/null; then echo "pod-serve already running for pair-$TAG"; exit 1; fi
-  mkdir -p -m 700 "$R/logs"
+  mkdir -p -m 700 "$R/logs"; cd "$STAGE/controller-cwd"  # a lane whose mounts lie under the worker's folder is refused
   tmux new-session -d -s "$SESSION" "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$SRC /usr/bin/taskset -c $CLIENT $PY -B -u $SERVICE pod-serve --poll-seconds 5 >> $R/logs/service.log 2>&1"
   sleep 8; PID=$(pgrep -f "$SERVICE_CMD" | head -1 || true)
   echo "POD_SERVE_PID=${PID:-none}"; [ -n "$PID" ] && echo "AFFINITY=$(taskset -cp "$PID" | sed 's/.*: //')"; tail -n 3 "$R/logs/service.log" | cut -c1-200 ;;

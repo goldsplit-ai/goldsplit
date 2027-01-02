@@ -44,25 +44,69 @@ fresh boots**.
   below `payment_bar * (1 - futility_margin)` (`below_payment_bar`). A `PASS` requires
   both boots and `exp(log_speedup - z * SE) > 1`.
 
+## Revenue at a per-user speed (`speed_bar`)
+
+An arena may seal a per-user speed and be scored by what the node earns at the heaviest
+load that still gives its users that speed. This is the shape of a public endpoint: users
+expect a speed, and the operator earns by how many of them the node holds there.
+
+- **Speed of a request:** output tokens over the time from the host's release to the last
+  token. The median and the slowest tenth run over timed replies of at least
+  `bar_reply_tokens` tokens. The engine reports nothing about itself.
+- **Limits:** the median reply keeps `bar_tps`, the slowest tenth keep `bar_p10_share` of it,
+  99% of replies have no stall over `itl_bound_s`, and the average wait for a first token
+  stays within `bar_wait_s`. They replace the per-load floors, `load_margin` and `cold_span`.
+- **The wait:** each request counts by the time it was open, so a user who gets no answer
+  weighs more the longer that lasts, however short the prompt is. Every request sent while
+  the load was held counts, finished or not, since an engine that is short of time leaves
+  its longest prompts unread. A longer pause later in the reply takes the place of the wait
+  for its first token, and so does the time the reply ends behind one that starts at once and
+  runs at `bar_tps`. Tokens guessed before the prompt was read therefore hide little.
+- **The scored load:** every boot serves the same sealed loads. Going up from the lightest,
+  the score lies between the last load before a limit is missed and the load that misses it.
+  Each limit is read there on a straight line in seconds, and the first to give way sets the
+  load. The score is the most the node earns in an hour at any load up to there, so an engine
+  that is better at every load never scores less for it.
+- **Outside the ladder:** a limit missed at the lightest load fails the entry with
+  `service_speed_bar_not_met`, `bar_first_token_not_met`, `bar_slowest_tenth_not_met` or
+  `bar_stall_not_met`. An engine that meets them all at the heaviest load is scored there.
+  Stock has to reach a limit between two loads, or the commission is refused.
+- **Untimed openings (`seed_turns`):** a session's first turn asks for one token, so its
+  history is in the cache before any timed turn leaves. New conversations open later,
+  inside running sessions, where they are timed and billed.
+- **Gaps:** with `seed_turns`, the place a timed reply leaves stays empty for a random time of
+  up to half a second before the next request goes out. No customer arrives the moment
+  another one's reply ends, and an engine that could count on it would hold last tokens back
+  so that every request came just before it reads again.
+- **Salted openings (`salt_at`):** 16 tokens picked by the nonce of the session's first
+  request go in behind the system prompt that all conversations share. A conversation read
+  before its session starts is then another prompt, and the shared part stays cacheable.
+
+A faster engine also holds more users at the bar, so this score moves by more than the
+engine's speed does. One percent of speed was worth between 1% and 5% in the first arena
+scored this way, more the closer the next limit was (8x B300, 2026-12-29). `max_noise` may
+therefore reach `0.05` here, and the arena pays by its own margin (below).
+
 ## Payment bar and speed verdicts
 
 Reward credit uses the point estimate `ratio = exp(log_speedup)` (not the lower bound),
-paid only when `ratio >= 1.015 * q`, where `q` is the best prior rewarded `PASS` on that
-arena and incumbent stack (or `1.0` for the first `PASS`). The dispatcher seals that
+paid only when `ratio >= (1 + m) * q`, where `q` is the best prior rewarded `PASS` on that
+arena and incumbent stack (or `1.0` for the first `PASS`) and `m` is the arena's margin:
+`0.015`, or the operator's own row for that arena in the intake's `reward_margins`. The dispatcher seals that
 `payment_bar` into each request so a statistical `PASS` below it exits terminally at the
 speed stage as `FAIL` (`below_payment_bar`), skipping Audit Role A and Pristine T.
 
 | Verdict | Reason code | Trigger |
 |---|---|---|
 | `PASS` | — | Both boots complete, lower bound `> 1`, `ratio >= payment_bar`, and every service gate passes |
-| `FAIL` | `below_payment_bar` | Statistical `PASS` below `1.015x` bar, or boot 1 below `payment_bar * (1 - futility_margin)` |
+| `FAIL` | `below_payment_bar` | Statistical `PASS` below the payment bar, or boot 1 below `payment_bar * (1 - futility_margin)` |
 | `FAIL` | `candidate_slower` | Measured ratio falls below the mirrored bound `1 - u` (for statistical bar `1 + u`) |
 | `FAIL` | `speed_threshold_not_met` | Did not clear the statistical bar within sealed boots, without measuring slower than `1 - u` |
 | `NO_DECISION` | *(infrastructure)* | Missing host boundary, stock reference fault, budget expiry, or unverified identity |
 
 ## Hard service gates
 
-Every hard service gate grades host-observed `TurnRecord` timing; breaching any active
+These apply to arenas without a `speed_bar`. Every hard service gate grades host-observed `TurnRecord` timing; breaching any active
 gate fails the candidate at any speedup:
 
 | Gate | Policy field | Failure reason | Rule |

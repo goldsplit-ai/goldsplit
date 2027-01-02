@@ -54,7 +54,7 @@ model, topology, workload cells, queue bounds, and policy digests.
 
 - **Input:** Published `manifest.toml` declaring one registered target in the
   [target catalog](../reference/target-catalog.md) (`forward_pass`, `prefix_cache`,
-  `engine`, `engine_weights`).
+  `engine`, `engine_weights`, `engine_files`).
 - **Gate:** Addresses outside declared roots, overlapping nodes, or unadmitted features
   fail closed.
 - **Output:** Target-bound reservation queued for the arena
@@ -72,7 +72,8 @@ runs before any GPU lease is granted:
   slot on a stock baseline—park as `target_unavailable` without spending the hotkey;
 - when `pruning_review_root` is configured, the operator's source review verdict must
   exist before claim (`routed_expert_pruning` or `repackaged_upstream_pr` fails
-  pre-lease).
+  pre-lease, and for an `engine_files` entry `drops_experts_or_layers`,
+  `games_the_measurement` or `repackaged_upstream_pr`).
 
 Crowns keep the commissioned baseline open to later commitments. Infrastructure errors
 release the lease without consuming a qualification attempt; three consecutive

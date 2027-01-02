@@ -2,15 +2,16 @@
 
 Candidate and stock replay identical work at each sealed load. Controller
 timestamps supply elapsed serving cost and a relative service-attainment gate;
-that gate does not certify an absolute SLA. The 2026-09-26 interpolated-capacity
-design (two bracket loads, log-linear crossing) was withdrawn on 2026-09-27: its
-8×12 pairings carried a 9-15% same-engine spread.
+that gate does not certify an absolute SLA. ``SpeedBar`` instead scores the heaviest
+load at which one sealed speed and its limits still hold. The 2026-09-26
+interpolated-capacity design was withdrawn on 2026-09-27: it crossed on the share of
+turns meeting a floor, over loads of 8 and 12, and carried a 9-15% same-engine spread.
 """
 
 from __future__ import annotations
 
 import math
-from statistics import NormalDist
+from statistics import NormalDist, median
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -19,6 +20,7 @@ from goldsplit.eval.api_revenue import (
     decode_p10,
     effective_revenue_summary,
     itl_p99_s,
+    percentile,
     ttft_p95_s,
 )
 from goldsplit.eval.speed_verdict import SpeedStageDecision
@@ -113,6 +115,11 @@ class TurnRecord:
         seconds = (self.request_end_ns - self.first_token_ns) / 1e9
         return (self.output_tokens - 1) / seconds if seconds > 0 else None
 
+    @property
+    def request_tps(self) -> float:
+        """Output tokens over the whole request, host release to last token: the speed OpenRouter publishes."""
+        return self.output_tokens * 1e9 / max(1, self.request_end_ns - self.credit_issued_ns)
+
     def meets(self, contract: ServiceContract) -> bool:
         if self.status != "ok" or self.ttft_s > contract.ttft_bound_s:
             return False
@@ -202,11 +209,13 @@ def fixed_work_rate(read: LoadRead, expected: dict[str, tuple[int, int]]) -> Wor
 
 
 def _scored_span(read: LoadRead, expected: dict[str, tuple[int, int]], share: float,
-                 from_cold_round: bool = False) -> tuple[float, list[TurnRecord]]:
-    """Return ``(duration_s, scored_records)`` for one read under the sealed span policy."""
+                 from_cold_round: bool = False, seeded: bool = False) -> tuple[float, list[TurnRecord]]:
+    """Return ``(duration_s, scored_records)`` for one read under the sealed span policy.
+
+    ``seeded``: every session's first turn is a one-token seed the host waits out before it releases timed work."""
     fixed_work_rate(read, expected)
     cold = min(record.credit_issued_ns for record in read.records)
-    warm = [record for record in read.records if record.credit_issued_ns != cold]
+    warm = [record for record in read.records if (record.ordinal if seeded else record.credit_issued_ns != cold)]
     if not share:
         scored = list(read.records) if from_cold_round else warm
         start = cold if from_cold_round else min(r.credit_issued_ns for r in warm)
@@ -336,6 +345,92 @@ def _boot_term(lifetime: dict[int, list[float]], window_noise: float, boot_noise
             math.fsum(row[1] for row in terms) / count ** 2 + boot_noise ** 2 / 2)
 
 
+@dataclass(frozen=True)
+class SpeedBar:
+    """The per-user speed a ladder of loads is scored at, and the limits that have to hold with it."""
+
+    tps: float
+    reply_tokens: float
+    wait_s: float
+    p10_share: float
+
+
+@dataclass(frozen=True)
+class BarPoint:
+    """The heaviest load one lifetime holds with every limit met, read between two neighbouring loads.
+
+    ``limit`` is the first to give way there. ``loads`` starts at 0 when the lightest load already misses one, and
+    names the heaviest twice when that meets them all."""
+
+    log_cost: float
+    load: float
+    limit: str
+    tps: float
+    wait_s: float
+    p10_tps: float
+    itl_p99_s: float
+    loads: tuple[int, int]
+
+
+_BAR_LIMITS = ("service_speed_bar_not_met", "bar_first_token_not_met", "bar_slowest_tenth_not_met", "bar_stall_not_met")
+
+
+def _wait_s(read: LoadRead, closed_ns: int, tps: float) -> float:
+    """The average wait for a first token, each request counted by the time it was open.
+
+    Every request sent before the window closed counts, finished or not. An engine short of time parks its longest
+    prompts: at 255 open requests stock left 159 unread, and the finished ones showed 18 s where all of them took 150 s.
+    Counted by the new tokens of its prompt, a short follow-up weighed nothing, so an engine could leave a third of its
+    users without an answer until the window closed (outside audit, 2026-12-29). An average repeats, 2.03 and 2.06 s in
+    two stock boots at 90 open. A longer pause after the first token takes its place, and so does the time a reply ends
+    behind one that starts at once and runs at the bar. Guessed tokens sent every 0.9 s would otherwise have hidden it."""
+    sent = [((r.request_end_ns - r.credit_issued_ns) / 1e9, r)
+            for r in read.records if r.ordinal and r.credit_issued_ns < closed_ns]
+    return math.fsum(open_s * max(r.ttft_s, (r.max_itl_ns or 0) / 1e9, open_s - r.output_tokens / tps)
+                     for open_s, r in sent) / (math.fsum(open_s for open_s, _ in sent) or 1)
+
+
+def bar_point(lifetime: Sequence[LoadRead], expected: dict[int, dict[str, tuple[int, int]]], steady_span: float,
+              prices: ApiPriceTable, bar: SpeedBar, itl_bound_s: float) -> BarPoint:
+    """Read one lifetime's cost at the heaviest load where the median user keeps the bar and every limit holds.
+
+    Seconds per token and the seconds one open request takes to earn a dollar are close to straight lines in the number
+    of open requests, and the waits are read on straight lines in seconds as well: between logarithms, a wait of 0.5 s at
+    one load would hide one of 200 s at the next. The limit that gives way first sets the load. The cost is the lowest
+    one up to there, because a node that earns more at a lighter load would be run at that load, and so an engine that is
+    better at every load never scores less. A read whose replies never showed two token times has an endless stall."""
+    limits = (1 / bar.tps, bar.wait_s, 1 / (bar.p10_share * bar.tps), itl_bound_s or math.inf)
+    rows = []
+    for read in sorted(lifetime, key=lambda read: read.load):
+        duration_s, scored = _scored_span(read, expected[read.load], steady_span, seeded=True)
+        speeds = [r.request_tps for r in scored if r.output_tokens >= bar.reply_tokens]
+        stall = itl_p99_s([read])
+        rows.append((read.load, read.load * effective_revenue_summary(scored, duration_s, prices),
+                     1 / median(speeds), _wait_s(read, max(r.request_end_ns for r in scored), bar.tps),
+                     1 / percentile(speeds, 0.10), math.inf if stall is None else stall))
+    missed = next((i for i, row in enumerate(rows) if any(v > limit for v, limit in zip(row[2:], limits))), len(rows))
+    low, high = rows[max(missed - 1, 0)], rows[min(missed, len(rows) - 1)]
+    way, first = min((((limit - a) / (b - a) if low is not high else 0.0, i)
+                      for i, (a, b, limit) in enumerate(zip(low[2:], high[2:], limits)) if b > limit), default=(0.0, -1))
+    load, cost, median_s, wait, slow, stall = (
+        a if a == b or not way else (1 - way) * a + way * b for a, b in zip(low, high))
+    return BarPoint(math.log(min([cost / load, *(row[1] / row[0] for row in rows[:missed])])), load,
+                    _BAR_LIMITS[first] if first >= 0 else "", 1 / median_s, wait, 1 / slow, stall,
+                    (low[0] if missed else 0, high[0]))
+
+
+def bar_breach(points: Sequence[BarPoint], bar: SpeedBar, itl_bound_s: float) -> str:
+    """Name the limit that a lifetime misses at the lightest load, where there is no lighter one to score."""
+    for point in points:
+        if not point.loads[0]:
+            return f"{point.limit}: at the lightest load " + dict(zip(_BAR_LIMITS, (
+                f"the median user gets {point.tps:.1f} tok/s, under {bar.tps:.4g}",
+                f"an open request waits {point.wait_s:.1f} s on average, over {bar.wait_s:.4g}",
+                f"the slowest tenth gets {point.p10_tps:.1f} tok/s, under {bar.p10_share * bar.tps:.4g}",
+                f"replies stall for {point.itl_p99_s:.2f} s, over {itl_bound_s:.4g}")))[point.limit]
+    return ""
+
+
 def _contrast(stock, terms) -> tuple[float, float]:
     """Stock's mean log cost minus the candidate's (the log throughput ratio) and its standard error."""
     return (math.fsum(row[0] for row in stock) / len(stock) - math.fsum(row[0] for row in terms) / len(terms),
@@ -369,7 +464,7 @@ def reference_grade(
     futility_margin: float = 0.0, decode_floors: dict[int, float] | None = None, reference_lane: str = "",
     load_margin: float = 0.0, steady_span: float = 0.0, futility_bar: float = 1.0, cold_span: bool = False,
     itl_bound_s: float = 0.0, decode_p10_floors: dict[int, float] | None = None,
-    drain_ratio: float = 0.0,
+    drain_ratio: float = 0.0, speed_bar: SpeedBar | None = None,
 ) -> ServiceVerdict:
     """Grade candidate engine lifetimes against a retained stock reference campaign on the same lane."""
     if (not candidate or len(reference) < 2 or not 0 < error_rate < 0.5 or type(boots) is not int
@@ -399,6 +494,14 @@ def reference_grade(
             "service_revenue_zero: candidate earned zero effective API revenue under the sealed promise",
         )
     stock, terms = ([_boot_term(costs, window_noise, boot_noise) for costs in rows] for rows in lifetimes)
+    if speed_bar:
+        size = len(lifetimes[0][0])
+        points = [[bar_point(arm[first:first + size], expected, steady_span, prices, speed_bar, itl_bound_s)
+                   for first in range(0, len(arm), size)] for arm in (reference, candidate)]
+        if bar_breach(points[0], speed_bar, itl_bound_s) or any(point.loads[0] == point.loads[1] for point in points[0]):
+            raise ServiceEvidenceError("stock does not reach a limit inside the sealed loads")
+        spread = (window_noise ** 2 + boot_noise ** 2) / 2
+        stock, terms = ([(point.log_cost, spread) for point in row] for row in points)
     look = len(terms)
     if len(stock) < 2 or look > boots:
         raise ServiceEvidenceError("reference comparison exceeds its sealed boots")
@@ -422,17 +525,19 @@ def reference_grade(
     below_p10 = [(load, rate, floor) for load, floor in sorted(p10_floors.items())
                  if (rate := decode_p10([read for read in candidate if read.load == load])) < floor]
     itl_breach = []
-    if itl_bound_s > 0.0:
+    if itl_bound_s > 0.0 and not speed_bar:
         for load in sorted(lifetimes[0][0]):
             gap = itl_p99_s([read for read in candidate if read.load == load])
             if gap is None or gap > itl_bound_s:
                 itl_breach.append((load, gap))
     ttft_breach = []
-    for load in sorted(lifetimes[0][0]):
+    for load in () if speed_bar else sorted(lifetimes[0][0]):
         t95 = ttft_p95_s([read for read in candidate if read.load == load])
         if t95 > contract.ttft_bound_s:
             ttft_breach.append((load, t95))
     if drain_ratio and look >= 2 and (reason := _drain_breach(candidate, reference, drain_ratio, contract)):
+        decision, detail = SpeedStageDecision.FAIL, reason
+    elif speed_bar and (reason := bar_breach(points[1], speed_bar, itl_bound_s)):
         decision, detail = SpeedStageDecision.FAIL, reason
     elif below:
         load, rate, floor = below[0]
@@ -455,7 +560,7 @@ def reference_grade(
         decision, detail = SpeedStageDecision.FAIL, (
             f"service_itl_not_met: candidate streaming ITL p99 {observed} at {load} sessions "
             f"exceeds the sealed bound {itl_bound_s:.4g} s")
-    elif look >= 2 and a_cand - a_ref - attainment_margin < -attainment_tolerance:
+    elif look >= 2 and not speed_bar and a_cand - a_ref - attainment_margin < -attainment_tolerance:
         decision, detail = SpeedStageDecision.FAIL, (
             f"service_contract_not_met: pooled attainment {a_cand:.4f} against the reference's {a_ref:.4f} "
             f"is below the non-inferiority bound (tolerance {attainment_tolerance:.4g}, margin {attainment_margin:.4g})")

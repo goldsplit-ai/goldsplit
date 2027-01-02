@@ -39,6 +39,8 @@ def marginal_workload_digest(plan: object) -> str:
     }
     if plan.measure_phase_latency:
         payload["measure_phase_latency"] = True
+    if plan.engine_files:
+        payload["engine_files"] = True  # served over HTTP, so it needs a stock reference measured the same way
     if plan.batch_max_new_tokens:
         payload["batch_request_geometry"] = [
             [tokens, prompt_tokens]

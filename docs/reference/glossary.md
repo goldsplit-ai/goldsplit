@@ -67,7 +67,7 @@
 : One fresh stock pair (2 boots) measured on the commissioned lane and retained in the evidence store for reuse across candidates sharing that exact launch identity.
 
 **Target**
-: Registered semantic reward identity in `target_catalog.py`. Proposals resolve to one of four targets: `forward_pass`, `prefix_cache`, `engine`, or `engine_weights`.
+: Registered semantic reward identity in `target_catalog.py`. Proposals resolve to one of five targets: `forward_pass`, `prefix_cache`, `engine`, `engine_weights`, or `engine_files`.
 
 **Weight intent**
 : Durable journal entry derived from a pure emissions projection before on-chain submission; transitions to `confirmed` only on finalized chain observation.

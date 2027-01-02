@@ -29,7 +29,7 @@ def _read(path, threshold):
             entry["entropy_delta"] = entry["entropy_residual"]
         if len(toks[0]) >= 4:  # served token, then the teacher's seeded pick
             misses = sum(token[1] != token[3] for token in toks)
-            entry["pick_mismatch"] = misses / len(toks)
+            entry["pick_mismatch"] = entry["token_mismatch"] = misses / len(toks)
             entry["pick_excess"] = max(0.0, misses - sum(1 - math.exp(-x) for x in nll) / 2)
         prompts[key] = entry
     return prompts, hashlib.sha256(raw).hexdigest()
@@ -47,7 +47,7 @@ def _number(value):
 
 def _stock_speed_noise(path):
     from goldsplit.eval.goodput_runtime import GoodputPolicy, GoodputReadSet
-    from goldsplit.eval.service_capacity import _read_cost
+    from goldsplit.eval.service_capacity import _read_cost, bar_point
     from goldsplit.stack_identity import canonical_json_bytes
 
     attempt = json.loads(path.read_bytes())
@@ -57,6 +57,10 @@ def _stock_speed_noise(path):
     count = len(reads.loads) * reads.window_limit
     boots = []
     for i in range(reads.reference_boots):
+        if policy.speed_bar:
+            boots.append(bar_point(reads.incumbent[i * count:(i + 1) * count], {load: reads.work(load) for load in reads.loads},
+                                   policy.steady_span, policy.api_prices, policy.speed_bar, policy.itl_bound_s).log_cost)
+            continue
         costs = {}
         for r in reads.incumbent[i * count:(i + 1) * count]:
             work = reads.work(r.load)
@@ -119,12 +123,13 @@ def measure(files, policy, speed_witness, slice_digest, slice_keys):
             tokens = statistics.mean(values[key]["tokens"] for key in panel)
             for name in policy["limits"]:
                 # As score_reference_quality grades it: a candidate's residual counts each prompt by its graded
-                # tokens, the stock envelope by prompt; stock's pick metrics are held to the envelope outright.
+                # tokens, the stock envelope by prompt; stock's mismatches are held to the envelope outright.
                 deltas = ([values[key][name] * (1 if arm == "stock" else values[key]["tokens"] / tokens) for key in panel]
                           if name == "entropy_residual" else
-                          [values[key][name] - (0 if arm == "stock" and name.startswith("pick_") else reference[key][name])
+                          [values[key][name] - (0 if arm == "stock" and name in ("pick_mismatch", "pick_excess", "token_mismatch")
+                                                else reference[key][name])
                            for key in panel])
-                if name == "entropy_delta" and arm != "stock":
+                if name in ("entropy_delta", "token_mismatch") and arm != "stock":
                     deltas = [d * values[key]["tokens"] / tokens for d, key in zip(deltas, panel, strict=True)]
                 scored = list(map(abs, deltas)) if arm == "stock" else deltas
                 low, high = _interval(scored, z)

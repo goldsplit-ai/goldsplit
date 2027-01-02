@@ -90,7 +90,7 @@ def incumbent(
         "composition_rules": [],
         "policy_version": "target-catalog.v1",
         "schema_version": 1,
-        "targets": [{"marker": marker, "target_id": "target.0"}],
+        "targets": [{"marker": marker, "target_id": f"target.{name}"} for name in ("0", "alpha", "beta")],
     }
     return EvaluationStackManifest(
         runtime_digest=service.manifest.runtime.runtime_digest,

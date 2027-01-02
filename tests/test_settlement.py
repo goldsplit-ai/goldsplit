@@ -7,6 +7,7 @@ import pytest
 
 from goldsplit.eval.evidence_store import EvidenceArtifactRef
 from goldsplit.eval.oci_session_protocol import SlotAuditPolicy
+from goldsplit.manifest import ENGINE_FILES_TARGET
 from goldsplit.settlement import (
     ResidentLaneOrientation,
     SettlementCandidate,
@@ -91,6 +92,7 @@ def _candidate(
     block: int = 10,
     event: int = 0,
     parent: EvaluationStackManifest | None = None,
+    audited: bool = True,
 ) -> SettlementCandidate:
     plan = plan_marginal_arm(
         incumbent,
@@ -131,9 +133,9 @@ def _candidate(
         speedup=speedup,
         incumbent_manifest=incumbent,
         candidate_manifest=plan.candidate,
-        audit_control_digest=primary_audit.control.digest,
-        audit_policy=primary_audit,
-        audit_evidence_digest=_h(f"audit-evidence:{label}"),
+        audit_control_digest=primary_audit.control.digest if audited else None,
+        audit_policy=primary_audit if audited else None,
+        audit_evidence_digest=_h(f"audit-evidence:{label}") if audited else None,
         resident_lane_orientation=orientation,
     )
     return SettlementCandidate(primary)
@@ -184,6 +186,20 @@ def test_resident_lane_orientation_and_audit_policy_are_required() -> None:
     with pytest.raises(SettlementError, match="audit policy"):
         replace(candidate.primary, audit_policy=None)  # type: ignore[arg-type]
     assert "resident_lane_orientation" in candidate.primary.to_dict()
+
+
+def test_only_an_engine_files_entry_settles_without_a_slot_audit() -> None:
+    catalog = default_target_catalog()
+
+    def candidate(target: str, audited: bool) -> SettlementCandidate:
+        return _candidate(_stack(catalog), _ref(catalog, target, "entry"), catalog, label="entry", audited=audited)
+
+    entry = candidate(ENGINE_FILES_TARGET, False)
+    assert SettlementCandidate.from_dict(entry.to_dict()) == entry
+    with pytest.raises(SettlementError, match="settles without a slot audit"):
+        candidate(ENGINE_FILES_TARGET, True)
+    with pytest.raises(SettlementError, match="audit_control_digest"):
+        candidate(FORWARD, False)
 
 
 def test_settlement_evidence_binds_retained_attempt() -> None:
